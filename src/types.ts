@@ -1,0 +1,134 @@
+export type Platform = 'ebay' | 'mercari';
+export type PublishMode = 'draft' | 'live';
+export type Condition = 'New' | 'Like New' | 'Good' | 'Fair' | 'Poor';
+export type ShippingTier = 'small' | 'medium' | 'heavy';
+
+export const PLATFORMS: readonly Platform[] = ['ebay', 'mercari'];
+export const CONDITIONS: readonly Condition[] = ['New', 'Like New', 'Good', 'Fair', 'Poor'];
+export const SHIPPING_TIERS: readonly ShippingTier[] = ['small', 'medium', 'heavy'];
+export const PLATFORM_NAMES: Record<Platform, string> = { ebay: 'eBay', mercari: 'Mercari' };
+
+export function otherPlatform(platform: Platform): Platform {
+  return platform === 'ebay' ? 'mercari' : 'ebay';
+}
+
+export interface Draft {
+  title: string;
+  description: string;
+  price: number;
+  condition: Condition;
+  brand?: string;
+  categoryHint: string;
+  shippingTier: ShippingTier;
+  flaws?: string;
+}
+
+export type PlatformStatus =
+  | 'pending'
+  | 'queued'
+  | 'publishing'
+  | 'draft'
+  | 'published'
+  | 'needs_human'
+  | 'error'
+  | 'sold'
+  | 'delisted';
+
+/** A delist that is owed but not done yet. Cleared once the platform is delisted or sold. */
+export interface DelistState {
+  status: 'pending' | 'needs_human' | 'error';
+  attempts: number;
+  detail?: string;
+}
+
+export interface PlatformState {
+  status: PlatformStatus;
+  attempts: number;
+  url?: string;
+  platformItemId?: string;
+  detail?: string;
+  publishedAt?: string;
+  delistedAt?: string;
+  delist?: DelistState;
+  updatedAt: string;
+}
+
+export type ListingStatus =
+  | 'drafting'
+  | 'review'
+  | 'publishing'
+  | 'listed'
+  | 'sold'
+  | 'delisted'
+  | 'cancelled'
+  | 'error';
+
+export interface SlackFileRef {
+  name: string;
+  url: string;
+}
+
+export interface Listing {
+  id: string;
+  channel: string;
+  /** Root message of the listing's Slack thread; also the dedupe key for intake. */
+  threadTs: string;
+  userId: string;
+  note: string;
+  files: SlackFileRef[];
+  photos: string[];
+  draft: Draft | null;
+  status: ListingStatus;
+  mode: PublishMode;
+  cancelRequested?: boolean;
+  platforms: Record<Platform, PlatformState>;
+  soldOn?: Platform;
+  soldAt?: string;
+  delistedFrom: Platform[];
+  /** Keys of marketplace sales already attributed to this listing. */
+  saleKeys: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SoldItem {
+  title: string;
+  url?: string;
+  platformItemId?: string;
+  soldAt?: string;
+}
+
+export interface PublishResult {
+  status: 'published' | 'draft' | 'needs_human' | 'error';
+  url?: string;
+  platformItemId?: string;
+  detail?: string;
+}
+
+export interface SalesResult {
+  status: 'ok' | 'needs_human' | 'error';
+  items: SoldItem[];
+  detail?: string;
+}
+
+export interface DelistResult {
+  status: 'delisted' | 'already_gone' | 'sold' | 'needs_human' | 'error';
+  detail?: string;
+}
+
+/** Everything the app asks of a browser. Swap the implementation to leave OpenCode Browse. */
+export interface BrowserAgent {
+  publish(listing: Listing, platform: Platform, mode: PublishMode): Promise<PublishResult>;
+  checkSales(platform: Platform): Promise<SalesResult>;
+  delist(listing: Listing, platform: Platform): Promise<DelistResult>;
+}
+
+/** Everything the app asks of a vision/text model. */
+export interface DraftWriter {
+  create(photos: string[], note: string): Promise<Draft>;
+  revise(draft: Draft, instruction: string): Promise<Draft>;
+}
+
+/** Posts to the configured channel, or in a thread of it. */
+export type Poster = (text: string, threadTs?: string) => Promise<void>;
+export type Logger = (message: string) => void;

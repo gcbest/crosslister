@@ -1,0 +1,108 @@
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import { OpencodeBrowser } from '../src/browser.ts';
+import { OpencodeError, OpencodeTimeoutError } from '../src/opencode.ts';
+import type { OpencodeRequest, OpencodeRunner } from '../src/opencode.ts';
+import { makeListing, platform, tempDir } from './helpers.ts';
+
+function browser(reply: string | Error, tools = ['browse_navigate'], onRun: (request: OpencodeRequest) => void = () => {}) {
+  const requests: OpencodeRequest[] = [];
+  const runner: OpencodeRunner = {
+    run: async (request) => {
+      requests.push(request);
+      onRun(request);
+      if (reply instanceof Error) throw reply;
+      return { text: reply, completedTools: tools };
+    },
+  };
+  return { agent: new OpencodeBrowser(runner, { timeoutMs: 1000 }), requests };
+}
+const json = (value: unknown) => `Done.\n\`\`\`json\n${JSON.stringify(value)}\n\`\`\``;
+const fresh = (extra = {}) => makeListing({ platforms: { ebay: platform('pending'), mercari: platform('pending') }, ...extra });
+
+test('publish stages photos in a temp folder, in order, and cleans up', async (t) => {
+  const directory = tempDir(t);
+  const photos = ['01-a.jpg', '02-b.jpg'].map((name) => path.join(directory, name));
+  for (const photo of photos) writeFileSync(photo, photo);
+  let staged: string[] = [];
+  const { agent, requests } = browser(json({ status: 'published', url: 'https://www.ebay.com/itm/cool-mug/123456789012?x=1', platformItemId: 'wrong' }), ['browse_upload'], (request) => {
+    staged = [...request.prompt.matchAll(/^- (\/.*\.jpg)$/gm)].map((match) => match[1]!);
+    assert.deepEqual(staged.map((file) => path.basename(file)), ['01-a.jpg', '02-b.jpg']);
+    assert.equal(readFileSync(staged[0]!, 'utf8'), photos[0]);
+    assert.notEqual(path.dirname(staged[0]!), directory);
+  });
+  const result = await agent.publish(fresh({ photos }), 'ebay', 'live');
+  assert.equal(result.status, 'published');
+  assert.equal(result.platformItemId, '123456789012');
+  assert.equal(requests[0]!.agent, 'crosslister-browser');
+  assert.ok(staged.every((file) => !existsSync(file)));
+});
+
+test('prompts carry mode, data, and the stop-at-security-gates rule', async () => {
+  const { agent, requests } = browser(json({ status: 'draft' }));
+  await agent.publish(fresh(), 'mercari', 'draft');
+  await agent.publish(fresh(), 'ebay', 'live');
+  await agent.checkSales('ebay');
+  await agent.delist(makeListing(), 'mercari');
+  const [draft, live, sales, delist] = requests.map((request) => request.prompt);
+  assert.match(draft!, /Do NOT publish/);
+  assert.match(live!, /Publish it live/);
+  assert.match(delist!, /m22222222222/);
+  for (const prompt of [draft, live, sales, delist]) assert.match(prompt!, /CAPTCHA[\s\S]*STOP at once[\s\S]*leave that tab open[\s\S]*needs_human/);
+  assert.doesNotMatch(live!, /earlier attempt/);
+});
+
+test('a second attempt is told to look for what the first one left', async () => {
+  const { agent, requests } = browser(json({ status: 'published' }));
+  await agent.publish(makeListing({ platforms: { ebay: platform('publishing', { attempts: 2 }), mercari: platform('pending') } }), 'ebay', 'live');
+  assert.match(requests[0]!.prompt, /earlier attempt[\s\S]*Never create a duplicate/);
+});
+
+test('NEEDS_HUMAN is recognized in JSON or bare text', async () => {
+  for (const reply of [json({ status: 'NEEDS_HUMAN', error: 'CAPTCHA shown' }), 'NEEDS_HUMAN: CAPTCHA shown']) {
+    const { agent } = browser(reply, []);
+    for (const result of [await agent.publish(fresh(), 'ebay', 'live'), await agent.checkSales('ebay'), await agent.delist(makeListing(), 'ebay')]) {
+      assert.equal(result.status, 'needs_human');
+      assert.match(result.detail!, /CAPTCHA/);
+    }
+  }
+});
+
+test('success without any browser activity is not believed', async () => {
+  for (const status of ['published', 'draft']) assert.match((await browser(json({ status }), []).agent.publish(fresh(), 'ebay', 'live')).detail!, /OpenCode Browse/);
+  assert.equal((await browser(json({ status: 'ok', items: [] }), ['skill']).agent.checkSales('ebay')).status, 'error');
+  assert.equal((await browser(json({ status: 'delisted' }), []).agent.delist(makeListing(), 'ebay')).status, 'error');
+});
+
+test('timeouts on changes need a human; other failures are errors', async () => {
+  const timeout = browser(new OpencodeTimeoutError('timed out')).agent;
+  assert.equal((await timeout.publish(fresh(), 'ebay', 'live')).status, 'needs_human');
+  assert.equal((await timeout.delist(makeListing(), 'ebay')).status, 'needs_human');
+  assert.equal((await timeout.checkSales('ebay')).status, 'error');
+  assert.deepEqual(await browser(new OpencodeError('no model')).agent.publish(fresh(), 'ebay', 'live'), { status: 'error', detail: 'no model' });
+  assert.equal((await browser('gibberish').agent.publish(fresh(), 'ebay', 'live')).status, 'error');
+  assert.equal((await browser(json({ status: 'great' })).agent.delist(makeListing(), 'ebay')).status, 'error');
+});
+
+test('links to other sites and made-up IDs are dropped', async () => {
+  const { agent } = browser(json({ status: 'published', url: 'https://ebay.com.evil.test/itm/123456789012', platformItemId: 'n/a yet' }));
+  const result = await agent.publish(fresh(), 'ebay', 'live');
+  assert.equal(result.status, 'published');
+  assert.equal(result.url, undefined);
+  assert.equal(result.platformItemId, undefined);
+});
+
+test('publishing live when a draft was asked for is recorded honestly', async () => {
+  const result = await browser(json({ status: 'published' })).agent.publish(fresh(), 'ebay', 'draft');
+  assert.equal(result.status, 'published');
+  assert.match(result.detail!, /Asked for a draft/);
+});
+
+test('sales are parsed and bad rows skipped', async () => {
+  const items = [{ title: 'Mug', url: 'https://www.ebay.com/itm/123456789012', platformItemId: 123456789012, soldAt: '2026-11-02' }, { url: 'x' }, null, 'text'];
+  const result = await browser(json({ status: 'ok', items, notes: null })).agent.checkSales('ebay');
+  assert.deepEqual(result.items, [{ title: 'Mug', url: 'https://www.ebay.com/itm/123456789012', platformItemId: '123456789012', soldAt: '2026-11-02' }]);
+  assert.equal((await browser(json({ status: 'ok' })).agent.checkSales('ebay')).status, 'error');
+});

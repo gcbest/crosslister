@@ -1,0 +1,20 @@
+{
+  "name": "slack-crosslister",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Personal, local-first Slack to eBay + Mercari crosslister driven by OpenCode Browse.",
+  "type": "module",
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "start": "node src/index.ts",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "typescript": "7.0.2"
+  }
+}

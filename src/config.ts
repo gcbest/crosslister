@@ -1,0 +1,105 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { PublishMode } from './types.ts';
+
+export type Env = Record<string, string | undefined>;
+
+export const PROJECT_ROOT = fileURLToPath(new URL('..', import.meta.url));
+
+export interface Config {
+  slackBotToken: string;
+  slackAppToken: string;
+  slackChannelId: string;
+  allowedUserIds: string[];
+  publishMode: PublishMode;
+  saleCheckIntervalMinutes: number;
+  autoDelistDryRun: boolean;
+  opencodeBin: string;
+  draftModel?: string;
+  browserModel?: string;
+  draftTimeoutMs: number;
+  browserTimeoutMs: number;
+  dataDir: string;
+}
+
+export function parseEnvFile(text: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const raw of text.replace(/^\uFEFF/, '').split(/\r?\n/)) {
+    const match = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(raw);
+    if (!match) continue; // blank lines, comments, anything that is not KEY=value
+    const key = match[1]!;
+    const value = match[2]!;
+    const quoted = /^(["'])(.*?)(?<!\\)\1\s*(?:#.*)?$/.exec(value);
+    if (quoted) {
+      out[key] =
+        quoted[1] === '"'
+          ? quoted[2]!.replace(/\\([nrt"\\])/g, (_, c: string) => ({ n: '\n', r: '\r', t: '\t' })[c] ?? c)
+          : quoted[2]!;
+    } else {
+      out[key] = value.replace(/(^|\s)#.*$/, '').trim();
+    }
+  }
+  return out;
+}
+
+export function loadEnvFile(file: string, env: Env = process.env): void {
+  if (!existsSync(file)) return;
+  for (const [key, value] of Object.entries(parseEnvFile(readFileSync(file, 'utf8')))) {
+    if (env[key] === undefined) env[key] = value;
+  }
+}
+
+export class ConfigError extends Error {}
+
+export function loadConfig(env: Env = process.env): Config {
+  const problems: string[] = [];
+  const get = (key: string): string => (env[key] ?? '').trim();
+
+  const required = (key: string, pattern: RegExp, hint: string): string => {
+    const value = get(key);
+    if (!value) problems.push(`${key} is required (${hint})`);
+    else if (!pattern.test(value)) problems.push(`${key} looks wrong (${hint})`);
+    return value;
+  };
+  const number = (key: string, fallback: number, min: number, max: number): number => {
+    const raw = get(key);
+    if (!raw) return fallback;
+    const value = Number(raw);
+    if (Number.isFinite(value) && value >= min && value <= max) return value;
+    problems.push(`${key} must be a number from ${min} to ${max}`);
+    return fallback;
+  };
+  const choice = <T extends string>(key: string, options: readonly T[], fallback: T): T => {
+    const raw = get(key).toLowerCase();
+    if (!raw) return fallback;
+    const found = options.find((option) => option === raw);
+    if (found) return found;
+    problems.push(`${key} must be one of: ${options.join(', ')}`);
+    return fallback;
+  };
+
+  const config: Config = {
+    slackBotToken: required('SLACK_BOT_TOKEN', /^xoxb-/, 'Bot User OAuth Token, starts with xoxb-'),
+    slackAppToken: required('SLACK_APP_TOKEN', /^xapp-/, 'App-Level Token, starts with xapp-'),
+    slackChannelId: required('SLACK_CHANNEL_ID', /^[CG][A-Z0-9]{6,}$/, 'channel ID such as C0123456789'),
+    allowedUserIds: get('SLACK_ALLOWED_USER_IDS').split(/[\s,]+/).filter(Boolean),
+    publishMode: choice('PUBLISH_MODE', ['draft', 'live'], 'draft'),
+    saleCheckIntervalMinutes: number('SALE_CHECK_INTERVAL_MINUTES', 20, 0, 1440),
+    autoDelistDryRun: choice('AUTO_DELIST_DRY_RUN', ['true', 'false'], 'false') === 'true',
+    opencodeBin: get('OPENCODE_BIN') || defaultOpencodeBin(),
+    draftModel: get('OPENCODE_DRAFT_MODEL') || undefined,
+    browserModel: get('OPENCODE_BROWSER_MODEL') || undefined,
+    draftTimeoutMs: number('OPENCODE_DRAFT_TIMEOUT_SECONDS', 180, 10, 3600) * 1000,
+    browserTimeoutMs: number('OPENCODE_BROWSER_TIMEOUT_MINUTES', 20, 1, 120) * 60_000,
+    dataDir: path.resolve(PROJECT_ROOT, get('DATA_DIR') || 'data'),
+  };
+  if (problems.length > 0) throw new ConfigError(`Invalid configuration:\n- ${problems.join('\n- ')}`);
+  return config;
+}
+
+function defaultOpencodeBin(): string {
+  const installed = path.join(homedir(), '.opencode', 'bin', 'opencode');
+  return existsSync(installed) ? installed : 'opencode';
+}

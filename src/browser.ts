@@ -1,0 +1,143 @@
+import { copyFile, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { findJsonObjects, optionalString } from './json.ts';
+import type { JsonObject } from './json.ts';
+import { OpencodeTimeoutError } from './opencode.ts';
+import type { OpencodeResult, OpencodeRunner } from './opencode.ts';
+import { delistPrompt, publishPrompt, salesPrompt } from './prompts.ts';
+import { PLATFORM_NAMES } from './types.ts';
+import type {
+  BrowserAgent,
+  DelistResult,
+  Listing,
+  Platform,
+  PublishMode,
+  PublishResult,
+  SalesResult,
+  SoldItem,
+} from './types.ts';
+import { itemIdFromUrl, normalizeItemId, platformUrl } from './urls.ts';
+
+export const BROWSER_AGENT = 'crosslister-browser';
+const NO_BROWSER =
+  'opencode never used the browser. Check that OpenCode Browse is installed and connected (`browse status`).';
+
+type Failure = { status: 'needs_human' | 'error'; detail: string };
+
+export class OpencodeBrowser implements BrowserAgent {
+  readonly #runner: OpencodeRunner;
+  readonly #options: { model?: string; timeoutMs: number };
+
+  constructor(runner: OpencodeRunner, options: { model?: string; timeoutMs: number }) {
+    this.#runner = runner;
+    this.#options = options;
+  }
+
+  async publish(listing: Listing, platform: Platform, mode: PublishMode): Promise<PublishResult> {
+    // Browse may only read uploads from temp folders, so hand it copies there.
+    const staging = await realpath(await mkdtemp(path.join(tmpdir(), 'slack-crosslister-')));
+    try {
+      const photos: string[] = [];
+      for (const photo of listing.photos) {
+        const copy = path.join(staging, path.basename(photo));
+        await copyFile(photo, copy);
+        photos.push(copy);
+      }
+      const prompt = publishPrompt(listing, platform, mode, photos);
+      const reply = await this.#ask(prompt, `crosslister: publish ${platform}`, true);
+      if ('status' in reply) return reply;
+      return parsePublish(reply.json, platform, mode);
+    } finally {
+      await rm(staging, { recursive: true, force: true });
+    }
+  }
+
+  async checkSales(platform: Platform): Promise<SalesResult> {
+    const reply = await this.#ask(salesPrompt(platform), `crosslister: check ${platform} sales`, false);
+    if ('status' in reply) return { ...reply, items: [] };
+    return parseSales(reply.json, platform);
+  }
+
+  async delist(listing: Listing, platform: Platform): Promise<DelistResult> {
+    const reply = await this.#ask(delistPrompt(listing, platform), `crosslister: delist ${platform}`, true);
+    return 'status' in reply ? reply : parseDelist(reply.json);
+  }
+
+  async #ask(prompt: string, title: string, changesSomething: boolean): Promise<Failure | { json: JsonObject }> {
+    let result: OpencodeResult;
+    try {
+      result = await this.#runner.run({
+        prompt,
+        title,
+        agent: BROWSER_AGENT,
+        model: this.#options.model,
+        timeoutMs: this.#options.timeoutMs,
+      });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return error instanceof OpencodeTimeoutError && changesSomething
+        ? { status: 'needs_human', detail: `${detail}. It may be half done, so check the site before retrying.` }
+        : { status: 'error', detail };
+    }
+    const json = findJsonObjects(result.text).findLast((value) => typeof value['status'] === 'string');
+    if (!json) {
+      return /NEEDS_HUMAN/i.test(result.text)
+        ? { status: 'needs_human', detail: result.text.slice(0, 300) }
+        : { status: 'error', detail: `Unreadable reply from opencode: ${result.text.slice(0, 200)}` };
+    }
+    const status = statusOf(json);
+    if (status === 'needs_human' || status === 'error') return { status, detail: detailOf(json) ?? 'No reason given' };
+    // Any claim of success must be backed by a real browser call; models can make one up.
+    if (!result.completedTools.some((tool) => tool.startsWith('browse_'))) return { status: 'error', detail: NO_BROWSER };
+    return { json };
+  }
+}
+
+function statusOf(json: JsonObject): string {
+  return String(json['status']).trim().toLowerCase().replace(/[\s-]+/g, '_');
+}
+
+function detailOf(json: JsonObject): string | undefined {
+  return (optionalString(json['error']) ?? optionalString(json['notes']))?.slice(0, 500);
+}
+
+function parsePublish(json: JsonObject, platform: Platform, mode: PublishMode): PublishResult {
+  const url = platformUrl(platform, optionalString(json['url']));
+  const platformItemId = itemIdFromUrl(platform, url) ?? normalizeItemId(platform, optionalString(json['platformItemId']));
+  const detail = detailOf(json);
+  const status = statusOf(json);
+  // Record what really happened, even if it is not what was asked for.
+  if (status === 'published') {
+    const unexpected = mode === 'draft' ? `Asked for a draft, but ${PLATFORM_NAMES[platform]} shows it live.` : undefined;
+    return { status, url, platformItemId, detail: unexpected ?? detail };
+  }
+  if (status === 'draft') return { status, url, platformItemId, detail };
+  return { status: 'error', url, platformItemId, detail: `Unexpected status "${status}" from opencode` };
+}
+
+function parseSales(json: JsonObject, platform: Platform): SalesResult {
+  if (statusOf(json) !== 'ok' || !Array.isArray(json['items'])) {
+    return { status: 'error', items: [], detail: 'Unexpected sale-check reply from opencode' };
+  }
+  const items: SoldItem[] = [];
+  for (const raw of json['items'] as unknown[]) {
+    if (raw === null || typeof raw !== 'object') continue;
+    const value = raw as JsonObject;
+    const title = optionalString(value['title']);
+    if (!title) continue;
+    items.push({
+      title,
+      url: platformUrl(platform, optionalString(value['url'])),
+      platformItemId: normalizeItemId(platform, optionalString(value['platformItemId'])),
+      soldAt: optionalString(value['soldAt']),
+    });
+  }
+  return { status: 'ok', items, detail: detailOf(json) };
+}
+
+function parseDelist(json: JsonObject): DelistResult {
+  const status = statusOf(json);
+  if (status === 'delisted' || status === 'already_gone' || status === 'sold') return { status, detail: detailOf(json) };
+  return { status: 'error', detail: `Unexpected status "${status}" from opencode` };
+}

@@ -1,0 +1,78 @@
+import { PLATFORM_NAMES, PLATFORMS } from './types.ts';
+import type { Draft, Listing, Platform, PlatformState } from './types.ts';
+
+/** Slack treats & < > as markup in message text. */
+export function escapeSlack(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+export function formatPrice(price: number): string {
+  return `$${Number.isInteger(price) ? price : price.toFixed(2)}`;
+}
+
+export function listingTitle(listing: Listing): string {
+  return escapeSlack(listing.draft?.title ?? 'Untitled item');
+}
+
+export function draftMessage(draft: Draft, mode: string, heading = 'Draft'): string {
+  const lines = [
+    `${heading}:`,
+    `Title: ${draft.title}`,
+    `Price: ${formatPrice(draft.price)}`,
+    `Condition: ${draft.condition}`,
+    `Brand: ${draft.brand ?? 'none'}`,
+    `Category: ${draft.categoryHint}`,
+    `Shipping: ${draft.shippingTier}`,
+    `Flaws: ${draft.flaws ?? 'none'}`,
+    '',
+    draft.description,
+    '',
+    `Reply "go" to ${mode === 'live' ? 'publish live' : 'save as drafts'} on eBay and Mercari, or "go live" / "go draft".`,
+    'Edit with e.g. "price 40, shipping heavy", or just say what to change. "cancel" to drop it.',
+  ];
+  return escapeSlack(lines.join('\n'));
+}
+
+export function platformLine(platform: Platform, state: PlatformState): string {
+  const labels: Record<PlatformState['status'], string> = {
+    pending: 'not listed',
+    queued: 'waiting for the browser',
+    publishing: 'publishing',
+    draft: 'draft saved',
+    published: 'live',
+    needs_human: 'needs you',
+    error: 'failed',
+    sold: 'sold',
+    delisted: 'delisted',
+  };
+  let line = `${PLATFORM_NAMES[platform]}: ${labels[state.status]}`;
+  if (state.url) line += ` ${escapeSlack(state.url)}`;
+  if (state.detail) line += ` (${escapeSlack(state.detail)})`;
+  if (state.delist) line += ` [still to delist${state.delist.detail ? `: ${escapeSlack(state.delist.detail)}` : ''}]`;
+  return line;
+}
+
+export function platformLines(listing: Listing): string {
+  return PLATFORMS.map((platform) => platformLine(platform, listing.platforms[platform])).join('\n');
+}
+
+/** Listings the user may still want to act on. */
+export function isOpen(listing: Listing): boolean {
+  if (PLATFORMS.some((platform) => listing.platforms[platform].delist)) return true;
+  return !['sold', 'delisted', 'cancelled'].includes(listing.status);
+}
+
+export function statusMessage(listings: Listing[], queued: number): string {
+  const open = listings.filter(isOpen);
+  if (open.length === 0) return 'Nothing is being tracked. Post photos here to start a listing.';
+  const blocks = open.map((listing) => {
+    const price = listing.draft ? ` ${formatPrice(listing.draft.price)}` : '';
+    return `*${listingTitle(listing)}*${price} - ${listing.status}\n${platformLines(listing)}`;
+  });
+  const jobs = queued > 0 ? `\n\nBrowser jobs waiting or running: ${queued}` : '';
+  return `${open.length} tracked:\n\n${blocks.join('\n\n')}${jobs}`;
+}
+
+export const CHANNEL_HELP =
+  'Post photos with an optional note to start a listing. Channel commands: "status", "check sales".\n' +
+  'In a listing thread: "go", "go live", "go draft", edits, "retry", "cancel", "live <link>" after publishing a draft yourself, "sold ebay", "sold mercari", "sold", "delist".';

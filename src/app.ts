@@ -1,0 +1,415 @@
+import { randomBytes } from 'node:crypto';
+import path from 'node:path';
+import { parseChannelCommand, parseThreadCommand, plainText } from './commands.ts';
+import type { ThreadCommand } from './commands.ts';
+import { CHANNEL_HELP, draftMessage, escapeSlack, platformLines, statusMessage } from './messages.ts';
+import { savePhotos } from './photos.ts';
+import { Publisher } from './publisher.ts';
+import type { JobQueue } from './queue.ts';
+import { SalesMonitor } from './sales.ts';
+import type { DownloadedImage } from './slack-api.ts';
+import type { EventsApiPayload } from './slack-socket.ts';
+import type { ListingStore } from './store.ts';
+import { PLATFORM_NAMES, PLATFORMS } from './types.ts';
+import type { BrowserAgent, DraftWriter, Listing, Logger, PlatformState, PublishMode, SlackFileRef } from './types.ts';
+import { itemIdFromUrl, platformUrl } from './urls.ts';
+
+export interface SlackClient {
+  postMessage(channel: string, text: string, threadTs?: string): Promise<void>;
+  downloadImage(url: string): Promise<DownloadedImage>;
+}
+
+export interface AppOptions {
+  channelId: string;
+  botUserId: string;
+  allowedUserIds: string[];
+  publishMode: PublishMode;
+  saleCheckIntervalMinutes: number;
+  dryRun: boolean;
+  dataDir: string;
+}
+
+export interface AppDeps {
+  slack: SlackClient;
+  store: ListingStore;
+  queue: JobQueue;
+  drafts: DraftWriter;
+  browser: BrowserAgent;
+  log: Logger;
+}
+
+const MAX_REMEMBERED_EVENTS = 1000;
+
+export class App {
+  readonly #options: AppOptions;
+  readonly #deps: AppDeps;
+  readonly #publisher: Publisher;
+  readonly #sales: SalesMonitor;
+  readonly #seen = new Set<string>();
+  readonly #threads = new Map<string, Promise<void>>();
+  readonly #background = new Set<Promise<void>>();
+  #timer: NodeJS.Timeout | undefined;
+
+  constructor(options: AppOptions, deps: AppDeps) {
+    this.#options = options;
+    this.#deps = deps;
+    const post = (text: string, threadTs?: string) => deps.slack.postMessage(options.channelId, text, threadTs);
+    const shared = { store: deps.store, queue: deps.queue, browser: deps.browser, post, log: deps.log };
+    this.#sales = new SalesMonitor({ ...shared, dryRun: options.dryRun });
+    this.#publisher = new Publisher({ ...shared, delistOwed: (id) => this.#sales.delistOwed(id) });
+  }
+
+  start(): void {
+    const minutes = this.#options.saleCheckIntervalMinutes;
+    if (minutes > 0) this.#timer = setInterval(() => this.#run('sale check', () => this.#sales.tick()), minutes * 60_000);
+  }
+
+  stop(): void {
+    clearInterval(this.#timer);
+  }
+
+  /** One background sale check, as the timer does it. */
+  tick(): Promise<void> {
+    return this.#sales.tick();
+  }
+
+  /** Resolves once all work started so far, and anything it started, has finished. */
+  async idle(): Promise<void> {
+    while (this.#background.size > 0) await Promise.allSettled([...this.#background]);
+  }
+
+  /** Cleans up after a crash or restart in the middle of something. */
+  async recover(): Promise<void> {
+    for (const { id, threadTs, status, platforms } of this.#deps.store.all()) {
+      const interrupted = PLATFORMS.filter((platform) => ['queued', 'publishing'].includes(platforms[platform].status));
+      if (status !== 'drafting' && status !== 'publishing' && interrupted.length === 0) continue;
+      const listing = await this.#deps.store.update(id, (current) => {
+        for (const platform of interrupted) {
+          const state = current.platforms[platform];
+          if (state.status === 'publishing') {
+            state.status = 'needs_human';
+            state.detail = 'interrupted by a restart; check the site for a half-finished listing';
+          } else state.status = 'pending';
+        }
+        if (current.status === 'drafting') current.status = 'error';
+        if (current.status === 'publishing') {
+          const listed = PLATFORMS.some((platform) => ['published', 'draft'].includes(current.platforms[platform].status));
+          current.status = listed ? 'listed' : 'review';
+        }
+      });
+      const what = status === 'drafting' ? 'Drafting was interrupted.' : `Publishing was interrupted.\n${platformLines(listing)}`;
+      await this.#say(`${what}\nReply "retry" to continue.`, threadTs);
+    }
+  }
+
+  /** Entry point for Slack `events_api` payloads. Returns quickly; work continues in the background. */
+  handleEvent(payload: EventsApiPayload): void {
+    const event = payload.event;
+    if (!event || event['type'] !== 'message' || event['channel'] !== this.#options.channelId) return;
+    const subtype = event['subtype'];
+    if (subtype !== undefined && subtype !== 'file_share' && subtype !== 'thread_broadcast') return;
+    const user = event['user'];
+    const ts = event['ts'];
+    if (typeof user !== 'string' || typeof ts !== 'string') return;
+    if (event['bot_id'] !== undefined || user === this.#options.botUserId) return;
+    if (this.#options.allowedUserIds.length > 0 && !this.#options.allowedUserIds.includes(user)) return;
+    // Slack redelivers events, and the same message can arrive under two event IDs.
+    const fresh = this.#firstTime(`ts:${ts}`);
+    if ((payload.event_id !== undefined && !this.#firstTime(`event:${payload.event_id}`)) || !fresh) return;
+
+    const text = typeof event['text'] === 'string' ? event['text'] : '';
+    const threadTs = event['thread_ts'];
+    if (typeof threadTs === 'string' && threadTs !== ts) {
+      this.#run('thread command', () => this.#inThread(threadTs, () => this.#handleThread(threadTs, text)));
+      return;
+    }
+    const files = imageFiles(event['files']);
+    if (files.length > 0) this.#run('intake', () => this.#intake(ts, user, text, files));
+    else this.#run('channel command', () => this.#handleChannel(text));
+  }
+
+  // ---- Intake and drafting ---------------------------------------------------------------------
+
+  async #intake(ts: string, userId: string, text: string, files: SlackFileRef[]): Promise<void> {
+    const now = new Date().toISOString();
+    const pending = (): PlatformState => ({ status: 'pending', attempts: 0, updatedAt: now });
+    const listing: Listing = {
+      id: `${now.slice(0, 10)}-${randomBytes(4).toString('hex')}`,
+      channel: this.#options.channelId,
+      threadTs: ts,
+      userId,
+      note: plainText(text),
+      files,
+      photos: [],
+      draft: null,
+      status: 'drafting',
+      mode: this.#options.publishMode,
+      platforms: { ebay: pending(), mercari: pending() },
+      delistedFrom: [],
+      saleKeys: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    if (!(await this.#deps.store.insert(listing))) return; // already tracked before a restart
+    await this.#say(`Got ${files.length} photo${files.length === 1 ? '' : 's'}. Drafting...`, ts);
+    await this.#draft(listing);
+  }
+
+  async #draft(listing: Listing): Promise<void> {
+    const { store, slack, drafts, log } = this.#deps;
+    try {
+      let photos = listing.photos;
+      if (photos.length === 0) {
+        const directory = path.join(this.#options.dataDir, 'photos', listing.id);
+        const saved = await savePhotos(listing.files, directory, (url) => slack.downloadImage(url), log);
+        photos = saved.photos;
+        if (photos.length === 0) throw new Error(`No photo could be downloaded. ${saved.failures[0] ?? ''}`.trim());
+        if (saved.failures.length > 0) {
+          await this.#say(`Skipped ${saved.failures.length} photo(s):\n${escapeSlack(saved.failures.join('\n'))}`, listing.threadTs);
+        }
+        await store.update(listing.id, (current) => {
+          current.photos = photos;
+        });
+      }
+      const draft = await drafts.create(photos, listing.note);
+      const updated = await store.update(listing.id, (current) => {
+        if (current.status !== 'drafting') return; // closed meanwhile
+        current.draft = draft;
+        current.status = 'review';
+      });
+      if (updated.status !== 'review') return;
+      await this.#say(draftMessage(draft, this.#options.publishMode), listing.threadTs);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      log(`draft ${listing.id}: ${reason}`);
+      const updated = await store.update(listing.id, (current) => {
+        if (current.status === 'drafting') current.status = 'error';
+      });
+      if (updated.status !== 'error') return;
+      await this.#say(`Could not draft this: ${escapeSlack(reason)}\nReply "retry" to try again.`, listing.threadTs);
+    }
+  }
+
+  // ---- Commands --------------------------------------------------------------------------------
+
+  async #handleChannel(text: string): Promise<void> {
+    switch (parseChannelCommand(text)) {
+      case 'check_sales':
+        return this.#sales.checkNow();
+      case 'status':
+        return this.#say(statusMessage(this.#deps.store.all(), this.#deps.queue.size));
+      case 'help':
+        return this.#say(CHANNEL_HELP);
+    }
+  }
+
+  async #handleThread(threadTs: string, text: string): Promise<void> {
+    const listing = this.#deps.store.findByThread(threadTs);
+    if (!listing) return;
+    const say = (message: string) => this.#say(message, threadTs);
+    const command = parseThreadCommand(text);
+
+    switch (command.kind) {
+      case 'help':
+        return say(CHANNEL_HELP);
+      case 'check_sales':
+        this.#run('sale check', () => this.#sales.checkNow());
+        return;
+      case 'status':
+        return say(`${listing.status}\n${platformLines(listing)}`);
+      case 'cancel':
+        return this.#cancel(listing);
+      case 'retry':
+        return this.#retry(listing);
+      case 'live':
+        return this.#markLive(listing, command);
+      case 'sold':
+      case 'delist':
+        if (listing.status === 'publishing') return say('Still publishing. Try again when that has finished.');
+        this.#run(command.kind, () =>
+          command.kind === 'sold' ? this.#sales.soldCommand(listing, command.platform) : this.#sales.delistCommand(listing),
+        );
+        return;
+      case 'edit':
+        return this.#edit(listing, command);
+    }
+  }
+
+  async #cancel(listing: Listing): Promise<void> {
+    let reply = 'Cancelled.';
+    await this.#deps.store.update(listing.id, (current) => {
+      const states = PLATFORMS.map((platform) => current.platforms[platform].status);
+      if (states.some((status) => ['published', 'draft'].includes(status))) {
+        reply = 'Already on a site. Reply "delist" to take it down.';
+      } else if (current.status === 'sold' || current.status === 'delisted' || current.status === 'cancelled') {
+        reply = `Already ${current.status}.`;
+      } else if (current.status === 'drafting') {
+        reply = 'Still drafting. Cancel once the draft is here.';
+      } else if (current.status === 'publishing') {
+        reply = 'Cancelling what has not started. The one in the browser now will finish first.';
+      } else {
+        current.status = 'cancelled';
+      }
+      if (current.status === 'publishing') current.cancelRequested = true;
+    });
+    await this.#say(reply, listing.threadTs);
+  }
+
+  async #retry(listing: Listing): Promise<void> {
+    if (listing.status === 'drafting') return this.#say('Still drafting. One moment.', listing.threadTs);
+    if (listing.status === 'publishing') return this.#say('Already publishing.', listing.threadTs);
+    if (PLATFORMS.some((platform) => listing.platforms[platform].delist)) {
+      await this.#say('Trying to delist again.', listing.threadTs);
+      this.#run('retry delist', () => this.#sales.retryDelists(listing.id));
+      return;
+    }
+    if (listing.status === 'error') {
+      const updated = await this.#deps.store.update(listing.id, (current) => {
+        current.status = 'drafting';
+      });
+      await this.#say('Drafting again...', listing.threadTs);
+      this.#run('retry draft', () => this.#draft(updated));
+      return;
+    }
+    if (PLATFORMS.every((platform) => listing.platforms[platform].attempts === 0)) {
+      return this.#say('Nothing has been tried yet. Reply "go" to list it.', listing.threadTs);
+    }
+    await this.#publish(listing, listing.mode, true);
+  }
+
+  /** The user published a draft by hand: start watching it for sales. */
+  async #markLive(listing: Listing, command: Extract<ThreadCommand, { kind: 'live' }>): Promise<void> {
+    const url = command.platform ? platformUrl(command.platform, command.url) : undefined;
+    if (command.url && !url) return this.#say('That link is not an eBay or Mercari listing.', listing.threadTs);
+    let changed: string[] = [];
+    const updated = await this.#deps.store.update(listing.id, (current) => {
+      changed = [];
+      if (current.status !== 'listed' && current.status !== 'review') return;
+      for (const platform of PLATFORMS) {
+        if (command.platform && platform !== command.platform) continue;
+        const state = current.platforms[platform];
+        // Naming a platform also covers one that failed and was finished by hand.
+        const allowed = command.platform ? !['sold', 'delisted'].includes(state.status) : state.status === 'draft';
+        if (!allowed) continue;
+        state.status = 'published';
+        state.detail = undefined;
+        state.publishedAt ??= new Date().toISOString();
+        if (url) {
+          state.url = url;
+          state.platformItemId = itemIdFromUrl(platform, url);
+        } else if (!itemIdFromUrl(platform, state.url)) {
+          state.platformItemId = undefined; // a draft's ID is not the listing's ID
+        }
+        changed.push(PLATFORM_NAMES[platform]);
+      }
+      if (changed.length > 0) current.status = 'listed';
+    });
+    if (changed.length === 0) return this.#say('Nothing to mark live here.', listing.threadTs);
+    await this.#say(`Watching ${changed.join(' and ')} for a sale.\n${platformLines(updated)}`, listing.threadTs);
+  }
+
+  async #edit(listing: Listing, command: Extract<ThreadCommand, { kind: 'edit' }>): Promise<void> {
+    const say = (message: string) => this.#say(message, listing.threadTs);
+    const hasEdits = Object.keys(command.edits).length > 0 || command.clear.length > 0 || command.errors.length > 0;
+    const unfinished = PLATFORMS.some((platform) =>
+      ['pending', 'needs_human', 'error'].includes(listing.platforms[platform].status),
+    );
+
+    if (listing.status === 'drafting') return say('Still drafting. One moment.');
+    if (listing.status === 'publishing') return hasEdits || command.go ? say('Already publishing.') : undefined;
+    if (!listing.draft || listing.status === 'error') return say('There is no draft yet. Reply "retry" to try again.');
+    if (['sold', 'delisted', 'cancelled'].includes(listing.status)) {
+      return hasEdits || command.go ? say(`This listing is ${listing.status}.`) : undefined;
+    }
+    const editing = hasEdits || command.freeform !== '';
+    if (editing && !unfinished) {
+      // Plain chat under a finished listing is not an edit.
+      return hasEdits ? say('Already on both sites, so edit it there. Changes here would not reach them.') : undefined;
+    }
+
+    let draft = listing.draft;
+    const problems = [...command.errors];
+    if (editing) {
+      draft = { ...draft, ...command.edits };
+      for (const field of command.clear) delete draft[field];
+      if (command.freeform) {
+        try {
+          draft = await this.#deps.drafts.revise(draft, command.freeform);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          problems.push(`I could not apply "${command.freeform}" (${reason})`);
+        }
+      }
+      let saved = false;
+      await this.#deps.store.update(listing.id, (current) => {
+        // The AI edit takes a while; the listing may have been sold or delisted meanwhile.
+        saved = current.status === 'review' || current.status === 'listed';
+        if (saved) current.draft = draft;
+      });
+      if (!saved) return;
+    }
+    if (problems.length > 0) {
+      return say(`${escapeSlack(problems.join('\n'))}\n\n${draftMessage(draft, this.#options.publishMode)}`);
+    }
+    if (command.go && !command.freeform) return this.#publish(listing, command.go.mode ?? this.#options.publishMode);
+    // An AI-made change is always shown before anything is published.
+    if (editing) await say(draftMessage(draft, this.#options.publishMode, 'Updated draft'));
+  }
+
+  async #publish(listing: Listing, mode: PublishMode, retry = false): Promise<void> {
+    const platforms = await this.#publisher.claim(listing.id, mode, retry);
+    if (platforms.length === 0) return this.#say(`Nothing left to publish.\n${platformLines(listing)}`, listing.threadTs);
+    const names = platforms.map((platform) => PLATFORM_NAMES[platform]).join(', then ');
+    const verb = mode === 'live' ? 'Publishing live on' : 'Saving drafts on';
+    await this.#say(`${verb} ${names}. This takes a few minutes.`, listing.threadTs);
+    this.#run('publish', () => this.#publisher.publish(listing.id, platforms));
+  }
+
+  // ---- Plumbing --------------------------------------------------------------------------------
+
+  async #say(text: string, threadTs?: string): Promise<void> {
+    try {
+      await this.#deps.slack.postMessage(this.#options.channelId, text, threadTs);
+    } catch (error) {
+      this.#deps.log(`Slack post failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  #run(what: string, work: () => Promise<void>): void {
+    const promise = work()
+      .catch((error: unknown) => this.#deps.log(`${what} failed: ${error instanceof Error ? error.message : String(error)}`))
+      .finally(() => this.#background.delete(promise));
+    this.#background.add(promise);
+  }
+
+  /** Handles one message at a time per thread, in order. */
+  #inThread(threadTs: string, work: () => Promise<void>): Promise<void> {
+    const previous = this.#threads.get(threadTs) ?? Promise.resolve();
+    const current = previous.then(work, work);
+    this.#threads.set(threadTs, current);
+    const forget = () => {
+      if (this.#threads.get(threadTs) === current) this.#threads.delete(threadTs);
+    };
+    current.then(forget, forget);
+    return current;
+  }
+
+  #firstTime(key: string): boolean {
+    if (this.#seen.has(key)) return false;
+    this.#seen.add(key);
+    if (this.#seen.size > MAX_REMEMBERED_EVENTS) this.#seen.delete(this.#seen.values().next().value!);
+    return true;
+  }
+}
+
+function imageFiles(value: unknown): SlackFileRef[] {
+  if (!Array.isArray(value)) return [];
+  const files: SlackFileRef[] = [];
+  for (const file of value as Record<string, unknown>[]) {
+    const url = file?.['url_private_download'] ?? file?.['url_private'];
+    const mimetype = String(file?.['mimetype'] ?? '');
+    if (!mimetype.startsWith('image/') || typeof url !== 'string') continue;
+    files.push({ name: String(file['name'] ?? 'photo'), url });
+  }
+  return files;
+}

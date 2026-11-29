@@ -1,0 +1,85 @@
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import { JobQueue } from '../src/queue.ts';
+import { ListingStore } from '../src/store.ts';
+import { makeListing, tempDir } from './helpers.ts';
+
+test('concurrent updates are serialized and survive a reload', async (t) => {
+  const file = path.join(tempDir(t), 'nested', 'listings.json');
+  const store = new ListingStore(file);
+  await store.insert(makeListing());
+  await Promise.all(Array.from({ length: 25 }, (_, i) => store.update('one', (listing) => void listing.saleKeys.push(String(i)))));
+  const reloaded = new ListingStore(file);
+  await reloaded.load();
+  assert.equal(reloaded.get('one')!.saleKeys.length, 25);
+  assert.deepEqual(readdirSync(path.dirname(file)), ['listings.json'], 'no temp files left behind');
+});
+
+test('insert refuses a Slack message that is already tracked', async (t) => {
+  const store = new ListingStore(path.join(tempDir(t), 'l.json'));
+  assert.deepEqual(await Promise.all([store.insert(makeListing()), store.insert(makeListing({ id: 'two' }))]), [true, false]);
+});
+
+test('a throwing update changes nothing and does not block later ones', async (t) => {
+  const store = new ListingStore(path.join(tempDir(t), 'l.json'));
+  await store.insert(makeListing());
+  await assert.rejects(store.update('one', (listing) => { listing.status = 'sold'; throw new Error('no'); }), /no/);
+  assert.equal(store.get('one')!.status, 'listed');
+  await store.update('one', (listing) => void (listing.status = 'delisted'));
+  assert.equal(store.get('one')!.status, 'delisted');
+});
+
+test('reads are copies', async (t) => {
+  const store = new ListingStore(path.join(tempDir(t), 'l.json'));
+  await store.insert(makeListing());
+  store.get('one')!.status = 'cancelled';
+  store.all()[0]!.status = 'cancelled';
+  assert.equal(store.get('one')!.status, 'listed');
+});
+
+test('a corrupt file is refused and left untouched', async (t) => {
+  const file = path.join(tempDir(t), 'l.json');
+  writeFileSync(file, '{"version":1,');
+  await assert.rejects(new ListingStore(file).load(), /unreadable/);
+  assert.equal(readFileSync(file, 'utf8'), '{"version":1,');
+});
+
+test('alerts are recorded once until cleared', async (t) => {
+  const store = new ListingStore(path.join(tempDir(t), 'l.json'));
+  assert.equal(await store.addAlert('a'), true);
+  assert.equal(await store.addAlert('a'), false);
+  await store.clearAlert('a');
+  assert.equal(await store.addAlert('a'), true);
+});
+
+test('queue runs one job at a time, in order, and isolates failures', async () => {
+  const queue = new JobQueue();
+  const events: string[] = [];
+  const job = (name: string, ms: number, fail = false) =>
+    queue.run(async () => {
+      events.push(`start ${name}`);
+      await new Promise((resolve) => setTimeout(resolve, ms));
+      events.push(`end ${name}`);
+      if (fail) throw new Error(name);
+      return name;
+    });
+  const results = await Promise.allSettled([job('a', 20), job('b', 1, true), job('c', 5)]);
+  assert.deepEqual(events, ['start a', 'end a', 'start b', 'end b', 'start c', 'end c']);
+  assert.deepEqual(results.map((result) => result.status), ['fulfilled', 'rejected', 'fulfilled']);
+  assert.equal(queue.size, 0);
+});
+
+test('a stopped queue rejects jobs that have not started', async () => {
+  const queue = new JobQueue();
+  let ran = false;
+  const running = queue.run(() => new Promise((resolve) => setTimeout(() => resolve('done'), 10)));
+  const waiting = queue.run(async () => void (ran = true));
+  waiting.catch(() => {});
+  await new Promise((resolve) => setImmediate(resolve));
+  queue.stop();
+  assert.equal(await running, 'done');
+  await assert.rejects(waiting, /Shutting down/);
+  assert.equal(ran, false);
+});

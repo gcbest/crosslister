@@ -1,0 +1,113 @@
+import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
+import path from 'node:path';
+import { JobQueue } from './queue.ts';
+import type { Listing } from './types.ts';
+
+interface StoreData {
+  version: 1;
+  listings: Listing[];
+  /** Alert key -> time posted, so repeated checks do not repeat the same alert. */
+  alerts: Record<string, string>;
+}
+
+/** One JSON file. Writes are serialized and land through temp file + rename. */
+export class ListingStore {
+  readonly #file: string;
+  readonly #writes = new JobQueue();
+  #data: StoreData = { version: 1, listings: [], alerts: {} };
+
+  constructor(file: string) {
+    this.#file = file;
+  }
+
+  async load(): Promise<void> {
+    let text: string;
+    try {
+      text = await readFile(this.#file, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    let data: StoreData;
+    try {
+      data = JSON.parse(text) as StoreData;
+      if (data.version !== 1 || !Array.isArray(data.listings)) throw new Error('unexpected shape');
+    } catch (error) {
+      // Refuse to start rather than overwrite the only record of what is listed where.
+      throw new Error(`${this.#file} is unreadable (${(error as Error).message}). Fix or move it, then restart.`);
+    }
+    this.#data = { ...data, alerts: data.alerts ?? {} };
+  }
+
+  all(): Listing[] {
+    return structuredClone(this.#data.listings);
+  }
+
+  get(id: string): Listing | undefined {
+    return structuredClone(this.#data.listings.find((listing) => listing.id === id));
+  }
+
+  findByThread(threadTs: string): Listing | undefined {
+    return structuredClone(this.#data.listings.find((listing) => listing.threadTs === threadTs));
+  }
+
+  /** Adds the listing unless its Slack message is already tracked. */
+  insert(listing: Listing): Promise<boolean> {
+    return this.#write((data) => {
+      if (data.listings.some((known) => known.threadTs === listing.threadTs)) return false;
+      data.listings.push(structuredClone(listing));
+      return true;
+    });
+  }
+
+  /** Read-modify-write under the write lock, so callers can check and claim in one step. */
+  async update(id: string, change: (listing: Listing) => void): Promise<Listing> {
+    return this.#write((data) => {
+      const listing = data.listings.find((candidate) => candidate.id === id);
+      if (!listing) throw new Error(`Unknown listing ${id}`);
+      change(listing);
+      listing.updatedAt = new Date().toISOString();
+      return structuredClone(listing);
+    });
+  }
+
+  /** Records an alert. False if it was already recorded. */
+  addAlert(key: string): Promise<boolean> {
+    return this.#write((data) => {
+      if (Object.hasOwn(data.alerts, key)) return false;
+      data.alerts[key] = new Date().toISOString();
+      return true;
+    });
+  }
+
+  async clearAlert(key: string): Promise<void> {
+    if (!Object.hasOwn(this.#data.alerts, key)) return;
+    await this.#write((data) => {
+      delete data.alerts[key];
+    });
+  }
+
+  #write<T>(change: (data: StoreData) => T): Promise<T> {
+    return this.#writes.run(async () => {
+      const next = structuredClone(this.#data);
+      const result = change(next);
+      await mkdir(path.dirname(this.#file), { recursive: true });
+      const temp = `${this.#file}.${process.pid}.tmp`;
+      try {
+        const handle = await open(temp, 'w', 0o600);
+        try {
+          await handle.writeFile(`${JSON.stringify(next, null, 2)}\n`);
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+        await rename(temp, this.#file);
+      } catch (error) {
+        await rm(temp, { force: true });
+        throw error;
+      }
+      this.#data = next; // only after it is safely on disk
+      return result;
+    });
+  }
+}

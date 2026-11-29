@@ -1,0 +1,181 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import type { TestContext } from 'node:test';
+import { App } from '../src/app.ts';
+import type { AppOptions } from '../src/app.ts';
+import { JobQueue } from '../src/queue.ts';
+import type { DownloadedImage } from '../src/slack-api.ts';
+import { ListingStore } from '../src/store.ts';
+import type { BrowserAgent, DelistResult, Draft, DraftWriter, Listing, Platform, PlatformState, PublishMode, PublishResult, SalesResult } from '../src/types.ts';
+
+export const CHANNEL = 'C0123456789';
+export const USER = 'U_SELLER';
+export const BOT = 'U_BOT';
+
+export const DRAFT: Draft = {
+  title: 'Patagonia Better Sweater Fleece Jacket Mens Navy',
+  description: 'Warm navy fleece jacket.',
+  price: 45,
+  condition: 'Good',
+  brand: 'Patagonia',
+  categoryHint: 'Men > Coats & Jackets',
+  shippingTier: 'medium',
+  flaws: 'Slight scuff on back',
+};
+
+export function tempDir(t: TestContext): string {
+  const directory = mkdtempSync(path.join(tmpdir(), 'crosslister-test-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+export function platform(status: PlatformState['status'], extra: Partial<PlatformState> = {}): PlatformState {
+  return { status, attempts: status === 'pending' ? 0 : 1, updatedAt: '2026-11-01T00:00:00.000Z', ...extra };
+}
+
+export function makeListing(extra: Partial<Listing> = {}): Listing {
+  return {
+    id: 'one',
+    channel: CHANNEL,
+    threadTs: '100.1',
+    userId: USER,
+    note: '',
+    files: [],
+    photos: [],
+    draft: { ...DRAFT },
+    status: 'listed',
+    mode: 'live',
+    platforms: {
+      ebay: platform('published', { url: 'https://www.ebay.com/itm/111111111111', platformItemId: '111111111111' }),
+      mercari: platform('published', { url: 'https://www.mercari.com/us/item/m22222222222/', platformItemId: 'm22222222222' }),
+    },
+    delistedFrom: [],
+    saleKeys: [],
+    createdAt: '2026-11-01T00:00:00.000Z',
+    updatedAt: '2026-11-01T00:00:00.000Z',
+    ...extra,
+  };
+}
+
+export class FakeSlack {
+  posts: { text: string; threadTs?: string }[] = [];
+  downloads: string[] = [];
+  failDownloads = new Set<string>();
+  failPosts = false;
+
+  async postMessage(_channel: string, text: string, threadTs?: string): Promise<void> {
+    if (this.failPosts) throw new Error('slack down');
+    this.posts.push({ text, threadTs });
+  }
+  async downloadImage(url: string): Promise<DownloadedImage> {
+    this.downloads.push(url);
+    if (this.failDownloads.has(url)) throw new Error('download failed');
+    return { data: Buffer.from('img'), contentType: 'image/jpeg' };
+  }
+  said(pattern: RegExp): number {
+    return this.posts.filter((post) => pattern.test(post.text)).length;
+  }
+}
+
+export class FakeDrafts implements DraftWriter {
+  created: { photos: string[]; note: string }[] = [];
+  revised: string[] = [];
+  onCreate: () => Promise<Draft> = async () => ({ ...DRAFT });
+  onRevise: (draft: Draft, instruction: string) => Promise<Draft> = async (draft) => ({ ...draft, title: 'Revised by AI' });
+
+  create(photos: string[], note: string): Promise<Draft> {
+    this.created.push({ photos, note });
+    return this.onCreate();
+  }
+  revise(draft: Draft, instruction: string): Promise<Draft> {
+    this.revised.push(instruction);
+    return this.onRevise(draft, instruction);
+  }
+}
+
+export class FakeBrowser implements BrowserAgent {
+  calls: string[] = [];
+  concurrent = 0;
+  maxConcurrent = 0;
+  onPublish: (listing: Listing, on: Platform, mode: PublishMode) => PublishResult | Promise<PublishResult> = (_l, on, mode) => ({
+    status: mode === 'live' ? 'published' : 'draft',
+    url: on === 'ebay' ? 'https://www.ebay.com/itm/111111111111' : 'https://www.mercari.com/us/item/m22222222222/',
+  });
+  onSales: (on: Platform) => SalesResult | Promise<SalesResult> = () => ({ status: 'ok', items: [] });
+  onDelist: (listing: Listing, on: Platform) => DelistResult | Promise<DelistResult> = () => ({ status: 'delisted' });
+
+  publish(listing: Listing, on: Platform, mode: PublishMode): Promise<PublishResult> {
+    return this.#record(`publish ${on} ${mode}`, () => this.onPublish(listing, on, mode));
+  }
+  checkSales(on: Platform): Promise<SalesResult> {
+    return this.#record(`sales ${on}`, () => this.onSales(on));
+  }
+  delist(listing: Listing, on: Platform): Promise<DelistResult> {
+    return this.#record(`delist ${on} ${listing.id}`, () => this.onDelist(listing, on));
+  }
+  async #record<T>(call: string, work: () => T | Promise<T>): Promise<T> {
+    this.calls.push(call);
+    this.concurrent += 1;
+    this.maxConcurrent = Math.max(this.maxConcurrent, this.concurrent);
+    try {
+      await new Promise((resolve) => setImmediate(resolve));
+      return await work();
+    } finally {
+      this.concurrent -= 1;
+    }
+  }
+}
+
+export interface Harness {
+  app: App;
+  slack: FakeSlack;
+  drafts: FakeDrafts;
+  browser: FakeBrowser;
+  store: ListingStore;
+  dataDir: string;
+  /** Sends a thread reply and waits for everything it causes. */
+  reply(text: string, threadTs?: string): Promise<void>;
+  send(event: Record<string, unknown>, eventId?: string): void;
+  channel(text: string): Promise<void>;
+  listing(id?: string): Listing;
+}
+
+let counter = 0;
+
+export async function harness(t: TestContext, options: Partial<AppOptions> = {}, listings: Listing[] = []): Promise<Harness> {
+  const dataDir = tempDir(t);
+  const store = new ListingStore(path.join(dataDir, 'listings.json'));
+  for (const listing of listings) await store.insert(listing);
+  const slack = new FakeSlack();
+  const drafts = new FakeDrafts();
+  const browser = new FakeBrowser();
+  const app = new App(
+    { channelId: CHANNEL, botUserId: BOT, allowedUserIds: [], publishMode: 'draft', saleCheckIntervalMinutes: 0, dryRun: false, dataDir, ...options },
+    { slack, store, queue: new JobQueue(), drafts, browser, log: () => {} },
+  );
+  const send = (event: Record<string, unknown>, eventId?: string) => {
+    counter += 1;
+    app.handleEvent({ event_id: eventId ?? `Ev${counter}`, event: { type: 'message', channel: CHANNEL, user: USER, ts: `9000.${counter}`, ...event } });
+  };
+  return {
+    app, slack, drafts, browser, store, dataDir, send,
+    async reply(text, threadTs = '100.1') {
+      send({ text, thread_ts: threadTs });
+      await app.idle();
+    },
+    async channel(text) {
+      send({ text });
+      await app.idle();
+    },
+    listing(id) {
+      const found = id ? store.get(id) : store.all()[0];
+      if (!found) throw new Error('no listing');
+      return found;
+    },
+  };
+}
+
+export function photo(name: string): Record<string, unknown> {
+  return { name, mimetype: 'image/jpeg', url_private_download: `https://files.slack.com/${name}` };
+}
