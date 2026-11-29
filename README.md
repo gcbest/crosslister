@@ -42,9 +42,12 @@ Post photos of one item, with a note if you like: `$45, slight scuff on back, he
 | --- | --- |
 | `go`, `yes`, `y` | Lists it using `PUBLISH_MODE` |
 | `go live`, `go draft` | Lists it that way. `go live` also publishes drafts saved earlier |
-| `price 40`, `$40`, `title ...`, `description ...`, `condition good`, `brand ...`, `category ...`, `shipping small`, `flaws ...` | Edits the draft. Chain them: `price 40, shipping heavy, go` |
-| anything else | Applied to the draft by AI, then shown again before anything is published |
-| `retry` | Tries again whatever failed |
+| `price 40`, `$40`, `title ...`, `description ...`, `condition good`, `brand ...`, `category ...`, `shipping small`, `flaws ...` | Edits the draft (even after listing). Chain them: `price 40, shipping heavy, go` or `price 35, update` |
+| attach extra photo(s) | Appends them in order (before listing, included on `go`; after listing, pushed on `update`—or attach with `update` to push immediately) |
+| `update`, `update ebay`, `update mercari` | Pushes draft edits and newly attached photos to the live or draft listing(s) on eBay/Mercari |
+| `update <note>` | AI-edits the draft of an already-listed item and shows it before pushing |
+| anything else | Before listing: applied to the draft by AI, then shown again. After listing: ignored unless you attach photos or start with `update` |
+| `retry` | Tries again whatever failed (drafting, publishing, updating, or delisting) |
 | `live <link>` | You published a draft yourself: watch that listing for a sale |
 | `sold ebay`, `sold mercari` | Takes it off the other site |
 | `sold`, `delist` | Takes it off both |

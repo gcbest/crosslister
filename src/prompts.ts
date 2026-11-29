@@ -102,3 +102,45 @@ ${rules(platform)}
 End with one JSON object:
 {"status": "delisted | already_gone | sold | needs_human | error", "notes": "short", "error": "reason when needs_human or error, else null"}`;
 }
+
+export function updatePrompt(listing: Listing, platform: Platform, newPhotos: string[]): string {
+  const draft = listing.draft;
+  if (!draft) throw new Error('Listing has no draft');
+  const state = listing.platforms[platform];
+  const name = PLATFORM_NAMES[platform];
+  const isDraft = state.status === 'draft';
+  const target = {
+    url: state.url ?? null,
+    platformItemId: state.platformItemId ?? null,
+    currentStatus: state.status,
+  };
+  const photoBlock =
+    newPhotos.length > 0
+      ? `\nAdditional photos to upload (append to existing photos without duplicating them):\n${newPhotos.map((photo) => `- ${photo}`).join('\n')}\n`
+      : '\nDo not remove or re-upload existing photos.\n';
+  const saveRule = isDraft
+    ? 'Save the updated draft. Do NOT publish it live.'
+    : 'Save/update the live listing and confirm on the page that the changes were saved.';
+  return `Update one existing ${name} listing in place. Never create a duplicate listing.
+
+Existing listing:
+${JSON.stringify(target, null, 2)}
+
+Updated item details:
+${JSON.stringify(draft, null, 2)}
+${photoBlock}
+Steps:
+1. Open the existing listing URL. Without one, find it among your own listings or drafts at ${SITES[platform].selling} by item ID or title.
+2. Make sure it is the same listing. If several match, or you are not sure, change nothing and return "needs_human".
+3. If it already has a buyer or an order in progress, change nothing and return "sold".
+4. If it is already ended, deactivated or deleted, return "already_gone".
+5. Open the edit / revise form for this listing.
+6. Update title, description (mention flaws if any), price (${draft.price} USD), condition, brand, category (if changeable), and shipping tier ("${draft.shippingTier}") to match the updated item details above.${newPhotos.length > 0 ? ' Upload the additional photos listed above.' : ''}
+7. ${saveRule}
+Touch no other listing.
+
+${rules(platform)}
+
+End with one JSON object:
+{"status": "updated | already_gone | sold | needs_human | error", "url": "listing URL or null", "platformItemId": "${platform === 'ebay' ? 'the 12-digit item number' : 'the m-number'} or null", "notes": "short", "error": "reason when needs_human or error, else null"}`;
+}

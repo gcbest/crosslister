@@ -365,6 +365,7 @@ function markPlatformSold(listing: Listing, platform: Platform): void {
   state.status = 'sold';
   state.updatedAt = new Date().toISOString();
   delete state.delist;
+  delete state.update;
 }
 
 function applyDelist(listing: Listing, platform: Platform, result: DelistResult): void {
@@ -378,6 +379,7 @@ function applyDelist(listing: Listing, platform: Platform, result: DelistResult)
     state.status = 'delisted';
     state.delistedAt = state.updatedAt = new Date().toISOString();
     delete state.delist;
+    delete state.update;
     if (!listing.delistedFrom.includes(platform)) listing.delistedFrom.push(platform);
   } else {
     state.delist = { status: result.status, attempts: (state.delist?.attempts ?? 0) + 1, detail: result.detail };

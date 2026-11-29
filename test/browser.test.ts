@@ -106,3 +106,30 @@ test('sales are parsed and bad rows skipped', async () => {
   assert.deepEqual(result.items, [{ title: 'Mug', url: 'https://www.ebay.com/itm/123456789012', platformItemId: '123456789012', soldAt: '2026-11-02' }]);
   assert.equal((await browser(json({ status: 'ok' })).agent.checkSales('ebay')).status, 'error');
 });
+
+test('update stages new photos, enforces browse proof, and parses outcomes', async (t) => {
+  const directory = tempDir(t);
+  const extra = path.join(directory, '03-tag.jpg');
+  writeFileSync(extra, 'tag-bytes');
+  let staged: string[] = [];
+  const { agent, requests } = browser(json({ status: 'updated', url: 'https://www.ebay.com/itm/111111111111' }), ['browse_click'], (request) => {
+    staged = [...request.prompt.matchAll(/^- (\/.*\.jpg)$/gm)].map((match) => match[1]!);
+    assert.deepEqual(staged.map((file) => path.basename(file)), ['03-tag.jpg']);
+    assert.equal(readFileSync(staged[0]!, 'utf8'), 'tag-bytes');
+  });
+  const live = await agent.update(makeListing(), 'ebay', [extra]);
+  assert.equal(live.status, 'updated');
+  assert.match(requests[0]!.prompt, /Never create a duplicate/);
+  assert.match(requests[0]!.prompt, /Save\/update the live listing/);
+  assert.ok(!existsSync(staged[0]!));
+
+  const draftPrompt = browser(json({ status: 'updated' }));
+  await draftPrompt.agent.update(makeListing({ platforms: { ebay: platform('draft'), mercari: platform('draft') } }), 'mercari', []);
+  assert.match(draftPrompt.requests[0]!.prompt, /Do NOT publish it live/);
+  assert.match(draftPrompt.requests[0]!.prompt, /Do not remove or re-upload existing photos/);
+
+  assert.equal((await browser(json({ status: 'updated' }), []).agent.update(makeListing(), 'ebay', [])).status, 'error');
+  assert.equal((await browser(new OpencodeTimeoutError('timed out')).agent.update(makeListing(), 'ebay', [])).status, 'needs_human');
+  assert.equal((await browser(json({ status: 'sold' })).agent.update(makeListing(), 'ebay', [])).status, 'sold');
+  assert.equal((await browser(json({ status: 'already_gone' })).agent.update(makeListing(), 'ebay', [])).status, 'already_gone');
+});

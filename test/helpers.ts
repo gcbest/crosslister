@@ -7,7 +7,19 @@ import type { AppOptions } from '../src/app.ts';
 import { JobQueue } from '../src/queue.ts';
 import type { DownloadedImage } from '../src/slack-api.ts';
 import { ListingStore } from '../src/store.ts';
-import type { BrowserAgent, DelistResult, Draft, DraftWriter, Listing, Platform, PlatformState, PublishMode, PublishResult, SalesResult } from '../src/types.ts';
+import type {
+  BrowserAgent,
+  DelistResult,
+  Draft,
+  DraftWriter,
+  Listing,
+  Platform,
+  PlatformState,
+  PublishMode,
+  PublishResult,
+  SalesResult,
+  UpdateResult,
+} from '../src/types.ts';
 
 export const CHANNEL = 'C0123456789';
 export const USER = 'U_SELLER';
@@ -81,32 +93,40 @@ export class FakeSlack {
 export class FakeDrafts implements DraftWriter {
   created: { photos: string[]; note: string }[] = [];
   revised: string[] = [];
+  revisedPhotos: string[][] = [];
   onCreate: () => Promise<Draft> = async () => ({ ...DRAFT });
-  onRevise: (draft: Draft, instruction: string) => Promise<Draft> = async (draft) => ({ ...draft, title: 'Revised by AI' });
+  onRevise: (draft: Draft, instruction: string, photos?: string[]) => Promise<Draft> = async (draft) => ({ ...draft, title: 'Revised by AI' });
 
   create(photos: string[], note: string): Promise<Draft> {
     this.created.push({ photos, note });
     return this.onCreate();
   }
-  revise(draft: Draft, instruction: string): Promise<Draft> {
+  revise(draft: Draft, instruction: string, photos: string[] = []): Promise<Draft> {
     this.revised.push(instruction);
-    return this.onRevise(draft, instruction);
+    this.revisedPhotos.push(photos);
+    return this.onRevise(draft, instruction, photos);
   }
 }
 
 export class FakeBrowser implements BrowserAgent {
   calls: string[] = [];
+  updatedPhotos: { platform: Platform; photos: string[] }[] = [];
   concurrent = 0;
   maxConcurrent = 0;
   onPublish: (listing: Listing, on: Platform, mode: PublishMode) => PublishResult | Promise<PublishResult> = (_l, on, mode) => ({
     status: mode === 'live' ? 'published' : 'draft',
     url: on === 'ebay' ? 'https://www.ebay.com/itm/111111111111' : 'https://www.mercari.com/us/item/m22222222222/',
   });
+  onUpdate: (listing: Listing, on: Platform, newPhotos: string[]) => UpdateResult | Promise<UpdateResult> = () => ({ status: 'updated' });
   onSales: (on: Platform) => SalesResult | Promise<SalesResult> = () => ({ status: 'ok', items: [] });
   onDelist: (listing: Listing, on: Platform) => DelistResult | Promise<DelistResult> = () => ({ status: 'delisted' });
 
   publish(listing: Listing, on: Platform, mode: PublishMode): Promise<PublishResult> {
     return this.#record(`publish ${on} ${mode}`, () => this.onPublish(listing, on, mode));
+  }
+  update(listing: Listing, on: Platform, newPhotos: string[]): Promise<UpdateResult> {
+    this.updatedPhotos.push({ platform: on, photos: newPhotos });
+    return this.#record(`update ${on} ${listing.id}`, () => this.onUpdate(listing, on, newPhotos));
   }
   checkSales(on: Platform): Promise<SalesResult> {
     return this.#record(`sales ${on}`, () => this.onSales(on));
@@ -134,8 +154,8 @@ export interface Harness {
   browser: FakeBrowser;
   store: ListingStore;
   dataDir: string;
-  /** Sends a thread reply and waits for everything it causes. */
-  reply(text: string, threadTs?: string): Promise<void>;
+  /** Sends a thread reply (optionally with files) and waits for everything it causes. */
+  reply(text: string, threadTs?: string, files?: Record<string, unknown>[]): Promise<void>;
   send(event: Record<string, unknown>, eventId?: string): void;
   channel(text: string): Promise<void>;
   listing(id?: string): Listing;
@@ -160,8 +180,8 @@ export async function harness(t: TestContext, options: Partial<AppOptions> = {},
   };
   return {
     app, slack, drafts, browser, store, dataDir, send,
-    async reply(text, threadTs = '100.1') {
-      send({ text, thread_ts: threadTs });
+    async reply(text, threadTs = '100.1', files) {
+      send({ text, thread_ts: threadTs, ...(files ? { subtype: 'file_share', files } : {}) });
       await app.idle();
     },
     async channel(text) {

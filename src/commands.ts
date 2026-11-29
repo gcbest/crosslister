@@ -10,6 +10,7 @@ export type ThreadCommand =
       /** Text that is not a known command, for the AI to apply as an edit. */
       freeform: string;
       go?: { mode?: PublishMode };
+      update?: { platform?: Platform };
     }
   | { kind: 'cancel' }
   | { kind: 'retry' }
@@ -97,15 +98,18 @@ function parseEdits(text: string): ThreadCommand {
     }
     if (!segment) continue;
     const go = /^(?:go|yes|y)(?: (live|draft))?$/.exec(simplify(segment));
+    const update = /^update(?: (?:on )?(ebay|mercari|both))?$/.exec(simplify(segment));
     const price = /^(?:price\s*(?:to|:|=)?\s*)?(\$\s*[\d.,]+|[\d.,]+(?=\s*$))$/i.exec(segment);
     const edit =
       /^(price|title|description|desc|condition|brand|category|shipping|ship|flaws?)(?:\s*[:=]\s*|\s+)(\S[\s\S]*)$/i.exec(segment);
     const bareNumber = price && !/^price|^\$/i.test(segment);
-    if (go || (price && !bareNumber) || (edit && startsField(edit[1]!, edit[2]!, field))) {
+    if (go || update || (price && !bareNumber) || (edit && startsField(edit[1]!, edit[2]!, field))) {
       value = value.replace(/[,;\s]+$/, '');
       finish();
       if (go) {
         command.go = go[1] ? { mode: go[1] as PublishMode } : {};
+      } else if (update) {
+        command.update = update[1] && update[1] !== 'both' ? { platform: update[1] as Platform } : {};
       } else if (price) {
         applyField(command, 'price', price[1]!);
       } else {
@@ -116,7 +120,13 @@ function parseEdits(text: string): ThreadCommand {
     } else if (FREE_TEXT.has(field)) {
       value += part.startsWith(' ') ? part : ` ${part}`.slice(value.endsWith('\n') ? 1 : 0);
     } else {
-      freeform.push(segment);
+      const updateInstruction = /^update\s+(\S[\s\S]*)$/i.exec(segment);
+      if (updateInstruction && !command.update) {
+        command.update = {};
+        freeform.push(updateInstruction[1]!.trim());
+      } else {
+        freeform.push(segment);
+      }
     }
   }
   finish();

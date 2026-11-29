@@ -41,6 +41,13 @@ export interface DelistState {
   detail?: string;
 }
 
+/** An update to an existing listing on this site that is queued, running, or needs retry. */
+export interface UpdateState {
+  status: 'queued' | 'updating' | 'needs_human' | 'error';
+  attempts: number;
+  detail?: string;
+}
+
 export interface PlatformState {
   status: PlatformStatus;
   attempts: number;
@@ -49,7 +56,9 @@ export interface PlatformState {
   detail?: string;
   publishedAt?: string;
   delistedAt?: string;
+  uploadedPhotoCount?: number;
   delist?: DelistState;
+  update?: UpdateState;
   updatedAt: string;
 }
 
@@ -116,9 +125,17 @@ export interface DelistResult {
   detail?: string;
 }
 
+export interface UpdateResult {
+  status: 'updated' | 'already_gone' | 'sold' | 'needs_human' | 'error';
+  url?: string;
+  platformItemId?: string;
+  detail?: string;
+}
+
 /** Everything the app asks of a browser. Swap the implementation to leave OpenCode Browse. */
 export interface BrowserAgent {
   publish(listing: Listing, platform: Platform, mode: PublishMode): Promise<PublishResult>;
+  update(listing: Listing, platform: Platform, newPhotos: string[]): Promise<UpdateResult>;
   checkSales(platform: Platform): Promise<SalesResult>;
   delist(listing: Listing, platform: Platform): Promise<DelistResult>;
 }
@@ -126,7 +143,7 @@ export interface BrowserAgent {
 /** Everything the app asks of a vision/text model. */
 export interface DraftWriter {
   create(photos: string[], note: string): Promise<Draft>;
-  revise(draft: Draft, instruction: string): Promise<Draft>;
+  revise(draft: Draft, instruction: string, photos?: string[]): Promise<Draft>;
 }
 
 /** Posts to the configured channel, or in a thread of it. */

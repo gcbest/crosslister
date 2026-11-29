@@ -5,7 +5,7 @@ import { findJsonObjects, optionalString } from './json.ts';
 import type { JsonObject } from './json.ts';
 import { OpencodeTimeoutError } from './opencode.ts';
 import type { OpencodeResult, OpencodeRunner } from './opencode.ts';
-import { delistPrompt, publishPrompt, salesPrompt } from './prompts.ts';
+import { delistPrompt, publishPrompt, salesPrompt, updatePrompt } from './prompts.ts';
 import { PLATFORM_NAMES } from './types.ts';
 import type {
   BrowserAgent,
@@ -16,6 +16,7 @@ import type {
   PublishResult,
   SalesResult,
   SoldItem,
+  UpdateResult,
 } from './types.ts';
 import { itemIdFromUrl, normalizeItemId, platformUrl } from './urls.ts';
 
@@ -35,19 +36,35 @@ export class OpencodeBrowser implements BrowserAgent {
   }
 
   async publish(listing: Listing, platform: Platform, mode: PublishMode): Promise<PublishResult> {
-    // Browse may only read uploads from temp folders, so hand it copies there.
-    const staging = await realpath(await mkdtemp(path.join(tmpdir(), 'slack-crosslister-')));
-    try {
-      const photos: string[] = [];
-      for (const photo of listing.photos) {
-        const copy = path.join(staging, path.basename(photo));
-        await copyFile(photo, copy);
-        photos.push(copy);
-      }
+    return this.#withStagedPhotos(listing.photos, async (photos) => {
       const prompt = publishPrompt(listing, platform, mode, photos);
       const reply = await this.#ask(prompt, `crosslister: publish ${platform}`, true);
       if ('status' in reply) return reply;
       return parsePublish(reply.json, platform, mode);
+    });
+  }
+
+  async update(listing: Listing, platform: Platform, newPhotos: string[]): Promise<UpdateResult> {
+    return this.#withStagedPhotos(newPhotos, async (photos) => {
+      const prompt = updatePrompt(listing, platform, photos);
+      const reply = await this.#ask(prompt, `crosslister: update ${platform}`, true);
+      if ('status' in reply) return reply;
+      return parseUpdate(reply.json, platform);
+    });
+  }
+
+  async #withStagedPhotos<T>(sourcePhotos: string[], work: (staged: string[]) => Promise<T>): Promise<T> {
+    if (sourcePhotos.length === 0) return work([]);
+    // Browse may only read uploads from temp folders, so hand it copies there.
+    const staging = await realpath(await mkdtemp(path.join(tmpdir(), 'slack-crosslister-')));
+    try {
+      const photos: string[] = [];
+      for (const photo of sourcePhotos) {
+        const copy = path.join(staging, path.basename(photo));
+        await copyFile(photo, copy);
+        photos.push(copy);
+      }
+      return await work(photos);
     } finally {
       await rm(staging, { recursive: true, force: true });
     }
@@ -140,4 +157,14 @@ function parseDelist(json: JsonObject): DelistResult {
   const status = statusOf(json);
   if (status === 'delisted' || status === 'already_gone' || status === 'sold') return { status, detail: detailOf(json) };
   return { status: 'error', detail: `Unexpected status "${status}" from opencode` };
+}
+
+function parseUpdate(json: JsonObject, platform: Platform): UpdateResult {
+  const url = platformUrl(platform, optionalString(json['url']));
+  const platformItemId = itemIdFromUrl(platform, url) ?? normalizeItemId(platform, optionalString(json['platformItemId']));
+  const status = statusOf(json);
+  if (status === 'updated' || status === 'already_gone' || status === 'sold') {
+    return { status, url, platformItemId, detail: detailOf(json) };
+  }
+  return { status: 'error', url, platformItemId, detail: `Unexpected status "${status}" from opencode` };
 }

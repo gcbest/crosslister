@@ -28,12 +28,23 @@ export function photoFilename(index: number, name: string, contentType: string):
   return `${String(index + 1).padStart(2, '0')}-${safe || 'photo'}.${extension || 'img'}`;
 }
 
+/** Next 0-based index for appended photos, never colliding with existing numbered files. */
+export function nextPhotoIndex(existingPaths: string[]): number {
+  let next = existingPaths.length;
+  for (const file of existingPaths) {
+    const match = /^(\d+)-/.exec(path.basename(file));
+    if (match) next = Math.max(next, Number(match[1]));
+  }
+  return next;
+}
+
 /** Saves every image it can, in order, and reports the ones it could not. */
 export async function savePhotos(
   files: SlackFileRef[],
   directory: string,
   download: (url: string) => Promise<DownloadedImage>,
   log: Logger,
+  startIndex = 0,
 ): Promise<{ photos: string[]; failures: string[] }> {
   await mkdir(directory, { recursive: true });
   const photos: string[] = [];
@@ -41,7 +52,7 @@ export async function savePhotos(
   for (const [index, file] of files.entries()) {
     try {
       const image = await download(file.url);
-      const target = path.join(directory, photoFilename(index, file.name, image.contentType));
+      const target = path.join(directory, photoFilename(startIndex + index, file.name, image.contentType));
       await writeFile(target, image.data);
       photos.push(await toJpegIfHeic(target, log));
     } catch (error) {

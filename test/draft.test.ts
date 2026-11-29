@@ -36,6 +36,10 @@ test('revises the current draft', async () => {
   const { writer, requests } = runner(JSON.stringify({ ...DRAFT, price: 30 }));
   assert.equal((await writer.revise(DRAFT, 'cheaper')).price, 30);
   assert.ok(requests[0]!.prompt.includes(DRAFT.title) && requests[0]!.prompt.includes('cheaper'));
+  assert.deepEqual(requests[0]!.files, []);
+  await writer.revise(DRAFT, 'note the scuff shown here', ['/p/03-scuff.jpg']);
+  assert.deepEqual(requests[1]!.files, ['/p/03-scuff.jpg']);
+  assert.match(requests[1]!.prompt, /New photos of the item are attached/);
 });
 
 test('a model without vision gets a useful error', async () => {

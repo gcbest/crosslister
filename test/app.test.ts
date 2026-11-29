@@ -220,13 +220,116 @@ test('live marks hand-published drafts as live, with the new link', async (t) =>
   assert.equal(h.listing().platforms.mercari.status, 'published');
 });
 
-test('chat under a finished listing is left alone', async (t) => {
+test('chat under a finished listing is left alone, while explicit edits prepare an update', async (t) => {
   const h = await harness(t, {}, [makeListing()]);
   await h.reply('so happy with this one');
   assert.equal(h.slack.posts.length, 0);
   assert.equal(h.drafts.revised.length, 0);
   await h.reply('price 20');
-  assert.equal(h.slack.said(/edit it there/), 1);
+  assert.equal(h.listing().draft!.price, 20);
+  assert.deepEqual(h.browser.calls, []);
+  assert.equal(h.slack.said(/Reply "update" to push/), 1);
+});
+
+test('adding extra photos in a thread reply before publishing includes all of them', async (t) => {
+  const h = await harness(t);
+  h.send({ ts: '100.1', subtype: 'file_share', text: '$45', files: [photo('front.jpg'), photo('back.jpg')] });
+  await h.app.idle();
+  assert.equal(h.listing().photos.length, 2);
+
+  await h.reply('', '100.1', [photo('tag.jpg')]);
+  assert.equal(h.listing().photos.length, 3);
+  assert.match(h.listing().photos[2]!, /03-tag\.jpg$/);
+  assert.equal(h.slack.said(/Added 1 photo \(total 3\)/), 1);
+
+  await h.reply('mention the small scuff shown here', '100.1', [photo('scuff.jpg')]);
+  assert.equal(h.listing().photos.length, 4);
+  assert.match(h.listing().photos[3]!, /04-scuff\.jpg$/);
+  assert.deepEqual(h.drafts.revisedPhotos.at(-1), [h.listing().photos[3]]);
+  assert.equal(h.listing().draft!.title, 'Revised by AI');
+
+  let seenPhotos: string[] = [];
+  h.browser.onPublish = (listing) => ((seenPhotos = [...listing.photos]), { status: 'published' });
+  await h.reply('go live', '100.1');
+  assert.equal(seenPhotos.length, 4);
+  assert.equal(h.listing().platforms.ebay.uploadedPhotoCount, 4);
+  assert.equal(h.listing().platforms.mercari.uploadedPhotoCount, 4);
+});
+
+test('updating a listed item from a thread reply pushes edits and new photos', async (t) => {
+  const h = await harness(t, { publishMode: 'live' });
+  h.send({ ts: '100.1', subtype: 'file_share', text: '$45', files: [photo('front.jpg')] });
+  await h.app.idle();
+  await h.reply('go', '100.1');
+  h.browser.calls = [];
+
+  await h.reply('price 35, update', '100.1');
+  assert.equal(h.listing().draft!.price, 35);
+  assert.deepEqual(h.browser.calls, [`update ebay ${h.listing().id}`, `update mercari ${h.listing().id}`]);
+  assert.deepEqual(h.browser.updatedPhotos, [
+    { platform: 'ebay', photos: [] },
+    { platform: 'mercari', photos: [] },
+  ]);
+  assert.equal(h.slack.said(/Updated on eBay and Mercari/), 1);
+
+  h.browser.calls = [];
+  h.browser.updatedPhotos = [];
+  h.browser.onUpdate = (_l, on) => (on === 'mercari' ? { status: 'needs_human', detail: '2FA' } : { status: 'updated' });
+  await h.reply('update', '100.1', [photo('detail.jpg')]);
+  assert.equal(h.listing().photos.length, 2);
+  const newPhoto = h.listing().photos[1]!;
+  assert.deepEqual(h.browser.updatedPhotos, [
+    { platform: 'ebay', photos: [newPhoto] },
+    { platform: 'mercari', photos: [newPhoto] },
+  ]);
+  assert.equal(h.listing().platforms.ebay.uploadedPhotoCount, 2);
+  assert.equal(h.listing().platforms.mercari.uploadedPhotoCount, 1);
+  assert.equal(h.listing().platforms.mercari.update?.status, 'needs_human');
+  assert.equal(h.slack.said(/<@U_SELLER> Mercari update needs you/), 1);
+
+  h.browser.calls = [];
+  h.browser.updatedPhotos = [];
+  h.browser.onUpdate = () => ({ status: 'updated' });
+  await h.reply('retry', '100.1');
+  assert.deepEqual(h.browser.calls, [`update mercari ${h.listing().id}`]);
+  assert.deepEqual(h.browser.updatedPhotos, [{ platform: 'mercari', photos: [newPhoto] }]);
+  assert.equal(h.listing().platforms.mercari.uploadedPhotoCount, 2);
+  assert.equal(h.listing().platforms.mercari.update, undefined);
+});
+
+test('update supports single-platform targeting, AI preview, and sold discovery', async (t) => {
+  const h = await harness(t, {}, [makeListing()]);
+  await h.reply('update mention original box included');
+  assert.equal(h.listing().draft!.title, 'Revised by AI');
+  assert.deepEqual(h.browser.calls, [], 'AI update is shown before touching live sites');
+
+  await h.reply('update ebay');
+  assert.deepEqual(h.browser.calls, ['update ebay one']);
+
+  h.browser.calls = [];
+  h.browser.onUpdate = (_l, on) => (on === 'ebay' ? { status: 'sold' } : { status: 'updated' });
+  await h.reply('update');
+  assert.equal(h.listing().status, 'sold');
+  assert.equal(h.listing().soldOn, 'ebay');
+  assert.equal(h.listing().platforms.mercari.status, 'delisted');
+  assert.deepEqual(h.browser.calls, ['update ebay one', 'delist mercari one']);
+});
+
+test('restart recovery handles interrupted updates without re-running them', async (t) => {
+  const h = await harness(t, {}, [
+    makeListing({
+      platforms: {
+        ebay: platform('published', { update: { status: 'updating', attempts: 1 } }),
+        mercari: platform('published', { update: { status: 'queued', attempts: 0 } }),
+      },
+    }),
+  ]);
+  await h.app.recover();
+  assert.equal(h.listing().platforms.ebay.update?.status, 'needs_human');
+  assert.equal(h.listing().platforms.mercari.update?.status, 'error');
+  assert.equal(h.listing().platforms.ebay.status, 'published');
+  assert.equal(h.slack.said(/Updating was interrupted/), 1);
+  assert.deepEqual(h.browser.calls, []);
 });
 
 test('status lists open listings with price and links', async (t) => {

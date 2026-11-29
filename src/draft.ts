@@ -96,11 +96,12 @@ If you cannot see the photos, reply {"error": "cannot see photos"} instead of gu
 ${SCHEMA}`;
 }
 
-export function revisePrompt(draft: Draft, instruction: string): string {
+export function revisePrompt(draft: Draft, instruction: string, hasPhotos = false): string {
+  const photosNote = hasPhotos ? '\nNew photos of the item are attached; use what they show if relevant to the requested change.' : '';
   return `Here is the current listing draft:
 ${JSON.stringify(draft, null, 2)}
 
-Apply only this change from the seller and leave everything else as it is: ${JSON.stringify(instruction)}
+Apply only this change from the seller and leave everything else as it is: ${JSON.stringify(instruction)}${photosNote}
 If it does not ask for a change to the listing, reply {"error": "not an edit"}.
 
 ${SCHEMA}`;
@@ -130,8 +131,8 @@ export class OpencodeDraftWriter implements DraftWriter {
     }
   }
 
-  revise(draft: Draft, instruction: string): Promise<Draft> {
-    return this.#ask(revisePrompt(draft, instruction), 'crosslister: revise draft');
+  revise(draft: Draft, instruction: string, photos: string[] = []): Promise<Draft> {
+    return this.#ask(revisePrompt(draft, instruction, photos.length > 0), 'crosslister: revise draft', photos);
   }
 
   async #ask(prompt: string, title: string, files: string[] = []): Promise<Draft> {

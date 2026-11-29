@@ -79,3 +79,18 @@ test('anything else becomes freeform text', () => {
   assert.deepEqual(mixed.edits, { price: 40 });
   assert.equal(mixed.freeform, 'mention it comes with a case');
 });
+
+test('update variants and chained updates', () => {
+  assert.deepEqual(edit('update').update, {});
+  assert.deepEqual(edit('Update!').update, {});
+  assert.deepEqual(edit('update ebay').update, { platform: 'ebay' });
+  assert.deepEqual(edit('update on mercari').update, { platform: 'mercari' });
+  assert.deepEqual(edit('update both').update, {});
+  const chained = edit('price 35, flaws tiny scratch, update mercari');
+  assert.deepEqual(chained.edits, { price: 35, flaws: 'tiny scratch' });
+  assert.deepEqual(chained.update, { platform: 'mercari' });
+  assert.equal(chained.freeform, '');
+  const aiUpdate = edit('update mention original box included');
+  assert.deepEqual(aiUpdate.update, {});
+  assert.equal(aiUpdate.freeform, 'mention original box included');
+});

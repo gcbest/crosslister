@@ -14,7 +14,7 @@ export function listingTitle(listing: Listing): string {
   return escapeSlack(listing.draft?.title ?? 'Untitled item');
 }
 
-export function draftMessage(draft: Draft, mode: string, heading = 'Draft'): string {
+export function draftMessage(draft: Draft, mode: string, heading = 'Draft', footer?: string): string {
   const lines = [
     `${heading}:`,
     `Title: ${draft.title}`,
@@ -27,8 +27,12 @@ export function draftMessage(draft: Draft, mode: string, heading = 'Draft'): str
     '',
     draft.description,
     '',
-    `Reply "go" to ${mode === 'live' ? 'publish live' : 'save as drafts'} on eBay and Mercari, or "go live" / "go draft".`,
-    'Edit with e.g. "price 40, shipping heavy", or just say what to change. "cancel" to drop it.',
+    ...(footer
+      ? [footer]
+      : [
+          `Reply "go" to ${mode === 'live' ? 'publish live' : 'save as drafts'} on eBay and Mercari, or "go live" / "go draft".`,
+          'Edit with e.g. "price 40, shipping heavy", attach more photos, or just say what to change. "cancel" to drop it.',
+        ]),
   ];
   return escapeSlack(lines.join('\n'));
 }
@@ -48,6 +52,10 @@ export function platformLine(platform: Platform, state: PlatformState): string {
   let line = `${PLATFORM_NAMES[platform]}: ${labels[state.status]}`;
   if (state.url) line += ` ${escapeSlack(state.url)}`;
   if (state.detail) line += ` (${escapeSlack(state.detail)})`;
+  if (state.update) {
+    const updateLabels = { queued: 'update queued', updating: 'updating', needs_human: 'update needs you', error: 'update failed' };
+    line += ` [${updateLabels[state.update.status]}${state.update.detail ? `: ${escapeSlack(state.update.detail)}` : ''}]`;
+  }
   if (state.delist) line += ` [still to delist${state.delist.detail ? `: ${escapeSlack(state.delist.detail)}` : ''}]`;
   return line;
 }
@@ -58,7 +66,7 @@ export function platformLines(listing: Listing): string {
 
 /** Listings the user may still want to act on. */
 export function isOpen(listing: Listing): boolean {
-  if (PLATFORMS.some((platform) => listing.platforms[platform].delist)) return true;
+  if (PLATFORMS.some((platform) => listing.platforms[platform].delist || listing.platforms[platform].update)) return true;
   return !['sold', 'delisted', 'cancelled'].includes(listing.status);
 }
 
@@ -75,4 +83,4 @@ export function statusMessage(listings: Listing[], queued: number): string {
 
 export const CHANNEL_HELP =
   'Post photos with an optional note to start a listing. Channel commands: "status", "check sales".\n' +
-  'In a listing thread: "go", "go live", "go draft", edits, "retry", "cancel", "live <link>" after publishing a draft yourself, "sold ebay", "sold mercari", "sold", "delist".';
+  'In a listing thread: "go", "go live", "go draft", edits, attach extra photos, "update" (or "update ebay"/"update mercari"), "retry", "cancel", "live <link>", "sold ebay", "sold mercari", "sold", "delist".';

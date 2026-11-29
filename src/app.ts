@@ -3,7 +3,7 @@ import path from 'node:path';
 import { parseChannelCommand, parseThreadCommand, plainText } from './commands.ts';
 import type { ThreadCommand } from './commands.ts';
 import { CHANNEL_HELP, draftMessage, escapeSlack, platformLines, statusMessage } from './messages.ts';
-import { savePhotos } from './photos.ts';
+import { nextPhotoIndex, savePhotos } from './photos.ts';
 import { Publisher } from './publisher.ts';
 import type { JobQueue } from './queue.ts';
 import { SalesMonitor } from './sales.ts';
@@ -11,7 +11,7 @@ import type { DownloadedImage } from './slack-api.ts';
 import type { EventsApiPayload } from './slack-socket.ts';
 import type { ListingStore } from './store.ts';
 import { PLATFORM_NAMES, PLATFORMS } from './types.ts';
-import type { BrowserAgent, DraftWriter, Listing, Logger, PlatformState, PublishMode, SlackFileRef } from './types.ts';
+import type { BrowserAgent, DraftWriter, Listing, Logger, Platform, PlatformState, PublishMode, SlackFileRef } from './types.ts';
 import { itemIdFromUrl, platformUrl } from './urls.ts';
 
 export interface SlackClient {
@@ -82,7 +82,10 @@ export class App {
   async recover(): Promise<void> {
     for (const { id, threadTs, status, platforms } of this.#deps.store.all()) {
       const interrupted = PLATFORMS.filter((platform) => ['queued', 'publishing'].includes(platforms[platform].status));
-      if (status !== 'drafting' && status !== 'publishing' && interrupted.length === 0) continue;
+      const interruptedUpdates = PLATFORMS.filter((platform) =>
+        ['queued', 'updating'].includes(platforms[platform].update?.status ?? ''),
+      );
+      if (status !== 'drafting' && status !== 'publishing' && interrupted.length === 0 && interruptedUpdates.length === 0) continue;
       const listing = await this.#deps.store.update(id, (current) => {
         for (const platform of interrupted) {
           const state = current.platforms[platform];
@@ -91,13 +94,30 @@ export class App {
             state.detail = 'interrupted by a restart; check the site for a half-finished listing';
           } else state.status = 'pending';
         }
+        for (const platform of interruptedUpdates) {
+          const state = current.platforms[platform];
+          if (state.update?.status === 'updating') {
+            state.update = {
+              status: 'needs_human',
+              attempts: state.update.attempts,
+              detail: 'interrupted by a restart; check the site for partial changes',
+            };
+          } else if (state.update?.status === 'queued') {
+            state.update = { status: 'error', attempts: state.update.attempts, detail: 'interrupted by a restart' };
+          }
+        }
         if (current.status === 'drafting') current.status = 'error';
         if (current.status === 'publishing') {
           const listed = PLATFORMS.some((platform) => ['published', 'draft'].includes(current.platforms[platform].status));
           current.status = listed ? 'listed' : 'review';
         }
       });
-      const what = status === 'drafting' ? 'Drafting was interrupted.' : `Publishing was interrupted.\n${platformLines(listing)}`;
+      const what =
+        status === 'drafting'
+          ? 'Drafting was interrupted.'
+          : interruptedUpdates.length > 0 && status !== 'publishing' && interrupted.length === 0
+            ? `Updating was interrupted.\n${platformLines(listing)}`
+            : `Publishing was interrupted.\n${platformLines(listing)}`;
       await this.#say(`${what}\nReply "retry" to continue.`, threadTs);
     }
   }
@@ -118,12 +138,12 @@ export class App {
     if ((payload.event_id !== undefined && !this.#firstTime(`event:${payload.event_id}`)) || !fresh) return;
 
     const text = typeof event['text'] === 'string' ? event['text'] : '';
+    const files = imageFiles(event['files']);
     const threadTs = event['thread_ts'];
     if (typeof threadTs === 'string' && threadTs !== ts) {
-      this.#run('thread command', () => this.#inThread(threadTs, () => this.#handleThread(threadTs, text)));
+      this.#run('thread command', () => this.#inThread(threadTs, () => this.#handleThread(threadTs, text, files)));
       return;
     }
-    const files = imageFiles(event['files']);
     if (files.length > 0) this.#run('intake', () => this.#intake(ts, user, text, files));
     else this.#run('channel command', () => this.#handleChannel(text));
   }
@@ -203,7 +223,7 @@ export class App {
     }
   }
 
-  async #handleThread(threadTs: string, text: string): Promise<void> {
+  async #handleThread(threadTs: string, text: string, files: SlackFileRef[] = []): Promise<void> {
     const listing = this.#deps.store.findByThread(threadTs);
     if (!listing) return;
     const say = (message: string) => this.#say(message, threadTs);
@@ -226,12 +246,13 @@ export class App {
       case 'sold':
       case 'delist':
         if (listing.status === 'publishing') return say('Still publishing. Try again when that has finished.');
+        if (isUpdating(listing)) return say('Still updating. Try again when that has finished.');
         this.#run(command.kind, () =>
           command.kind === 'sold' ? this.#sales.soldCommand(listing, command.platform) : this.#sales.delistCommand(listing),
         );
         return;
       case 'edit':
-        return this.#edit(listing, command);
+        return this.#edit(listing, command, files);
     }
   }
 
@@ -258,9 +279,14 @@ export class App {
   async #retry(listing: Listing): Promise<void> {
     if (listing.status === 'drafting') return this.#say('Still drafting. One moment.', listing.threadTs);
     if (listing.status === 'publishing') return this.#say('Already publishing.', listing.threadTs);
+    if (isUpdating(listing)) return this.#say('Already updating.', listing.threadTs);
     if (PLATFORMS.some((platform) => listing.platforms[platform].delist)) {
       await this.#say('Trying to delist again.', listing.threadTs);
       this.#run('retry delist', () => this.#sales.retryDelists(listing.id));
+      return;
+    }
+    if (PLATFORMS.some((platform) => listing.platforms[platform].update)) {
+      await this.#update(listing, undefined, true);
       return;
     }
     if (listing.status === 'error') {
@@ -294,6 +320,7 @@ export class App {
         state.status = 'published';
         state.detail = undefined;
         state.publishedAt ??= new Date().toISOString();
+        state.uploadedPhotoCount ??= current.photos.length;
         if (url) {
           state.url = url;
           state.platformItemId = itemIdFromUrl(platform, url);
@@ -308,52 +335,117 @@ export class App {
     await this.#say(`Watching ${changed.join(' and ')} for a sale.\n${platformLines(updated)}`, listing.threadTs);
   }
 
-  async #edit(listing: Listing, command: Extract<ThreadCommand, { kind: 'edit' }>): Promise<void> {
+  async #edit(listing: Listing, command: Extract<ThreadCommand, { kind: 'edit' }>, files: SlackFileRef[] = []): Promise<void> {
     const say = (message: string) => this.#say(message, listing.threadTs);
     const hasEdits = Object.keys(command.edits).length > 0 || command.clear.length > 0 || command.errors.length > 0;
-    const unfinished = PLATFORMS.some((platform) =>
-      ['pending', 'needs_human', 'error'].includes(listing.platforms[platform].status),
-    );
+    const explicit = hasEdits || Boolean(command.go) || Boolean(command.update) || files.length > 0;
 
     if (listing.status === 'drafting') return say('Still drafting. One moment.');
-    if (listing.status === 'publishing') return hasEdits || command.go ? say('Already publishing.') : undefined;
-    if (!listing.draft || listing.status === 'error') return say('There is no draft yet. Reply "retry" to try again.');
+    if (listing.status === 'publishing') return explicit ? say('Already publishing.') : undefined;
+    if (isUpdating(listing)) return explicit ? say('Already updating.') : undefined;
     if (['sold', 'delisted', 'cancelled'].includes(listing.status)) {
-      return hasEdits || command.go ? say(`This listing is ${listing.status}.`) : undefined;
-    }
-    const editing = hasEdits || command.freeform !== '';
-    if (editing && !unfinished) {
-      // Plain chat under a finished listing is not an edit.
-      return hasEdits ? say('Already on both sites, so edit it there. Changes here would not reach them.') : undefined;
+      return explicit ? say(`This listing is ${listing.status}.`) : undefined;
     }
 
-    let draft = listing.draft;
+    let currentListing = listing;
+    let addedPhotos: string[] = [];
+    if (files.length > 0) {
+      const directory = path.join(this.#options.dataDir, 'photos', listing.id);
+      const saved = await savePhotos(
+        files,
+        directory,
+        (url) => this.#deps.slack.downloadImage(url),
+        this.#deps.log,
+        nextPhotoIndex(listing.photos),
+      );
+      if (saved.failures.length > 0) {
+        await say(`Skipped ${saved.failures.length} photo(s):\n${escapeSlack(saved.failures.join('\n'))}`);
+      }
+      if (saved.photos.length === 0) {
+        return say(`No photo could be downloaded. ${escapeSlack(saved.failures[0] ?? '')}`.trim());
+      }
+      addedPhotos = saved.photos;
+      currentListing = await this.#deps.store.update(listing.id, (current) => {
+        current.files.push(...files);
+        current.photos.push(...saved.photos);
+      });
+      if (!currentListing.draft || currentListing.status === 'error') {
+        return say(`Added ${addedPhotos.length} photo${addedPhotos.length === 1 ? '' : 's'} (total ${currentListing.photos.length}). Reply "retry" to draft.`);
+      }
+    }
+
+    if (!currentListing.draft || currentListing.status === 'error') {
+      return say('There is no draft yet. Reply "retry" to try again.');
+    }
+
+    const onSite = PLATFORMS.filter((platform) => ['published', 'draft'].includes(currentListing.platforms[platform].status));
+    const unfinished = PLATFORMS.some((platform) =>
+      ['pending', 'needs_human', 'error'].includes(currentListing.platforms[platform].status),
+    );
+    // Plain chat under a finished listing is ignored; AI edits there need photos or "update ...".
+    const wantsAiEdit = command.freeform !== '' && (unfinished || addedPhotos.length > 0 || Boolean(command.update));
+    const editing = hasEdits || wantsAiEdit;
+    if (!editing && addedPhotos.length === 0 && !command.go && !command.update) return;
+
+    let draft = currentListing.draft;
     const problems = [...command.errors];
     if (editing) {
       draft = { ...draft, ...command.edits };
       for (const field of command.clear) delete draft[field];
-      if (command.freeform) {
+      if (wantsAiEdit) {
         try {
-          draft = await this.#deps.drafts.revise(draft, command.freeform);
+          draft = await this.#deps.drafts.revise(draft, command.freeform, addedPhotos);
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error);
           problems.push(`I could not apply "${command.freeform}" (${reason})`);
         }
       }
       let saved = false;
-      await this.#deps.store.update(listing.id, (current) => {
+      currentListing = await this.#deps.store.update(listing.id, (current) => {
         // The AI edit takes a while; the listing may have been sold or delisted meanwhile.
         saved = current.status === 'review' || current.status === 'listed';
         if (saved) current.draft = draft;
       });
       if (!saved) return;
     }
+
+    const onSiteNames = onSite.map((platform) => PLATFORM_NAMES[platform]).join(' and ');
+    const footer =
+      onSite.length === 0
+        ? undefined
+        : unfinished
+          ? `Reply "update" to push changes to ${onSiteNames}, or "go" / "retry" for the rest.`
+          : `Reply "update" to push these changes to ${onSiteNames} (or "update ebay" / "update mercari").`;
+    const photoPrefix =
+      addedPhotos.length > 0
+        ? `Added ${addedPhotos.length} photo${addedPhotos.length === 1 ? '' : 's'} (total ${currentListing.photos.length}).`
+        : '';
+
     if (problems.length > 0) {
-      return say(`${escapeSlack(problems.join('\n'))}\n\n${draftMessage(draft, this.#options.publishMode)}`);
+      const head = photoPrefix ? `${photoPrefix}\n` : '';
+      return say(`${head}${escapeSlack(problems.join('\n'))}\n\n${draftMessage(draft, this.#options.publishMode, 'Draft', footer)}`);
     }
-    if (command.go && !command.freeform) return this.#publish(listing, command.go.mode ?? this.#options.publishMode);
-    // An AI-made change is always shown before anything is published.
-    if (editing) await say(draftMessage(draft, this.#options.publishMode, 'Updated draft'));
+    if (command.update && !wantsAiEdit) {
+      if (photoPrefix) await say(photoPrefix);
+      if (onSite.length === 0) return say('Nothing is on eBay or Mercari yet. Reply "go" to list it.');
+      return this.#update(currentListing, command.update.platform);
+    }
+    if (command.go && !wantsAiEdit) {
+      if (photoPrefix) await say(photoPrefix);
+      return this.#publish(currentListing, command.go.mode ?? this.#options.publishMode);
+    }
+    // An AI-made change is always shown before anything is published or pushed.
+    if (editing) {
+      const prefix = photoPrefix ? `${photoPrefix}\n\n` : '';
+      return say(`${prefix}${draftMessage(draft, this.#options.publishMode, 'Updated draft', footer)}`);
+    }
+    if (photoPrefix) {
+      const next =
+        onSite.length > 0
+          ? `Reply "update" to add them to ${onSiteNames}.`
+          : 'They will be included when you reply "go".';
+      await say(`${photoPrefix} ${next}`);
+    }
   }
 
   async #publish(listing: Listing, mode: PublishMode, retry = false): Promise<void> {
@@ -363,6 +455,17 @@ export class App {
     const verb = mode === 'live' ? 'Publishing live on' : 'Saving drafts on';
     await this.#say(`${verb} ${names}. This takes a few minutes.`, listing.threadTs);
     this.#run('publish', () => this.#publisher.publish(listing.id, platforms));
+  }
+
+  async #update(listing: Listing, target?: Platform, retryOnly = false): Promise<void> {
+    const platforms = await this.#publisher.claimUpdate(listing.id, target, retryOnly);
+    if (platforms.length === 0) {
+      const where = target ? ` on ${PLATFORM_NAMES[target]}` : '';
+      return this.#say(`Nothing to update${where}.\n${platformLines(listing)}`, listing.threadTs);
+    }
+    const names = platforms.map((platform) => PLATFORM_NAMES[platform]).join(', then ');
+    await this.#say(`Updating on ${names}. This takes a few minutes.`, listing.threadTs);
+    this.#run('update', () => this.#publisher.update(listing.id, platforms));
   }
 
   // ---- Plumbing --------------------------------------------------------------------------------
@@ -400,6 +503,12 @@ export class App {
     if (this.#seen.size > MAX_REMEMBERED_EVENTS) this.#seen.delete(this.#seen.values().next().value!);
     return true;
   }
+}
+
+function isUpdating(listing: Listing): boolean {
+  return PLATFORMS.some(
+    (platform) => listing.platforms[platform].update?.status === 'queued' || listing.platforms[platform].update?.status === 'updating',
+  );
 }
 
 function imageFiles(value: unknown): SlackFileRef[] {

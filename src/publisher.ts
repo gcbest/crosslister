@@ -1,8 +1,18 @@
 import { escapeSlack, platformLines } from './messages.ts';
 import type { JobQueue } from './queue.ts';
 import type { ListingStore } from './store.ts';
-import { PLATFORM_NAMES, PLATFORMS } from './types.ts';
-import type { BrowserAgent, Listing, Logger, Platform, PlatformState, Poster, PublishMode, PublishResult } from './types.ts';
+import { otherPlatform, PLATFORM_NAMES, PLATFORMS } from './types.ts';
+import type {
+  BrowserAgent,
+  Listing,
+  Logger,
+  Platform,
+  PlatformState,
+  Poster,
+  PublishMode,
+  PublishResult,
+  UpdateResult,
+} from './types.ts';
 
 export interface PublisherDeps {
   store: ListingStore;
@@ -61,13 +71,14 @@ export class Publisher {
           });
           if (!start) return;
           let result: PublishResult;
+          const photoCount = listing.photos.length;
           try {
             result = await browser.publish(listing, platform, listing.mode);
           } catch (error) {
             result = { status: 'error', detail: error instanceof Error ? error.message : String(error) };
           }
           log(`publish ${platform} ${listingId}: ${result.status}${result.detail ? ` (${result.detail})` : ''}`);
-          await store.update(listingId, (current) => applyResult(current, platform, result));
+          await store.update(listingId, (current) => applyResult(current, platform, result, photoCount));
         })
         .catch(async (error: unknown) => {
           log(`publish ${platform} ${listingId} did not run: ${String(error)}`);
@@ -88,6 +99,79 @@ export class Publisher {
     });
     if (PLATFORMS.some((platform) => listing.platforms[platform].delist)) await this.#deps.delistOwed(listingId);
   }
+
+  /**
+   * Atomically claims on-site platforms to update with the current draft and any new photos.
+   * Empty means nothing is eligible or an update is already running.
+   */
+  async claimUpdate(listingId: string, target?: Platform, retryOnly = false): Promise<Platform[]> {
+    const claimed: Platform[] = [];
+    await this.#deps.store.update(listingId, (listing) => {
+      if (listing.status !== 'listed' || !listing.draft) return;
+      if (PLATFORMS.some((p) => listing.platforms[p].update?.status === 'queued' || listing.platforms[p].update?.status === 'updating')) {
+        return;
+      }
+      const candidates = target ? [target] : PLATFORMS;
+      for (const platform of candidates) {
+        const state = listing.platforms[platform];
+        if (state.status !== 'published' && state.status !== 'draft') continue;
+        if (retryOnly && state.update?.status !== 'needs_human' && state.update?.status !== 'error') continue;
+        state.update = { status: 'queued', attempts: state.update?.attempts ?? 0 };
+        claimed.push(platform);
+      }
+    });
+    return claimed;
+  }
+
+  /** Updates claimed platforms one after the other and reports once at the end. */
+  async update(listingId: string, platforms: Platform[]): Promise<void> {
+    const { store, queue, post, log, browser } = this.#deps;
+    const outcomes = new Map<Platform, UpdateResult['status']>();
+    for (const platform of platforms) {
+      await queue
+        .run(async () => {
+          let start = false;
+          const listing = await store.update(listingId, (current) => {
+            const state = current.platforms[platform];
+            if (state.update?.status !== 'queued') return;
+            const onSite = state.status === 'published' || state.status === 'draft';
+            if (current.status !== 'listed' || !current.draft || !onSite) {
+              delete state.update;
+              return;
+            }
+            start = true;
+            state.update = { status: 'updating', attempts: state.update.attempts + 1 };
+          });
+          if (!start) return;
+          const uploaded = listing.platforms[platform].uploadedPhotoCount;
+          const newPhotos = uploaded !== undefined ? listing.photos.slice(uploaded) : [];
+          const photoCount = listing.photos.length;
+          let result: UpdateResult;
+          try {
+            result = await browser.update(listing, platform, newPhotos);
+          } catch (error) {
+            result = { status: 'error', detail: error instanceof Error ? error.message : String(error) };
+          }
+          outcomes.set(platform, result.status);
+          log(`update ${platform} ${listingId}: ${result.status}${result.detail ? ` (${result.detail})` : ''}`);
+          await store.update(listingId, (current) => applyUpdateResult(current, platform, result, photoCount));
+        })
+        .catch(async (error: unknown) => {
+          log(`update ${platform} ${listingId} did not run: ${String(error)}`);
+          await store.update(listingId, (current) => {
+            const state = current.platforms[platform];
+            if (state.update?.status === 'queued') delete state.update;
+          });
+        });
+    }
+
+    const listing = store.get(listingId);
+    if (!listing) return;
+    await post(updateSummary(listing, platforms, outcomes), listing.threadTs).catch((error: unknown) => {
+      log(`Slack post failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    if (PLATFORMS.some((platform) => listing.platforms[platform].delist)) await this.#deps.delistOwed(listingId);
+  }
 }
 
 function set(state: PlatformState, status: PlatformState['status']): void {
@@ -95,7 +179,7 @@ function set(state: PlatformState, status: PlatformState['status']): void {
   state.updatedAt = new Date().toISOString();
 }
 
-function applyResult(listing: Listing, platform: Platform, result: PublishResult): void {
+function applyResult(listing: Listing, platform: Platform, result: PublishResult, photoCount: number): void {
   const state = listing.platforms[platform];
   set(state, result.status);
   state.detail = result.detail;
@@ -103,10 +187,66 @@ function applyResult(listing: Listing, platform: Platform, result: PublishResult
   if (result.url) state.url = result.url;
   if (result.platformItemId) state.platformItemId = result.platformItemId;
   const onSite = result.status === 'published' || result.status === 'draft';
+  if (onSite) state.uploadedPhotoCount = photoCount;
   if (result.status === 'published') state.publishedAt = new Date().toISOString();
   if (onSite && (listing.status === 'sold' || listing.status === 'delisted')) {
     state.delist = { status: 'pending', attempts: 0 };
   }
+}
+
+function applyUpdateResult(listing: Listing, platform: Platform, result: UpdateResult, photoCount: number): void {
+  const state = listing.platforms[platform];
+  if (result.url) state.url = result.url;
+  if (result.platformItemId) state.platformItemId = result.platformItemId;
+  if (result.status === 'updated') {
+    delete state.update;
+    state.detail = undefined;
+    state.uploadedPhotoCount = photoCount;
+    state.updatedAt = new Date().toISOString();
+  } else if (result.status === 'sold') {
+    delete state.update;
+    delete state.delist;
+    set(state, 'sold');
+    listing.status = 'sold';
+    listing.soldOn ??= platform;
+    listing.soldAt ??= new Date().toISOString();
+    const other = otherPlatform(platform);
+    const otherState = listing.platforms[other];
+    delete otherState.update;
+    if (otherState.status === 'published' || otherState.status === 'draft') {
+      otherState.delist ??= { status: 'pending', attempts: 0 };
+    }
+  } else if (result.status === 'already_gone') {
+    delete state.update;
+    set(state, 'delisted');
+    state.delistedAt = state.updatedAt;
+    if (!listing.delistedFrom.includes(platform)) listing.delistedFrom.push(platform);
+    const stillActive = PLATFORMS.some((p) => ['published', 'draft', 'sold'].includes(listing.platforms[p].status));
+    if (!stillActive && listing.status === 'listed') listing.status = 'delisted';
+  } else {
+    state.update = { status: result.status, attempts: state.update?.attempts ?? 1, detail: result.detail };
+    state.updatedAt = new Date().toISOString();
+  }
+}
+
+function updateSummary(listing: Listing, platforms: Platform[], outcomes: Map<Platform, UpdateResult['status']>): string {
+  const lines: string[] = [];
+  const updated = platforms.filter((p) => outcomes.get(p) === 'updated');
+  const gone = platforms.filter((p) => outcomes.get(p) === 'already_gone');
+  const sold = platforms.filter((p) => outcomes.get(p) === 'sold');
+  if (updated.length > 0) lines.push(`Updated on ${updated.map((p) => PLATFORM_NAMES[p]).join(' and ')}.`);
+  if (gone.length > 0) lines.push(`Already gone on ${gone.map((p) => PLATFORM_NAMES[p]).join(' and ')}.`);
+  if (sold.length > 0) lines.push(`${sold.map((p) => PLATFORM_NAMES[p]).join(' and ')} says this item already sold!`);
+  lines.push(platformLines(listing));
+  const human = platforms.filter((p) => listing.platforms[p].update?.status === 'needs_human');
+  const failed = platforms.filter((p) => listing.platforms[p].update?.status === 'error');
+  if (human.length > 0) {
+    const names = human.map((p) => PLATFORM_NAMES[p]).join(' and ');
+    lines.push(`<@${escapeSlack(listing.userId)}> ${names} update needs you in Chrome (the tab is still open). Finish there, then reply "retry".`);
+  } else if (failed.length > 0) {
+    lines.push('Reply "retry" to try the failed update again.');
+  }
+  return lines.join('\n');
 }
 
 function summary(listing: Listing, platforms: Platform[]): string {
