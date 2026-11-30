@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { PLATFORM_NAMES, PLATFORMS } from './types.ts';
 import type { Draft, Listing, Platform, PlatformState } from './types.ts';
 
@@ -10,6 +11,20 @@ export function formatPrice(price: number): string {
   return `$${Number.isInteger(price) ? price : price.toFixed(2)}`;
 }
 
+/** "$45", or "$45 (eBay: $48)" when a site has its own price. */
+export function formatPrices(draft: Draft): string {
+  const own = PLATFORMS.flatMap((platform) => {
+    const price = draft.platformPrices?.[platform];
+    return price === undefined ? [] : [`${PLATFORM_NAMES[platform]}: ${formatPrice(price)}`];
+  });
+  return own.length > 0 ? `${formatPrice(draft.price)} (${own.join(', ')})` : formatPrice(draft.price);
+}
+
+/** Numbered as "cover <n>" and "remove photo <n>" count them. */
+export function photoList(photos: string[]): string {
+  return ['Photos:', ...photos.map((photo, i) => `${i + 1}. ${escapeSlack(path.basename(photo))}${i === 0 ? ' (cover)' : ''}`)].join('\n');
+}
+
 export function listingTitle(listing: Listing): string {
   return escapeSlack(listing.draft?.title ?? 'Untitled item');
 }
@@ -18,7 +33,7 @@ export function draftMessage(draft: Draft, mode: string, heading = 'Draft', foot
   const lines = [
     `${heading}:`,
     `Title: ${draft.title}`,
-    `Price: ${formatPrice(draft.price)}`,
+    `Price: ${formatPrices(draft)}`,
     `Condition: ${draft.condition}`,
     `Brand: ${draft.brand ?? 'none'}`,
     `Category: ${draft.categoryHint}`,
@@ -74,7 +89,7 @@ export function statusMessage(listings: Listing[], queued: number): string {
   const open = listings.filter(isOpen);
   if (open.length === 0) return 'Nothing is being tracked. Post photos here to start a listing.';
   const blocks = open.map((listing) => {
-    const price = listing.draft ? ` ${formatPrice(listing.draft.price)}` : '';
+    const price = listing.draft ? ` ${formatPrices(listing.draft)}` : '';
     return `*${listingTitle(listing)}*${price} - ${listing.status}\n${platformLines(listing)}`;
   });
   const jobs = queued > 0 ? `\n\nBrowser jobs waiting or running: ${queued}` : '';
@@ -83,4 +98,4 @@ export function statusMessage(listings: Listing[], queued: number): string {
 
 export const CHANNEL_HELP =
   'Post photos with an optional note to start a listing. Channel commands: "status", "check sales".\n' +
-  'In a listing thread: "go", "go live", "go draft", edits, attach extra photos, "update" (or "update ebay"/"update mercari"), "retry", "cancel", "live <link>", "sold ebay", "sold mercari", "sold", "delist".';
+  'In a listing thread: "go", "go live", "go draft", edits, "price ebay 48", "drop 10%", attach extra photos, "cover 2", "remove photo 3", "update" (or "update ebay"/"update mercari"), "retry", "cancel", "live <link>", "sold ebay", "sold mercari", "sold", "delist".';

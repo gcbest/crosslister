@@ -2,7 +2,7 @@ import { escapeSlack, formatPrice, listingTitle } from './messages.ts';
 import { matchSoldItem, saleKey } from './matching.ts';
 import type { JobQueue } from './queue.ts';
 import type { ListingStore } from './store.ts';
-import { otherPlatform, PLATFORM_NAMES, PLATFORMS } from './types.ts';
+import { otherPlatform, PLATFORM_NAMES, PLATFORMS, priceForPlatform } from './types.ts';
 import type { BrowserAgent, DelistResult, Listing, Logger, Platform, Poster, SalesResult, SoldItem } from './types.ts';
 
 export interface SalesDeps {
@@ -11,6 +11,7 @@ export interface SalesDeps {
   browser: BrowserAgent;
   post: Poster;
   log: Logger;
+  /** Holds back automatic delisting. What the user asks for in a thread is always done. */
   dryRun: boolean;
 }
 
@@ -136,12 +137,10 @@ export class SalesMonitor {
 
   /** `sold ebay` / `sold mercari` / `sold` (platform unknown: remove from both). */
   async soldCommand(listing: Listing, platform?: Platform): Promise<void> {
-    const { post, dryRun } = this.#deps;
+    const { post } = this.#deps;
     if (listing.soldOn && platform && listing.soldOn !== platform) {
       return post(`Already recorded as sold on ${PLATFORM_NAMES[listing.soldOn]}.`, listing.threadTs);
     }
-    const targets = platform ? [otherPlatform(platform)] : [...PLATFORMS];
-    if (dryRun) return post(`Dry run: ${this.#wouldDelist(listing, targets)}`, listing.threadTs);
     if (platform) {
       await this.#markSold(listing.id, platform);
       await this.#resetDelists(listing.id);
@@ -151,8 +150,6 @@ export class SalesMonitor {
   }
 
   async delistCommand(listing: Listing): Promise<void> {
-    const { post, dryRun } = this.#deps;
-    if (dryRun) return post(`Dry run: ${this.#wouldDelist(listing, [...PLATFORMS])}`, listing.threadTs);
     await this.#close(listing.id, 'delisted');
   }
 
@@ -164,11 +161,12 @@ export class SalesMonitor {
 
   // ---- State changes ---------------------------------------------------------------------------
 
+  /** The user wants these done now. */
   async #resetDelists(listingId: string): Promise<void> {
     await this.#deps.store.update(listingId, (current) => {
       for (const platform of PLATFORMS) {
         const state = current.platforms[platform];
-        if (state.delist) state.delist = { status: 'pending', attempts: 0 };
+        if (state.delist) state.delist = { status: 'pending', attempts: 0, manual: true };
       }
     });
   }
@@ -238,7 +236,7 @@ export class SalesMonitor {
     const { store, queue, browser, log, dryRun } = this.#deps;
     const lock = `${listingId}:${platform}`;
     if (this.#delisting.has(lock)) return;
-    if (dryRun) {
+    if (dryRun && !store.get(listingId)?.platforms[platform].delist?.manual) {
       const listing = store.get(listingId);
       if (listing) await this.#say(`Dry run: ${this.#wouldDelist(listing, [platform])}`, listing.threadTs);
       return;
@@ -302,7 +300,7 @@ export class SalesMonitor {
     const text = only
       ? `${sale}. Is it this listing? I did not delist anything because ${reason}. Reply "sold ${platform}" here if it is.`
       : `${sale}, but I can't tell which listing it is (${reason}), so nothing was delisted:\n${candidates
-          .map((listing) => `- ${listingTitle(listing)}${listing.draft ? ` ${formatPrice(listing.draft.price)}` : ''}`)
+          .map((listing) => `- ${listingTitle(listing)}${listing.draft ? ` ${formatPrice(priceForPlatform(listing.draft, platform))}` : ''}`)
           .join('\n')}\nReply "sold ${platform}" in the right listing's thread.`;
     await this.#alert(`ambiguous:${key}`, text, only?.threadTs);
   }
@@ -382,6 +380,6 @@ function applyDelist(listing: Listing, platform: Platform, result: DelistResult)
     delete state.update;
     if (!listing.delistedFrom.includes(platform)) listing.delistedFrom.push(platform);
   } else {
-    state.delist = { status: result.status, attempts: (state.delist?.attempts ?? 0) + 1, detail: result.detail };
+    state.delist = { ...state.delist, status: result.status, attempts: (state.delist?.attempts ?? 0) + 1, detail: result.detail };
   }
 }

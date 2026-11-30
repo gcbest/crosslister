@@ -176,19 +176,46 @@ test('a failed delist is retried by the poller, up to a limit', async (t) => {
   assert.deepEqual(h.listing().delistedFrom, ['mercari']);
 });
 
-test('dry run says what it would do and does nothing', async (t) => {
+test('dry run reports a detected sale once and delists nothing', async (t) => {
   const h = await harness(t, { dryRun: true }, [makeListing()]);
   sells(h, 'ebay', EBAY_SALE);
   await h.app.tick();
   await h.app.tick();
-  await h.reply('sold mercari');
-  await h.reply('delist');
   assert.deepEqual(delists(h), []);
   assert.equal(h.listing().status, 'listed');
   assert.equal(h.listing().platforms.mercari.status, 'published');
-  assert.deepEqual(h.slack.posts.map((post) => post.text.match(/Would delist it on .*\./)?.[0]), [
-    'Would delist it on Mercari.', 'Would delist it on eBay.', 'Would delist it on eBay and Mercari.',
-  ]);
+  assert.deepEqual(h.slack.posts.map((post) => post.text.match(/Would delist it on .*\./)?.[0]), ['Would delist it on Mercari.']);
+});
+
+test('dry run does not hold back sold, delist or retry in a thread', async (t) => {
+  const expected = { 'sold ebay': ['mercari'], 'sold mercari': ['ebay'], sold: ['ebay', 'mercari'], delist: ['ebay', 'mercari'] };
+  for (const [command, targets] of Object.entries(expected)) {
+    const h = await harness(t, { dryRun: true }, [makeListing()]);
+    await h.reply(command);
+    assert.deepEqual(delists(h), targets.map((target) => `delist ${target} one`), command);
+    assert.equal(h.listing().status, command === 'delist' ? 'delisted' : 'sold');
+    assert.equal(h.slack.said(/Dry run/), 0);
+  }
+
+  const failing = await harness(t, { dryRun: true }, [makeListing()]);
+  failing.browser.onDelist = () => ({ status: 'error', detail: 'page broke' });
+  await failing.reply('sold ebay');
+  assert.equal(delists(failing).length, 1);
+  await failing.app.tick();
+  assert.equal(delists(failing).length, 1, 'no automatic retry in a dry run');
+  failing.browser.onDelist = () => ({ status: 'delisted' });
+  await failing.reply('retry');
+  assert.equal(failing.listing().platforms.mercari.status, 'delisted');
+});
+
+test('dry run holds back a delist that follows from an update finding a sale, until asked', async (t) => {
+  const h = await harness(t, { dryRun: true }, [makeListing()]);
+  h.browser.onUpdate = () => ({ status: 'sold' });
+  await h.reply('update ebay');
+  assert.deepEqual(delists(h), []);
+  assert.equal(h.slack.said(/Dry run: Would delist it on Mercari/), 1);
+  await h.reply('sold ebay');
+  assert.deepEqual(delists(h), ['delist mercari one']);
 });
 
 test('an item with a buyer on both sites is flagged, not delisted', async (t) => {

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { parseChannelCommand, parseThreadCommand } from '../src/commands.ts';
+import { applyPhotoChanges, applyPriceChanges, parseChannelCommand, parseThreadCommand } from '../src/commands.ts';
 import type { ThreadCommand } from '../src/commands.ts';
+import type { Draft } from '../src/types.ts';
+import { DRAFT } from './helpers.ts';
 
 const edit = (text: string) => {
   const command = parseThreadCommand(text);
@@ -93,4 +95,92 @@ test('update variants and chained updates', () => {
   const aiUpdate = edit('update mention original box included');
   assert.deepEqual(aiUpdate.update, {});
   assert.equal(aiUpdate.freeform, 'mention original box included');
+});
+
+test('per-site prices', () => {
+  assert.deepEqual(edit('price ebay 48, price mercari 42').prices, [
+    { kind: 'set', platform: 'ebay', price: 48 },
+    { kind: 'set', platform: 'mercari', price: 42 },
+  ]);
+  for (const text of ['ebay $48', 'price ebay $48', 'Price eBay: 48', 'ebay price 48', 'price ebay to 48', 'ebay 48']) {
+    assert.deepEqual(edit(text).prices, [{ kind: 'set', platform: 'ebay', price: 48 }], text);
+  }
+  const chained = edit('ebay $1,200.50, mercari $42, go live');
+  assert.deepEqual(chained.prices?.map((change) => change.kind === 'set' && change.price), [1200.5, 42]);
+  assert.deepEqual(chained.go, { mode: 'live' });
+  assert.equal(chained.freeform, '');
+  for (const text of ['price ebay free', 'price mercari 0', 'ebay $0']) {
+    assert.equal(edit(text).errors.length, 1, text);
+    assert.equal(edit(text).prices, undefined, text);
+  }
+  assert.equal(edit('description Same as on ebay, ebay price was higher').edits.description, 'Same as on ebay, ebay price was higher');
+  assert.equal(edit('mention the ebay listing').freeform, 'mention the ebay listing');
+});
+
+test('price drops', () => {
+  for (const text of ['drop 5', 'drop $5', 'Drop by $5.', 'price drop 5', 'drop price by 5']) {
+    assert.deepEqual(edit(text).prices, [{ kind: 'drop', amount: 5, unit: '$' }], text);
+  }
+  assert.deepEqual(edit('drop 10%, update'), { kind: 'edit', edits: {}, clear: [], errors: [], freeform: '', prices: [{ kind: 'drop', amount: 10, unit: '%' }], update: {} });
+  assert.deepEqual(edit('drop ebay 5, drop mercari 10%').prices, [
+    { kind: 'drop', platform: 'ebay', amount: 5, unit: '$' },
+    { kind: 'drop', platform: 'mercari', amount: 10, unit: '%' },
+  ]);
+  assert.deepEqual(edit('title New title, drop $5, go').edits, { title: 'New title' });
+  for (const text of ['drop 0', 'drop -5', 'drop 0%', 'drop 100%', 'drop ebay 150%', 'drop 1.2.3']) {
+    assert.equal(edit(text).errors.length, 1, text);
+    assert.equal(edit(text).prices, undefined, text);
+  }
+  assert.equal(edit('drop the word vintage').freeform, 'drop the word vintage');
+});
+
+test('price changes apply in order', () => {
+  const draft = { ...DRAFT, platformPrices: { ebay: 48, mercari: 42 } };
+  const prices = (text: string, from: Draft = draft) => {
+    const command = edit(text);
+    const changes = command.prices ?? [{ kind: 'set' as const, price: command.edits.price! }];
+    const { draft: to, errors } = applyPriceChanges(from, changes);
+    return [to.price, to.platformPrices, errors.length];
+  };
+  assert.deepEqual(prices('price 40'), [40, undefined, 0]);
+  assert.deepEqual(prices('price ebay 50'), [45, { ebay: 50, mercari: 42 }, 0]);
+  assert.deepEqual(prices('price ebay 50, price 40'), [40, undefined, 0]);
+  assert.deepEqual(prices('price 40, price ebay 50'), [40, { ebay: 50 }, 0]);
+  assert.deepEqual(prices('price 40, drop 10%'), [36, undefined, 0]);
+  assert.deepEqual(prices('drop 5'), [40, { ebay: 43, mercari: 37 }, 0]);
+  assert.deepEqual(prices('drop 10%'), [40.5, { ebay: 43.2, mercari: 37.8 }, 0]);
+  assert.deepEqual(prices('drop ebay $3'), [45, { ebay: 45, mercari: 42 }, 0]);
+  assert.deepEqual(prices('drop mercari 10%', DRAFT), [45, { mercari: 40.5 }, 0]);
+  assert.deepEqual(prices('drop 42'), [45, { ebay: 48, mercari: 42 }, 1], 'Mercari would be free, so nothing drops');
+  assert.deepEqual(prices('drop 45', DRAFT), [45, undefined, 1]);
+  assert.deepEqual(prices('drop 99.99%', { ...DRAFT, price: 0.5 }), [0.5, undefined, 1]);
+  assert.match(applyPriceChanges(DRAFT, [{ kind: 'drop', platform: 'ebay', amount: 50, unit: '$' }]).errors[0]!, /Cannot drop \$45 on eBay by \$50.*above \$0/);
+});
+
+test('photo commands', () => {
+  for (const text of ['cover 3', 'cover photo 3', 'Main photo 3', 'set cover #3.']) assert.deepEqual(edit(text).photos, [{ kind: 'cover', photo: 3 }], text);
+  for (const text of ['remove photo 2', 'Delete photo #2']) assert.deepEqual(edit(text).photos, [{ kind: 'remove', photo: 2 }], text);
+  const chained = edit('cover 3, remove photo 1, price 40, update ebay');
+  assert.deepEqual(chained.photos, [{ kind: 'cover', photo: 3 }, { kind: 'remove', photo: 1 }]);
+  assert.deepEqual(chained.edits, { price: 40 });
+  assert.deepEqual(chained.update, { platform: 'ebay' });
+  assert.equal(edit('remove photo of the tag from the description').photos, undefined);
+  assert.equal(edit('cover is torn').freeform, 'cover is torn');
+});
+
+test('photo changes count from the order before the message', () => {
+  const apply = (text: string, photos = ['a', 'b', 'c']) => {
+    const result = applyPhotoChanges(photos, edit(text).photos!);
+    return [result.photos.join(''), result.errors.length];
+  };
+  assert.deepEqual(apply('cover 3'), ['cab', 0]);
+  assert.deepEqual(apply('cover 1'), ['abc', 0]);
+  assert.deepEqual(apply('remove photo 2'), ['ac', 0]);
+  assert.deepEqual(apply('remove photo 1, remove photo 2'), ['c', 0]);
+  assert.deepEqual(apply('cover 3, remove photo 1'), ['cb', 0]);
+  assert.deepEqual(apply('remove photo 2, remove photo 2'), ['abc', 1]);
+  assert.deepEqual(apply('remove photo 2, cover 4'), ['abc', 1], 'all or nothing');
+  assert.deepEqual(apply('cover 0'), ['abc', 1]);
+  assert.deepEqual(apply('remove photo 1', ['a']), ['a', 1]);
+  assert.deepEqual(apply('cover 1', []), ['', 1]);
 });

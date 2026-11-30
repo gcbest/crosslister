@@ -143,12 +143,13 @@ export class Publisher {
             state.update = { status: 'updating', attempts: state.update.attempts + 1 };
           });
           if (!start) return;
-          const uploaded = listing.platforms[platform].uploadedPhotoCount;
-          const newPhotos = uploaded !== undefined ? listing.photos.slice(uploaded) : [];
+          const { uploadedPhotoCount: uploaded, photosDirty } = listing.platforms[platform];
+          const sync = photosDirty ? 'replace' : 'append';
+          const photos = photosDirty ? listing.photos : uploaded !== undefined ? listing.photos.slice(uploaded) : [];
           const photoCount = listing.photos.length;
           let result: UpdateResult;
           try {
-            result = await browser.update(listing, platform, newPhotos);
+            result = await browser.update(listing, platform, photos, sync);
           } catch (error) {
             result = { status: 'error', detail: error instanceof Error ? error.message : String(error) };
           }
@@ -187,7 +188,10 @@ function applyResult(listing: Listing, platform: Platform, result: PublishResult
   if (result.url) state.url = result.url;
   if (result.platformItemId) state.platformItemId = result.platformItemId;
   const onSite = result.status === 'published' || result.status === 'draft';
-  if (onSite) state.uploadedPhotoCount = photoCount;
+  if (onSite) {
+    state.uploadedPhotoCount = photoCount;
+    delete state.photosDirty;
+  }
   if (result.status === 'published') state.publishedAt = new Date().toISOString();
   if (onSite && (listing.status === 'sold' || listing.status === 'delisted')) {
     state.delist = { status: 'pending', attempts: 0 };
@@ -202,6 +206,7 @@ function applyUpdateResult(listing: Listing, platform: Platform, result: UpdateR
     delete state.update;
     state.detail = undefined;
     state.uploadedPhotoCount = photoCount;
+    delete state.photosDirty;
     state.updatedAt = new Date().toISOString();
   } else if (result.status === 'sold') {
     delete state.update;

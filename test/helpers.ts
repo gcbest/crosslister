@@ -13,6 +13,7 @@ import type {
   Draft,
   DraftWriter,
   Listing,
+  PhotoSync,
   Platform,
   PlatformState,
   PublishMode,
@@ -75,7 +76,22 @@ export class FakeSlack {
   downloads: string[] = [];
   failDownloads = new Set<string>();
   failPosts = false;
+  /** Top-level messages in the channel, and replies by thread. */
+  history: Record<string, unknown>[] = [];
+  replies: Record<string, Record<string, unknown>[]> = {};
+  fetches: string[] = [];
+  onFetch: () => void | Promise<void> = () => {};
 
+  async conversationsHistory(_channel: string, oldest?: string, limit?: number): Promise<Record<string, unknown>[]> {
+    this.fetches.push(`history ${oldest ?? '-'} ${limit ?? '-'}`);
+    await this.onFetch();
+    return limit === undefined ? [...this.history] : this.history.slice(-limit);
+  }
+  async conversationsReplies(_channel: string, threadTs: string, oldest?: string): Promise<Record<string, unknown>[]> {
+    this.fetches.push(`replies ${threadTs} ${oldest ?? '-'}`);
+    await this.onFetch();
+    return [...(this.replies[threadTs] ?? [])];
+  }
   async postMessage(_channel: string, text: string, threadTs?: string): Promise<void> {
     if (this.failPosts) throw new Error('slack down');
     this.posts.push({ text, threadTs });
@@ -110,7 +126,7 @@ export class FakeDrafts implements DraftWriter {
 
 export class FakeBrowser implements BrowserAgent {
   calls: string[] = [];
-  updatedPhotos: { platform: Platform; photos: string[] }[] = [];
+  updatedPhotos: { platform: Platform; photos: string[]; sync: PhotoSync | undefined }[] = [];
   concurrent = 0;
   maxConcurrent = 0;
   onPublish: (listing: Listing, on: Platform, mode: PublishMode) => PublishResult | Promise<PublishResult> = (_l, on, mode) => ({
@@ -124,8 +140,8 @@ export class FakeBrowser implements BrowserAgent {
   publish(listing: Listing, on: Platform, mode: PublishMode): Promise<PublishResult> {
     return this.#record(`publish ${on} ${mode}`, () => this.onPublish(listing, on, mode));
   }
-  update(listing: Listing, on: Platform, newPhotos: string[]): Promise<UpdateResult> {
-    this.updatedPhotos.push({ platform: on, photos: newPhotos });
+  update(listing: Listing, on: Platform, newPhotos: string[], sync?: PhotoSync): Promise<UpdateResult> {
+    this.updatedPhotos.push({ platform: on, photos: newPhotos, sync });
     return this.#record(`update ${on} ${listing.id}`, () => this.onUpdate(listing, on, newPhotos));
   }
   checkSales(on: Platform): Promise<SalesResult> {

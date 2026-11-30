@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { SlackSocket } from '../src/slack-socket.ts';
 import type { EventsApiPayload, SlackSocketOptions, SocketLike } from '../src/slack-socket.ts';
+import { harness, photo, USER } from './helpers.ts';
 
 class FakeSocket implements SocketLike {
   readyState = 1;
@@ -169,4 +170,55 @@ test('stop closes the socket and never reconnects', async (t) => {
   await new Promise((resolve) => setTimeout(resolve, 40));
   assert.equal(sockets.length, 1);
   assert.equal(events.length, 0);
+});
+
+test('onReconnect fires after a refresh, a drop and a stale connection, but not the first hello', async (t) => {
+  let reconnects = 0;
+  const { sockets, connect } = setUp(t, { staleAfterMs: 60, onReconnect: () => void (reconnects += 1) });
+  await connect();
+  sockets[0]!.message({ type: 'hello' });
+  assert.equal(reconnects, 0);
+  sockets[0]!.message({ type: 'disconnect', reason: 'refresh_requested' });
+  await until(() => sockets.length === 2);
+  assert.equal(reconnects, 0, 'not before hello');
+  sockets[1]!.message({ type: 'hello' });
+  assert.equal(reconnects, 1);
+  sockets[1]!.close();
+  await until(() => sockets.length === 3);
+  sockets[2]!.message({ type: 'hello' });
+  assert.equal(reconnects, 2);
+  await until(() => sockets.length === 4); // silent for too long
+  sockets[3]!.message({ type: 'hello' });
+  assert.equal(reconnects, 3);
+});
+
+test('onReconnect runs before any event on the new connection, and may fail', async (t) => {
+  const order: string[] = [];
+  const { sockets, connect } = setUp(t, {
+    onEvent: (payload) => void order.push(String(payload.event_id)),
+    onReconnect: async () => {
+      order.push('reconnect');
+      throw new Error('handler blew up');
+    },
+  });
+  await connect();
+  sockets[0]!.close();
+  await until(() => sockets.length === 2);
+  sockets[1]!.message({ type: 'hello' });
+  sockets[1]!.message({ type: 'events_api', envelope_id: 'e', payload: { event_id: 'Ev' } });
+  assert.deepEqual(order, ['reconnect', 'Ev']);
+});
+
+test('a reconnect catches up on what was missed meanwhile', async (t) => {
+  const h = await harness(t);
+  const { sockets, connect } = setUp(t, { onEvent: (payload) => h.app.handleEvent(payload), onReconnect: () => h.app.catchUp() });
+  await connect();
+  await h.app.catchUp();
+  const missed = `${Math.floor(Date.now() / 1000) + 60}.000100`;
+  h.slack.history = [{ type: 'message', user: USER, ts: missed, files: [photo('a.jpg')] }];
+  sockets[0]!.close();
+  await until(() => sockets.length === 2);
+  sockets[1]!.message({ type: 'hello' });
+  await h.app.idle();
+  assert.equal(h.store.findByThread(missed)?.status, 'review');
 });

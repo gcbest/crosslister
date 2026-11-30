@@ -40,6 +40,8 @@ test('revises the current draft', async () => {
   await writer.revise(DRAFT, 'note the scuff shown here', ['/p/03-scuff.jpg']);
   assert.deepEqual(requests[1]!.files, ['/p/03-scuff.jpg']);
   assert.match(requests[1]!.prompt, /New photos of the item are attached/);
+  await writer.revise({ ...DRAFT, platformPrices: { ebay: 48 } }, 'shorter');
+  assert.doesNotMatch(requests[2]!.prompt, /platformPrices|48/);
 });
 
 test('a model without vision gets a useful error', async () => {

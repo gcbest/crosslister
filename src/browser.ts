@@ -11,6 +11,7 @@ import type {
   BrowserAgent,
   DelistResult,
   Listing,
+  PhotoSync,
   Platform,
   PublishMode,
   PublishResult,
@@ -44,9 +45,9 @@ export class OpencodeBrowser implements BrowserAgent {
     });
   }
 
-  async update(listing: Listing, platform: Platform, newPhotos: string[]): Promise<UpdateResult> {
-    return this.#withStagedPhotos(newPhotos, async (photos) => {
-      const prompt = updatePrompt(listing, platform, photos);
+  async update(listing: Listing, platform: Platform, photos: string[], sync: PhotoSync = 'append'): Promise<UpdateResult> {
+    return this.#withStagedPhotos(photos, async (staged) => {
+      const prompt = updatePrompt(listing, platform, staged, sync);
       const reply = await this.#ask(prompt, `crosslister: update ${platform}`, true);
       if ('status' in reply) return reply;
       return parseUpdate(reply.json, platform);

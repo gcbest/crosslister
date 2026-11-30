@@ -97,9 +97,10 @@ ${SCHEMA}`;
 }
 
 export function revisePrompt(draft: Draft, instruction: string, hasPhotos = false): string {
+  const { platformPrices, ...shared } = draft; // the AI only deals in the shared price
   const photosNote = hasPhotos ? '\nNew photos of the item are attached; use what they show if relevant to the requested change.' : '';
   return `Here is the current listing draft:
-${JSON.stringify(draft, null, 2)}
+${JSON.stringify(shared, null, 2)}
 
 Apply only this change from the seller and leave everything else as it is: ${JSON.stringify(instruction)}${photosNote}
 If it does not ask for a change to the listing, reply {"error": "not an edit"}.

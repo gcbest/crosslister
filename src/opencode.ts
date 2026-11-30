@@ -33,6 +33,11 @@ export function buildArgs(request: OpencodeRequest): string[] {
   return args;
 }
 
+/** Child processes never get the Slack tokens. */
+export function envWithoutSlack(): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('SLACK_')));
+}
+
 /** Folds the NDJSON events of `opencode run --format json`, one line at a time. */
 export class EventCollector {
   readonly completedTools: string[] = [];
@@ -99,9 +104,7 @@ export class OpencodeCli implements OpencodeRunner {
   run(request: OpencodeRequest): Promise<OpencodeResult> {
     return new Promise((resolve, reject) => {
       this.#log(`opencode: ${request.title}`);
-      const env = { ...process.env };
-      for (const key of Object.keys(env)) if (key.startsWith('SLACK_')) delete env[key];
-      const child = spawn(this.#bin, buildArgs(request), { cwd: this.#cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn(this.#bin, buildArgs(request), { cwd: this.#cwd, env: envWithoutSlack(), stdio: ['ignore', 'pipe', 'pipe'] });
 
       const events = new EventCollector();
       let stderr = '';

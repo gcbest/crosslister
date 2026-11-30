@@ -18,6 +18,8 @@ export interface EventsApiPayload {
 export interface SlackSocketOptions {
   appToken: string;
   onEvent: (payload: EventsApiPayload) => void | Promise<void>;
+  /** Called on every `hello` after the first: messages may have been missed in between. */
+  onReconnect?: () => void | Promise<void>;
   log?: Logger;
   fetch?: FetchLike;
   createSocket?: (url: string) => SocketLike;
@@ -52,6 +54,7 @@ export class SlackSocket {
   #connecting = false;
   #stopped = true;
   #attempt = 0;
+  #connectedBefore = false;
   #lastActivity = 0;
   #retryTimer: NodeJS.Timeout | undefined;
   #helloTimer: NodeJS.Timeout | undefined;
@@ -66,6 +69,7 @@ export class SlackSocket {
   /** Resolves on the first `hello`. Rejects on bad credentials; keeps retrying network trouble. */
   start(): Promise<void> {
     this.#stopped = false;
+    this.#connectedBefore = false;
     const staleAfter = this.#options.staleAfterMs ?? 5 * 60_000;
     this.#staleTimer = setInterval(
       () => {
@@ -189,6 +193,18 @@ export class SlackSocket {
     closeQuietly(previous);
     this.#ready?.resolve();
     this.#ready = null;
+    const again = this.#connectedBefore;
+    this.#connectedBefore = true;
+    // Called right away, before any event on the new connection, so the app knows where the gap began.
+    if (again) void this.#reconnected();
+  }
+
+  async #reconnected(): Promise<void> {
+    try {
+      await this.#options.onReconnect?.();
+    } catch (error) {
+      this.#log(`Slack reconnect handler failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   #drop(socket: SocketLike): void {

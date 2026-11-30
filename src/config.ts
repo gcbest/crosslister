@@ -99,7 +99,7 @@ export function loadConfig(env: Env = process.env): Config {
   return config;
 }
 
-function defaultOpencodeBin(): string {
+export function defaultOpencodeBin(): string {
   const installed = path.join(homedir(), '.opencode', 'bin', 'opencode');
   return existsSync(installed) ? installed : 'opencode';
 }

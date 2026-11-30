@@ -1,14 +1,17 @@
 import { randomBytes } from 'node:crypto';
+import { rm } from 'node:fs/promises';
 import path from 'node:path';
-import { parseChannelCommand, parseThreadCommand, plainText } from './commands.ts';
-import type { ThreadCommand } from './commands.ts';
-import { CHANNEL_HELP, draftMessage, escapeSlack, platformLines, statusMessage } from './messages.ts';
+import { applyPhotoChanges, applyPriceChanges, parseChannelCommand, parseThreadCommand, plainText } from './commands.ts';
+import type { PriceChange, ThreadCommand } from './commands.ts';
+import { CHANNEL_HELP, draftMessage, escapeSlack, isOpen, photoList, platformLines, statusMessage } from './messages.ts';
 import { nextPhotoIndex, savePhotos } from './photos.ts';
 import { Publisher } from './publisher.ts';
 import type { JobQueue } from './queue.ts';
 import { SalesMonitor } from './sales.ts';
-import type { DownloadedImage } from './slack-api.ts';
+import { SlackApiError } from './slack-api.ts';
+import type { DownloadedImage, SlackMessage } from './slack-api.ts';
 import type { EventsApiPayload } from './slack-socket.ts';
+import { compareTs } from './store.ts';
 import type { ListingStore } from './store.ts';
 import { PLATFORM_NAMES, PLATFORMS } from './types.ts';
 import type { BrowserAgent, DraftWriter, Listing, Logger, Platform, PlatformState, PublishMode, SlackFileRef } from './types.ts';
@@ -17,6 +20,9 @@ import { itemIdFromUrl, platformUrl } from './urls.ts';
 export interface SlackClient {
   postMessage(channel: string, text: string, threadTs?: string): Promise<void>;
   downloadImage(url: string): Promise<DownloadedImage>;
+  /** Without these two, messages sent while offline are not caught up on. */
+  conversationsHistory?(channel: string, oldest?: string, limit?: number): Promise<SlackMessage[]>;
+  conversationsReplies?(channel: string, threadTs: string, oldest?: string, limit?: number): Promise<SlackMessage[]>;
 }
 
 export interface AppOptions {
@@ -39,6 +45,8 @@ export interface AppDeps {
 }
 
 const MAX_REMEMBERED_EVENTS = 1000;
+const CATCH_UP_RETRY_MS = 60_000;
+const MAX_CATCH_UP_RETRY_MS = 30 * 60_000;
 
 export class App {
   readonly #options: AppOptions;
@@ -49,6 +57,13 @@ export class App {
   readonly #threads = new Map<string, Promise<void>>();
   readonly #background = new Set<Promise<void>>();
   #timer: NodeJS.Timeout | undefined;
+  #stopped = false;
+  /** Where the gap being caught up on begins. Live messages move the stored watermark past it. */
+  #catchUpFrom: string | undefined;
+  #catchingUp: Promise<void> | undefined;
+  #catchUpAgain = false;
+  #catchUpFailures = 0;
+  #catchUpTimer: NodeJS.Timeout | undefined;
 
   constructor(options: AppOptions, deps: AppDeps) {
     this.#options = options;
@@ -65,7 +80,9 @@ export class App {
   }
 
   stop(): void {
+    this.#stopped = true;
     clearInterval(this.#timer);
+    clearTimeout(this.#catchUpTimer);
   }
 
   /** One background sale check, as the timer does it. */
@@ -80,6 +97,7 @@ export class App {
 
   /** Cleans up after a crash or restart in the middle of something. */
   async recover(): Promise<void> {
+    this.#catchUpFrom = this.#deps.store.lastSeenTs;
     for (const { id, threadTs, status, platforms } of this.#deps.store.all()) {
       const interrupted = PLATFORMS.filter((platform) => ['queued', 'publishing'].includes(platforms[platform].status));
       const interruptedUpdates = PLATFORMS.filter((platform) =>
@@ -122,6 +140,87 @@ export class App {
     }
   }
 
+  /**
+   * Handles messages sent while the app was not connected. The first ever run only notes where the
+   * channel is now. Overlapping calls run one after the other; a failed one is tried again later.
+   */
+  catchUp(): Promise<void> {
+    if (this.#stopped || !this.#deps.slack.conversationsHistory) return Promise.resolve();
+    this.#catchUpFrom ??= this.#deps.store.lastSeenTs;
+    if (this.#catchingUp) {
+      this.#catchUpAgain = true;
+      return this.#catchingUp;
+    }
+    clearTimeout(this.#catchUpTimer);
+    this.#catchingUp = this.#catchUpUntilDone();
+    this.#run('catch-up', () => this.#catchingUp ?? Promise.resolve());
+    return this.#catchingUp;
+  }
+
+  async #catchUpUntilDone(): Promise<void> {
+    let complete = false;
+    do {
+      this.#catchUpAgain = false;
+      try {
+        complete = await this.#catchUpOnce();
+      } catch (error) {
+        complete = false;
+        this.#deps.log(`Catching up on Slack failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    } while (this.#catchUpAgain && !this.#stopped);
+    this.#catchingUp = undefined;
+    if (complete) {
+      this.#catchUpFrom = undefined;
+      this.#catchUpFailures = 0;
+    } else if (!this.#stopped) {
+      const delay = Math.min(CATCH_UP_RETRY_MS * 2 ** this.#catchUpFailures, MAX_CATCH_UP_RETRY_MS);
+      this.#catchUpFailures += 1;
+      this.#catchUpTimer = setTimeout(() => void this.catchUp(), delay).unref();
+    }
+  }
+
+  /** False if something could not be fetched. */
+  async #catchUpOnce(): Promise<boolean> {
+    const { slack, store, log } = this.#deps;
+    const channel = this.#options.channelId;
+    const from = this.#catchUpFrom ?? store.lastSeenTs;
+    const threads = new Set(store.all().filter((listing) => listing.channel === channel && isOpen(listing)).map((listing) => listing.threadTs));
+    const newest = async (): Promise<SlackMessage[]> => (await slack.conversationsHistory?.(channel, from, from === undefined ? 1 : undefined)) ?? [];
+    const missed = (messages: SlackMessage[]) => messages.filter(({ ts }) => isTs(ts) && (from === undefined || compareTs(ts, from) > 0));
+
+    const messages = missed(await newest());
+    // Someone may have replied to a post we have not seen yet either.
+    for (const message of messages) {
+      if (Number(message['reply_count']) > 0 && imageFiles(message['files']).length > 0) threads.add(String(message['ts']));
+    }
+    let complete = true;
+    for (const threadTs of threads) {
+      if (this.#stopped) return false;
+      try {
+        const replies = missed((await slack.conversationsReplies?.(channel, threadTs, from)) ?? []);
+        for (const reply of replies) if (reply['ts'] !== threadTs) messages.push({ thread_ts: threadTs, ...reply });
+      } catch (error) {
+        if (error instanceof SlackApiError && error.code === 'thread_not_found') continue; // deleted
+        // Do not let one thread hold up the rest.
+        complete = false;
+        log(`Catching up on thread ${threadTs} failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (this.#stopped) return false;
+    messages.sort((a, b) => compareTs(String(a['ts']), String(b['ts'])));
+    const last = messages.at(-1)?.['ts'];
+    if (from === undefined) {
+      // First run: everything so far, replies included, is history. Never act on it.
+      if (complete) await store.advanceLastSeenTs(isTs(last) ? last : `${Math.floor(Date.now() / 1000)}.000000`);
+      return complete;
+    }
+    const waiting = messages.filter(({ ts }) => !this.#seen.has(`ts:${String(ts)}`)).length;
+    if (waiting > 0) log(`Catching up on ${waiting} Slack message(s) since ${from}`);
+    for (const message of messages) this.handleEvent({ event: { type: 'message', ...message, channel } });
+    if (complete && isTs(last)) await store.advanceLastSeenTs(last);
+    return complete;
+  }
+
   /** Entry point for Slack `events_api` payloads. Returns quickly; work continues in the background. */
   handleEvent(payload: EventsApiPayload): void {
     const event = payload.event;
@@ -141,11 +240,20 @@ export class App {
     const files = imageFiles(event['files']);
     const threadTs = event['thread_ts'];
     if (typeof threadTs === 'string' && threadTs !== ts) {
+      this.#sawMessage(ts);
       this.#run('thread command', () => this.#inThread(threadTs, () => this.#handleThread(threadTs, text, files)));
       return;
     }
     if (files.length > 0) this.#run('intake', () => this.#intake(ts, user, text, files));
-    else this.#run('channel command', () => this.#handleChannel(text));
+    else {
+      this.#sawMessage(ts);
+      this.#run('channel command', () => this.#handleChannel(text));
+    }
+  }
+
+  /** Recorded before a command runs: after a crash, a lost "go" is better than a second one. */
+  #sawMessage(ts: string): void {
+    this.#run('recording progress', () => this.#deps.store.advanceLastSeenTs(ts));
   }
 
   // ---- Intake and drafting ---------------------------------------------------------------------
@@ -170,7 +278,10 @@ export class App {
       createdAt: now,
       updatedAt: now,
     };
-    if (!(await this.#deps.store.insert(listing))) return; // already tracked before a restart
+    const inserted = this.#deps.store.insert(listing, ts);
+    // Replies wait for the record, then take their turn.
+    await this.#inThread(ts, async () => void (await inserted));
+    if (!(await inserted)) return; // already tracked before a restart
     await this.#say(`Got ${files.length} photo${files.length === 1 ? '' : 's'}. Drafting...`, ts);
     await this.#draft(listing);
   }
@@ -337,8 +448,9 @@ export class App {
 
   async #edit(listing: Listing, command: Extract<ThreadCommand, { kind: 'edit' }>, files: SlackFileRef[] = []): Promise<void> {
     const say = (message: string) => this.#say(message, listing.threadTs);
-    const hasEdits = Object.keys(command.edits).length > 0 || command.clear.length > 0 || command.errors.length > 0;
-    const explicit = hasEdits || Boolean(command.go) || Boolean(command.update) || files.length > 0;
+    const hasEdits =
+      Object.keys(command.edits).length > 0 || command.clear.length > 0 || command.errors.length > 0 || Boolean(command.prices);
+    const explicit = hasEdits || Boolean(command.photos) || Boolean(command.go) || Boolean(command.update) || files.length > 0;
 
     if (listing.status === 'drafting') return say('Still drafting. One moment.');
     if (listing.status === 'publishing') return explicit ? say('Already publishing.') : undefined;
@@ -385,16 +497,49 @@ export class App {
     // Plain chat under a finished listing is ignored; AI edits there need photos or "update ...".
     const wantsAiEdit = command.freeform !== '' && (unfinished || addedPhotos.length > 0 || Boolean(command.update));
     const editing = hasEdits || wantsAiEdit;
-    if (!editing && addedPhotos.length === 0 && !command.go && !command.update) return;
+    if (!editing && addedPhotos.length === 0 && !command.photos && !command.go && !command.update) return;
 
     let draft = currentListing.draft;
     const problems = [...command.errors];
+    let photosChanged = false;
+    if (command.photos) {
+      const before = currentListing.photos;
+      const result = applyPhotoChanges([...before.keys()], command.photos);
+      problems.push(...result.errors);
+      if (result.errors.length === 0) {
+        photosChanged = true;
+        const arrange = <T>(items: T[]): T[] => result.photos.map((index) => items[index]!);
+        const after = arrange(before);
+        let saved = false;
+        currentListing = await this.#deps.store.update(listing.id, (current) => {
+          saved = current.status === 'review' || current.status === 'listed';
+          const same = after.length === before.length && after.every((photo, index) => photo === before[index]);
+          if (!saved || same) return;
+          if (current.files.length === before.length) current.files = arrange(current.files);
+          current.photos = after;
+          for (const platform of onSite) current.platforms[platform].photosDirty = true;
+        });
+        if (!saved) return;
+        addedPhotos = addedPhotos.filter((photo) => after.includes(photo));
+        for (const photo of before.filter((file) => !after.includes(file))) {
+          await rm(photo, { force: true }).catch((error: unknown) => this.#deps.log(`Could not delete ${photo}: ${String(error)}`));
+        }
+      }
+    }
     if (editing) {
-      draft = { ...draft, ...command.edits };
+      const { price, ...edits } = command.edits;
+      const changes: PriceChange[] = command.prices ?? (price === undefined ? [] : [{ kind: 'set', price }]);
+      const priced = applyPriceChanges({ ...draft, ...edits }, changes);
+      draft = priced.draft;
+      problems.push(...priced.errors);
       for (const field of command.clear) delete draft[field];
       if (wantsAiEdit) {
         try {
-          draft = await this.#deps.drafts.revise(draft, command.freeform, addedPhotos);
+          const { platformPrices, price: before } = draft;
+          draft = { ...(await this.#deps.drafts.revise(draft, command.freeform, addedPhotos)) };
+          // The AI only knows the shared price. If it changed that, it is the price everywhere.
+          if (platformPrices && draft.price === before) draft.platformPrices = platformPrices;
+          else delete draft.platformPrices;
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error);
           problems.push(`I could not apply "${command.freeform}" (${reason})`);
@@ -416,10 +561,14 @@ export class App {
         : unfinished
           ? `Reply "update" to push changes to ${onSiteNames}, or "go" / "retry" for the rest.`
           : `Reply "update" to push these changes to ${onSiteNames} (or "update ebay" / "update mercari").`;
-    const photoPrefix =
+    const photoPrefix = [
       addedPhotos.length > 0
         ? `Added ${addedPhotos.length} photo${addedPhotos.length === 1 ? '' : 's'} (total ${currentListing.photos.length}).`
-        : '';
+        : '',
+      photosChanged ? photoList(currentListing.photos) : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     if (problems.length > 0) {
       const head = photoPrefix ? `${photoPrefix}\n` : '';
@@ -439,7 +588,10 @@ export class App {
       const prefix = photoPrefix ? `${photoPrefix}\n\n` : '';
       return say(`${prefix}${draftMessage(draft, this.#options.publishMode, 'Updated draft', footer)}`);
     }
-    if (photoPrefix) {
+    if (photosChanged) {
+      const next = onSite.length > 0 ? `Reply "update" to sync the photos on ${onSiteNames}.` : 'These will be used when you reply "go".';
+      await say(`${photoPrefix}\n${next}`);
+    } else if (photoPrefix) {
       const next =
         onSite.length > 0
           ? `Reply "update" to add them to ${onSiteNames}.`
@@ -509,6 +661,10 @@ function isUpdating(listing: Listing): boolean {
   return PLATFORMS.some(
     (platform) => listing.platforms[platform].update?.status === 'queued' || listing.platforms[platform].update?.status === 'updating',
   );
+}
+
+function isTs(value: unknown): value is string {
+  return typeof value === 'string' && /^\d+\.\d+$/.test(value);
 }
 
 function imageFiles(value: unknown): SlackFileRef[] {

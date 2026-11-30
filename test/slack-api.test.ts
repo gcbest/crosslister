@@ -83,3 +83,35 @@ test('refuses plain http, redirect loops, HTML logins, SVG, HTTP errors and empt
   await assert.rejects(get(() => new Response('img', { status: 403, headers: { 'content-type': 'image/png' } })), /HTTP 403/);
   await assert.rejects(get(() => image('')), /empty/);
 });
+
+const form = (seen: Seen) => Object.fromEntries(new URLSearchParams(seen.body));
+const at = (...seconds: number[]) => seconds.map((second) => ({ ts: `${second}.000100` }));
+const seconds = (messages: Record<string, unknown>[]) => messages.map((message) => Number(String(message['ts']).split('.')[0]));
+
+test('history is form-encoded, follows cursors, and comes back oldest first', async () => {
+  const { client, seen } = api((_, count) =>
+    count === 1
+      ? Response.json({ ok: true, messages: at(9, 8), response_metadata: { next_cursor: 'next=' } })
+      : Response.json({ ok: true, messages: [...at(7, 5), { text: 'no ts' }], response_metadata: { next_cursor: '' } }),
+  );
+  assert.deepEqual(seconds(await client.conversationsHistory('C1', '5.000100')), [7, 8, 9], 'strictly newer');
+  assert.equal(seen[0]!.url, 'https://slack.com/api/conversations.history');
+  assert.deepEqual(form(seen[0]!), { channel: 'C1', limit: '200', oldest: '5.000100' });
+  assert.deepEqual(form(seen[1]!), { channel: 'C1', limit: '200', oldest: '5.000100', cursor: 'next=' });
+});
+
+test('history with a limit returns the newest and stops there', async () => {
+  const { client, seen } = api(() => Response.json({ ok: true, messages: at(9), response_metadata: { next_cursor: 'more' } }));
+  assert.deepEqual(seconds(await client.conversationsHistory('C1', undefined, 1)), [9]);
+  assert.equal(seen.length, 1);
+  assert.deepEqual(form(seen[0]!), { channel: 'C1', limit: '1' });
+});
+
+test('replies leave out the parent and anything not newer', async () => {
+  const { client, seen } = api(() => Response.json({ ok: true, messages: at(1, 5, 6, 7) }));
+  assert.deepEqual(seconds(await client.conversationsReplies('C1', '1.000100', '5.000100')), [6, 7]);
+  assert.equal(seen[0]!.url, 'https://slack.com/api/conversations.replies');
+  assert.deepEqual(form(seen[0]!), { channel: 'C1', ts: '1.000100', limit: '200', oldest: '5.000100' });
+  assert.deepEqual(seconds(await client.conversationsReplies('C1', '1.000100')), [5, 6, 7]);
+  assert.deepEqual(seconds(await client.conversationsReplies('C1', '1.000100', undefined, 1)), [5]);
+});

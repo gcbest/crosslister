@@ -8,6 +8,15 @@ interface StoreData {
   listings: Listing[];
   /** Alert key -> time posted, so repeated checks do not repeat the same alert. */
   alerts: Record<string, string>;
+  /** Newest Slack message handled so far; missed messages are looked for after it. */
+  lastSeenTs?: string;
+}
+
+/** Orders Slack message timestamps ("1700000000.000100"), like a sort callback. */
+export function compareTs(a: string, b: string): number {
+  const [aSeconds = 0, aSequence = 0] = a.split('.').map(Number);
+  const [bSeconds = 0, bSequence = 0] = b.split('.').map(Number);
+  return aSeconds - bSeconds || aSequence - bSequence;
 }
 
 /** One JSON file. Writes are serialized and land through temp file + rename. */
@@ -51,9 +60,19 @@ export class ListingStore {
     return structuredClone(this.#data.listings.find((listing) => listing.threadTs === threadTs));
   }
 
-  /** Adds the listing unless its Slack message is already tracked. */
-  insert(listing: Listing): Promise<boolean> {
+  get lastSeenTs(): string | undefined {
+    return this.#data.lastSeenTs;
+  }
+
+  /** Moves the watermark forward, never back. */
+  async advanceLastSeenTs(ts: string): Promise<void> {
+    await this.#write((data) => advance(data, ts));
+  }
+
+  /** Adds the listing unless its Slack message is already tracked. `seenTs` moves the watermark in the same write. */
+  insert(listing: Listing, seenTs?: string): Promise<boolean> {
     return this.#write((data) => {
+      if (seenTs !== undefined) advance(data, seenTs);
       if (data.listings.some((known) => known.threadTs === listing.threadTs)) return false;
       data.listings.push(structuredClone(listing));
       return true;
@@ -110,4 +129,9 @@ export class ListingStore {
       return result;
     });
   }
+}
+
+function advance(data: StoreData, ts: string): void {
+  if (!/^\d+\.\d+$/.test(ts)) return;
+  if (data.lastSeenTs === undefined || compareTs(ts, data.lastSeenTs) > 0) data.lastSeenTs = ts;
 }

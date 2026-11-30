@@ -1,5 +1,5 @@
-import { PLATFORM_NAMES } from './types.ts';
-import type { Listing, Platform, PublishMode } from './types.ts';
+import { PLATFORM_NAMES, priceForPlatform } from './types.ts';
+import type { Draft, Listing, PhotoSync, Platform, PublishMode } from './types.ts';
 
 const SITES: Record<Platform, { home: string; sell: string; selling: string; sold: string; delist: string }> = {
   ebay: {
@@ -29,15 +29,23 @@ function rules(platform: Platform): string {
 - Report only what you saw confirmed on the page.`;
 }
 
+/** The draft as one site should show it: one price, and nothing about the other site. */
+function draftFor(listing: Listing, platform: Platform): Draft {
+  if (!listing.draft) throw new Error('Listing has no draft');
+  const { platformPrices, ...draft } = listing.draft;
+  return { ...draft, price: priceForPlatform(listing.draft, platform) };
+}
+
 export function publishPrompt(listing: Listing, platform: Platform, mode: PublishMode, photos: string[]): string {
-  const draft = listing.draft;
-  if (!draft) throw new Error('Listing has no draft');
+  const draft = draftFor(listing, platform);
   const state = listing.platforms[platform];
   const name = PLATFORM_NAMES[platform];
   const earlier = state.url ? ` It may be at ${state.url}.` : '';
   const history =
     state.attempts > 1 || state.url
-      ? `\nAn earlier attempt may have saved a draft or published this item.${earlier} Check the drafts and active listings for the same title first. If it is there, finish or return that one. Never create a duplicate.\n`
+      ? `\nAn earlier attempt may have saved a draft or published this item.${earlier} Check the drafts and active listings for the same title first. If it is there, finish or return that one. Never create a duplicate.${
+          state.photosDirty ? ' Its photos are out of date: make them match the list below exactly, in that order, removing any others.' : ''
+        }\n`
       : '';
   const finish =
     mode === 'live'
@@ -81,7 +89,7 @@ export function delistPrompt(listing: Listing, platform: Platform): string {
   const name = PLATFORM_NAMES[platform];
   const target = {
     title: listing.draft?.title,
-    price: listing.draft?.price,
+    price: listing.draft ? priceForPlatform(listing.draft, platform) : undefined,
     url: state.url ?? null,
     platformItemId: state.platformItemId ?? null,
   };
@@ -103,9 +111,9 @@ End with one JSON object:
 {"status": "delisted | already_gone | sold | needs_human | error", "notes": "short", "error": "reason when needs_human or error, else null"}`;
 }
 
-export function updatePrompt(listing: Listing, platform: Platform, newPhotos: string[]): string {
-  const draft = listing.draft;
-  if (!draft) throw new Error('Listing has no draft');
+/** `photos` are the new ones to append, or with `replace` the full ordered list. */
+export function updatePrompt(listing: Listing, platform: Platform, photos: string[], sync: PhotoSync = 'append'): string {
+  const draft = draftFor(listing, platform);
   const state = listing.platforms[platform];
   const name = PLATFORM_NAMES[platform];
   const isDraft = state.status === 'draft';
@@ -114,10 +122,18 @@ export function updatePrompt(listing: Listing, platform: Platform, newPhotos: st
     platformItemId: state.platformItemId ?? null,
     currentStatus: state.status,
   };
-  const photoBlock =
-    newPhotos.length > 0
-      ? `\nAdditional photos to upload (append to existing photos without duplicating them):\n${newPhotos.map((photo) => `- ${photo}`).join('\n')}\n`
+  const photoList = photos.map((photo) => `- ${photo}`).join('\n');
+  const replacePhotos = sync === 'replace' && photos.length > 0;
+  const photoBlock = replacePhotos
+    ? `\nThe complete set of photos, in order. The first one is the cover (main) photo:\n${photoList}\n`
+    : photos.length > 0
+      ? `\nAdditional photos to upload (append to existing photos without duplicating them):\n${photoList}\n`
       : '\nDo not remove or re-upload existing photos.\n';
+  const photoStep = replacePhotos
+    ? ' Replace the photos: remove the ones there now and upload the ones listed above, so the listing shows exactly those, in that order, with the first as the cover. If the site insists on keeping at least one photo, remove the last old one after uploading.'
+    : photos.length > 0
+      ? ' Upload the additional photos listed above.'
+      : '';
   const saveRule = isDraft
     ? 'Save the updated draft. Do NOT publish it live.'
     : 'Save/update the live listing and confirm on the page that the changes were saved.';
@@ -135,7 +151,7 @@ Steps:
 3. If it already has a buyer or an order in progress, change nothing and return "sold".
 4. If it is already ended, deactivated or deleted, return "already_gone".
 5. Open the edit / revise form for this listing.
-6. Update title, description (mention flaws if any), price (${draft.price} USD), condition, brand, category (if changeable), and shipping tier ("${draft.shippingTier}") to match the updated item details above.${newPhotos.length > 0 ? ' Upload the additional photos listed above.' : ''}
+6. Update title, description (mention flaws if any), price (${draft.price} USD), condition, brand, category (if changeable), and shipping tier ("${draft.shippingTier}") to match the updated item details above.${photoStep}
 7. ${saveRule}
 Touch no other listing.
 

@@ -267,8 +267,8 @@ test('updating a listed item from a thread reply pushes edits and new photos', a
   assert.equal(h.listing().draft!.price, 35);
   assert.deepEqual(h.browser.calls, [`update ebay ${h.listing().id}`, `update mercari ${h.listing().id}`]);
   assert.deepEqual(h.browser.updatedPhotos, [
-    { platform: 'ebay', photos: [] },
-    { platform: 'mercari', photos: [] },
+    { platform: 'ebay', photos: [], sync: 'append' },
+    { platform: 'mercari', photos: [], sync: 'append' },
   ]);
   assert.equal(h.slack.said(/Updated on eBay and Mercari/), 1);
 
@@ -279,8 +279,8 @@ test('updating a listed item from a thread reply pushes edits and new photos', a
   assert.equal(h.listing().photos.length, 2);
   const newPhoto = h.listing().photos[1]!;
   assert.deepEqual(h.browser.updatedPhotos, [
-    { platform: 'ebay', photos: [newPhoto] },
-    { platform: 'mercari', photos: [newPhoto] },
+    { platform: 'ebay', photos: [newPhoto], sync: 'append' },
+    { platform: 'mercari', photos: [newPhoto], sync: 'append' },
   ]);
   assert.equal(h.listing().platforms.ebay.uploadedPhotoCount, 2);
   assert.equal(h.listing().platforms.mercari.uploadedPhotoCount, 1);
@@ -292,7 +292,7 @@ test('updating a listed item from a thread reply pushes edits and new photos', a
   h.browser.onUpdate = () => ({ status: 'updated' });
   await h.reply('retry', '100.1');
   assert.deepEqual(h.browser.calls, [`update mercari ${h.listing().id}`]);
-  assert.deepEqual(h.browser.updatedPhotos, [{ platform: 'mercari', photos: [newPhoto] }]);
+  assert.deepEqual(h.browser.updatedPhotos, [{ platform: 'mercari', photos: [newPhoto], sync: 'append' }]);
   assert.equal(h.listing().platforms.mercari.uploadedPhotoCount, 2);
   assert.equal(h.listing().platforms.mercari.update, undefined);
 });

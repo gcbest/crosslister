@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { OpencodeBrowser } from '../src/browser.ts';
 import { OpencodeError, OpencodeTimeoutError } from '../src/opencode.ts';
 import type { OpencodeRequest, OpencodeRunner } from '../src/opencode.ts';
-import { makeListing, platform, tempDir } from './helpers.ts';
+import { DRAFT, makeListing, platform, tempDir } from './helpers.ts';
 
 function browser(reply: string | Error, tools = ['browse_navigate'], onRun: (request: OpencodeRequest) => void = () => {}) {
   const requests: OpencodeRequest[] = [];
@@ -132,4 +132,39 @@ test('update stages new photos, enforces browse proof, and parses outcomes', asy
   assert.equal((await browser(new OpencodeTimeoutError('timed out')).agent.update(makeListing(), 'ebay', [])).status, 'needs_human');
   assert.equal((await browser(json({ status: 'sold' })).agent.update(makeListing(), 'ebay', [])).status, 'sold');
   assert.equal((await browser(json({ status: 'already_gone' })).agent.update(makeListing(), 'ebay', [])).status, 'already_gone');
+});
+
+test('each site is given one price', async () => {
+  const { agent, requests } = browser(json({ status: 'draft' }));
+  const listing = fresh({ draft: { ...DRAFT, platformPrices: { ebay: 48.5 } } });
+  await agent.publish(listing, 'ebay', 'draft');
+  await agent.publish(listing, 'mercari', 'draft');
+  await agent.update(listing, 'ebay', []);
+  await agent.update(listing, 'mercari', []);
+  await agent.delist(listing, 'ebay');
+  const [ebay, mercari, ebayUpdate, mercariUpdate, delist] = requests.map((request) => request.prompt);
+  assert.match(ebay!, /"price": 48\.5,[\s\S]*Fixed price \(no auction\) of 48\.5 USD/);
+  assert.match(mercari!, /"price": 45,[\s\S]*Fixed price \(no auction\) of 45 USD/);
+  assert.match(ebayUpdate!, /"price": 48\.5,[\s\S]*price \(48\.5 USD\)/);
+  assert.match(mercariUpdate!, /"price": 45,[\s\S]*price \(45 USD\)/);
+  assert.match(delist!, /"price": 48\.5/);
+  for (const prompt of requests.map((request) => request.prompt)) assert.doesNotMatch(prompt, /platformPrices/);
+});
+
+test('a photo sync hands over the full list in order', async (t) => {
+  const directory = tempDir(t);
+  const photos = ['03-c.jpg', '01-a.jpg'].map((name) => path.join(directory, name));
+  for (const photo of photos) writeFileSync(photo, photo);
+  const { agent, requests } = browser(json({ status: 'updated' }), ['browse_upload']);
+  assert.equal((await agent.update(makeListing({ photos }), 'ebay', photos, 'replace')).status, 'updated');
+  const { prompt } = requests[0]!;
+  assert.match(prompt, /complete set of photos, in order[\s\S]*03-c\.jpg\n- .*01-a\.jpg[\s\S]*Replace the photos: remove the ones there now/);
+  assert.doesNotMatch(prompt, /append to existing|Do not remove/);
+
+  await agent.update(makeListing({ photos }), 'ebay', [photos[1]!], 'append');
+  assert.match(requests[1]!.prompt, /append to existing photos/);
+  assert.doesNotMatch(requests[1]!.prompt, /Replace the photos/);
+
+  await agent.publish(makeListing({ photos, platforms: { ebay: platform('publishing', { attempts: 2, photosDirty: true }), mercari: platform('pending') } }), 'ebay', 'live');
+  assert.match(requests[2]!.prompt, /photos are out of date: make them match the list below exactly/);
 });

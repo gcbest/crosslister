@@ -32,7 +32,21 @@ node src/index.ts
 
 Set `OPENCODE_DRAFT_MODEL` to a model that accepts images (see `opencode models`). opencode's default model may not.
 
-For a first run, keep `PUBLISH_MODE=draft` and set `AUTO_DELIST_DRY_RUN=true`. The Mac has to be awake: messages sent while it sleeps are not picked up.
+Run `npm run check` to verify the setup: configuration, opencode and its agents, OpenCode Browse, and Slack access. It changes nothing, and exits with 1 if something has to be fixed. The same checks, minus Slack, run at every start and log what they find.
+
+For a first run, keep `PUBLISH_MODE=draft` and set `AUTO_DELIST_DRY_RUN=true`: sales that are detected are only reported, while `sold`, `delist` and `retry` in a thread still work for real.
+
+**4. Keep it running (optional).**
+
+```sh
+scripts/launchd.sh install      # start now, at login, and again after a crash
+scripts/launchd.sh status
+scripts/launchd.sh uninstall
+```
+
+Stop any copy running in a terminal first. The log is `data/app.log`. Run `install` again after moving this folder or changing Node, and to restart with a new `.env`.
+
+Work only happens while the Mac is awake. Messages sent while it sleeps or the app is off are picked up afterwards: new posts, and replies to open listings. On the very first run, what is already in the channel is left alone.
 
 ## Using it
 
@@ -43,8 +57,12 @@ Post photos of one item, with a note if you like: `$45, slight scuff on back, he
 | `go`, `yes`, `y` | Lists it using `PUBLISH_MODE` |
 | `go live`, `go draft` | Lists it that way. `go live` also publishes drafts saved earlier |
 | `price 40`, `$40`, `title ...`, `description ...`, `condition good`, `brand ...`, `category ...`, `shipping small`, `flaws ...` | Edits the draft (even after listing). Chain them: `price 40, shipping heavy, go` or `price 35, update` |
+| `price ebay 48`, `mercari $42` | Sets the price on one site. `price 40` sets it everywhere again |
+| `drop 5`, `drop 10%`, `drop ebay $3` | Lowers the price, on every site or one. Chain it: `drop 10%, update` |
 | attach extra photo(s) | Appends them in order (before listing, included on `go`; after listing, pushed on `update`—or attach with `update` to push immediately) |
-| `update`, `update ebay`, `update mercari` | Pushes draft edits and newly attached photos to the live or draft listing(s) on eBay/Mercari |
+| `cover 3` | Makes photo 3 the first one |
+| `remove photo 2` | Removes a photo. Several changes in one message (`cover 3, remove photo 1, update`) all count from the order before it |
+| `update`, `update ebay`, `update mercari` | Pushes draft edits and photo changes to the live or draft listing(s) on eBay/Mercari. New photos are added; after `cover` or `remove photo`, the site's photos are replaced by the full list |
 | `update <note>` | AI-edits the draft of an already-listed item and shows it before pushing |
 | anything else | Before listing: applied to the draft by AI, then shown again. After listing: ignored unless you attach photos or start with `update` |
 | `retry` | Tries again whatever failed (drafting, publishing, updating, or delisting) |
@@ -61,6 +79,7 @@ Every `SALE_CHECK_INTERVAL_MINUTES`, sites with live listings are checked for sa
 
 - A sale matching by item ID or link, or with the same title words and no rival, is acted on. Anything less certain is asked about once.
 - Login pages, 2FA and CAPTCHAs are never worked around. The tab stays open and you get a ping; reply `retry` when done.
+- With `AUTO_DELIST_DRY_RUN=true` a detected sale is only reported. Commands in a thread are always carried out.
 - Nothing is marked published or delisted unless the browser was really used.
 
 Between the sale and the next check, someone could still buy the item on the other site. If both sell, you are told.
@@ -69,6 +88,7 @@ Between the sale and the next check, someone could still buy the item on the oth
 
 - `src/app.ts` handles Slack messages, `publisher.ts` lists, `sales.ts` checks and delists, `matching.ts` decides what sold.
 - `src/browser.ts` and `draft.ts` are the only parts that know about opencode. Swap them behind the interfaces in `types.ts`.
+- `slack-socket.ts` receives messages live; after a reconnect or restart the app reads what it missed from the channel history.
 - All browser work goes through one queue, so jobs never collide in Chrome.
 - `.opencode/agent/` limits opencode: the drafting agent has no shell, file or web tools, and the browser agent has only Browse tools. Pages it reads cannot make it run commands.
 - Records are in `data/listings.json`, photos in `data/photos/`. Both stay on this Mac, but photos and item details do go to the model provider you use with opencode.
@@ -78,6 +98,7 @@ Between the sale and the next check, someone could still buy the item on the oth
 
 ```sh
 npm ci               # typescript and @types/node, for type checking only
+npm run check        # is everything set up?
 npm run typecheck
 npm test
 ```
