@@ -8,6 +8,14 @@ export type Env = Record<string, string | undefined>;
 
 export const PROJECT_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
+export interface GmailConfig {
+  user: string;
+  appPassword: string;
+  mailbox: string;
+  host: string;
+  port: number;
+}
+
 export interface Config {
   slackBotToken: string;
   slackAppToken: string;
@@ -22,6 +30,7 @@ export interface Config {
   draftTimeoutMs: number;
   browserTimeoutMs: number;
   dataDir: string;
+  gmail?: GmailConfig;
 }
 
 export function parseEnvFile(text: string): Record<string, string> {
@@ -80,6 +89,21 @@ export function loadConfig(env: Env = process.env): Config {
     return fallback;
   };
 
+  const gmailUser = get('GMAIL_USER');
+  const gmailPassword = get('GMAIL_APP_PASSWORD').replace(/\s+/g, '');
+  const gmailMailbox = get('GMAIL_MAILBOX') || 'INBOX';
+  const gmailHost = get('GMAIL_IMAP_HOST') || 'imap.gmail.com';
+  let gmail: GmailConfig | undefined;
+  if (gmailUser || gmailPassword) {
+    const gmailPort = number('GMAIL_IMAP_PORT', 993, 1, 65535);
+    if (!gmailUser) problems.push('GMAIL_USER is required when GMAIL_APP_PASSWORD is set');
+    else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(gmailUser)) problems.push('GMAIL_USER looks wrong (expected an email address)');
+    if (!gmailPassword) problems.push('GMAIL_APP_PASSWORD is required when GMAIL_USER is set');
+    if (/[\r\n]/.test(gmailMailbox)) problems.push('GMAIL_MAILBOX must be a single line');
+    if (/[\r\n\s]/.test(gmailHost)) problems.push('GMAIL_IMAP_HOST looks wrong');
+    gmail = { user: gmailUser, appPassword: gmailPassword, mailbox: gmailMailbox, host: gmailHost, port: gmailPort };
+  }
+
   const config: Config = {
     slackBotToken: required('SLACK_BOT_TOKEN', /^xoxb-/, 'Bot User OAuth Token, starts with xoxb-'),
     slackAppToken: required('SLACK_APP_TOKEN', /^xapp-/, 'App-Level Token, starts with xapp-'),
@@ -94,6 +118,7 @@ export function loadConfig(env: Env = process.env): Config {
     draftTimeoutMs: number('OPENCODE_DRAFT_TIMEOUT_SECONDS', 180, 10, 3600) * 1000,
     browserTimeoutMs: number('OPENCODE_BROWSER_TIMEOUT_MINUTES', 20, 1, 120) * 60_000,
     dataDir: path.resolve(PROJECT_ROOT, get('DATA_DIR') || 'data'),
+    gmail,
   };
   if (problems.length > 0) throw new ConfigError(`Invalid configuration:\n- ${problems.join('\n- ')}`);
   return config;

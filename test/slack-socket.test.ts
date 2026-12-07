@@ -222,3 +222,61 @@ test('a reconnect catches up on what was missed meanwhile', async (t) => {
   await h.app.idle();
   assert.equal(h.store.findByThread(missed)?.status, 'review');
 });
+
+test('sends nothing of its own besides envelope acks (Socket Mode keepalive is transport-level)', async (t) => {
+  const { sockets, connect } = setUp(t, { sleepCheckMs: 10 });
+  await connect();
+  sockets[0]!.message({ type: 'events_api', envelope_id: 'e1', payload: { event_id: 'Ev1' } });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.deepEqual(sockets[0]!.sent, ['{"envelope_id":"e1"}']);
+  assert.equal(sockets.length, 1);
+});
+
+test('a clock that moves steadily is not mistaken for sleep', async (t) => {
+  let clock = 1_000_000;
+  const { sockets, connect } = setUp(t, { now: () => clock, sleepCheckMs: 10 });
+  await connect();
+  for (let i = 0; i < 30; i += 1) {
+    clock += 5_000;
+    await new Promise((resolve) => setTimeout(resolve, 12));
+  }
+  assert.equal(sockets.length, 1);
+});
+
+test('waking from sleep replaces the connection at once and catches up', async (t) => {
+  let clock = 1_000_000;
+  let reconnects = 0;
+  const { sockets, connect } = setUp(t, { now: () => clock, sleepCheckMs: 10, sleepJumpMs: 60_000, onReconnect: () => void (reconnects += 1) });
+  await connect();
+  clock += 30_000; // a jump smaller than the threshold is just a slow timer
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(sockets.length, 1);
+  clock += 2 * 60 * 60_000; // the lid was closed for two hours
+  await until(() => sockets.length === 2);
+  assert.equal(sockets[0]!.closed, false, 'the old socket stays until the new one says hello');
+  sockets[1]!.message({ type: 'hello' });
+  assert.equal(sockets[0]!.closed, true);
+  assert.equal(reconnects, 1);
+});
+
+test('waking from sleep while disconnected skips the remaining back-off', async (t) => {
+  let clock = 1_000_000;
+  let fail = true;
+  const { client, sockets } = setUp(t, {
+    now: () => clock,
+    sleepCheckMs: 10,
+    backoffBaseMs: 60_000,
+    backoffMaxMs: 60_000,
+    fetch: async () => {
+      if (fail) throw new TypeError('fetch failed');
+      return Response.json({ ok: true, url: 'wss://slack.test/ok' });
+    },
+  });
+  const started = client.start();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  fail = false;
+  clock += 5 * 60_000;
+  await until(() => sockets.length === 1);
+  sockets[0]!.message({ type: 'hello' });
+  await started;
+});

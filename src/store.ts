@@ -3,6 +3,12 @@ import path from 'node:path';
 import { JobQueue } from './queue.ts';
 import type { Listing } from './types.ts';
 
+export interface GmailCursor {
+  mailbox: string;
+  uidValidity: number;
+  lastUid: number;
+}
+
 interface StoreData {
   version: 1;
   listings: Listing[];
@@ -10,6 +16,8 @@ interface StoreData {
   alerts: Record<string, string>;
   /** Newest Slack message handled so far; missed messages are looked for after it. */
   lastSeenTs?: string;
+  /** Newest Gmail IMAP UID seen in the watched mailbox. */
+  gmail?: GmailCursor;
 }
 
 /** Orders Slack message timestamps ("1700000000.000100"), like a sort callback. */
@@ -67,6 +75,22 @@ export class ListingStore {
   /** Moves the watermark forward, never back. */
   async advanceLastSeenTs(ts: string): Promise<void> {
     await this.#write((data) => advance(data, ts));
+  }
+
+  get gmailCursor(): GmailCursor | undefined {
+    return this.#data.gmail ? { ...this.#data.gmail } : undefined;
+  }
+
+  /** Advances the Gmail UID watermark for the watched mailbox, resetting if mailbox or UIDVALIDITY changed. */
+  async setGmailCursor(cursor: GmailCursor): Promise<void> {
+    await this.#write((data) => {
+      const current = data.gmail;
+      if (current && current.mailbox === cursor.mailbox && current.uidValidity === cursor.uidValidity) {
+        if (cursor.lastUid > current.lastUid) current.lastUid = cursor.lastUid;
+      } else {
+        data.gmail = { ...cursor };
+      }
+    });
   }
 
   /** Adds the listing unless its Slack message is already tracked. `seenTs` moves the watermark in the same write. */

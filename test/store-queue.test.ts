@@ -54,6 +54,20 @@ test('alerts are recorded once until cleared', async (t) => {
   assert.equal(await store.addAlert('a'), true);
 });
 
+test('gmailCursor persists across reload, never moves backwards, and resets on mailbox/uidValidity change', async (t) => {
+  const file = path.join(tempDir(t), 'l.json');
+  const store = new ListingStore(file);
+  assert.equal(store.gmailCursor, undefined);
+  await store.setGmailCursor({ mailbox: 'INBOX', uidValidity: 10, lastUid: 50 });
+  await store.setGmailCursor({ mailbox: 'INBOX', uidValidity: 10, lastUid: 40 });
+  assert.deepEqual(store.gmailCursor, { mailbox: 'INBOX', uidValidity: 10, lastUid: 50 });
+  await store.setGmailCursor({ mailbox: 'INBOX', uidValidity: 10, lastUid: 55 });
+  await store.setGmailCursor({ mailbox: 'crosslister-sold', uidValidity: 99, lastUid: 3 });
+  const reloaded = new ListingStore(file);
+  await reloaded.load();
+  assert.deepEqual(reloaded.gmailCursor, { mailbox: 'crosslister-sold', uidValidity: 99, lastUid: 3 });
+});
+
 test('queue runs one job at a time, in order, and isolates failures', async () => {
   const queue = new JobQueue();
   const events: string[] = [];

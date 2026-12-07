@@ -1,0 +1,35 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { MAX_STATUS_LENGTH, statusMessage } from '../src/messages.ts';
+import { DRAFT, makeListing, platform } from './helpers.ts';
+
+const many = (count: number, detail = '') =>
+  Array.from({ length: count }, (_, i) =>
+    makeListing({ id: `l${i}`, threadTs: `${i}.1`, draft: { ...DRAFT, title: `Item number ${i}` }, platforms: { ebay: platform('error', { detail }), mercari: platform('published') } }),
+  );
+
+test('a short status is shown in full', () => {
+  const text = statusMessage(many(3), 2);
+  assert.match(text, /^3 tracked:/);
+  for (let i = 0; i < 3; i += 1) assert.match(text, new RegExp(`Item number ${i}\\b`));
+  assert.doesNotMatch(text, /more/);
+  assert.match(text, /Browser jobs waiting or running: 2$/);
+  // A status that fits exactly within maxLength is not truncated to reserve room for "…and N more".
+  assert.equal(statusMessage(many(3), 2, text.length), text);
+});
+
+test('a long status stays within Slack limits and says how many were left out', () => {
+  const text = statusMessage(many(80), 1);
+  assert.ok(text.length <= MAX_STATUS_LENGTH, String(text.length));
+  assert.match(text, /^80 tracked:/);
+  const shown = (text.match(/Item number \d+/g) ?? []).length;
+  assert.ok(shown > 0 && shown < 80);
+  assert.match(text, new RegExp(`…and ${80 - shown} more\\n\\nBrowser jobs waiting or running: 1$`));
+  assert.match(text, /Mercari: live[^\n]*\n\n…and/, 'the last listing shown is complete');
+});
+
+test('a single huge listing is cut to fit', () => {
+  const text = statusMessage(many(2, 'x'.repeat(5000)), 0, 1000);
+  assert.ok(text.length <= 1000, String(text.length));
+  assert.match(text, /…\n\n…and 1 more$/);
+});

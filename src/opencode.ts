@@ -21,8 +21,17 @@ export interface OpencodeRunner {
   run(request: OpencodeRequest): Promise<OpencodeResult>;
 }
 
-export class OpencodeError extends Error {}
+export class OpencodeError extends Error {
+  /** Tools that completed before the failure: a `browse_*` one means the browser may have changed something. */
+  readonly completedTools: string[];
+  constructor(message: string, completedTools: string[] = []) {
+    super(message);
+    this.completedTools = completedTools;
+  }
+}
 export class OpencodeTimeoutError extends OpencodeError {}
+/** The app is shutting down and stopped the run part way. */
+export class OpencodeShutdownError extends OpencodeError {}
 
 /** Verified against opencode v2.3.2: `opencode run --help`. `-f` repeats, `--` ends the flags. */
 export function buildArgs(request: OpencodeRequest): string[] {
@@ -33,9 +42,11 @@ export function buildArgs(request: OpencodeRequest): string[] {
   return args;
 }
 
-/** Child processes never get the Slack tokens. */
+/** Child processes never get Slack or Gmail secrets. */
 export function envWithoutSlack(): NodeJS.ProcessEnv {
-  return Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('SLACK_')));
+  return Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !key.startsWith('SLACK_') && !key.startsWith('GMAIL_')),
+  );
 }
 
 /** Folds the NDJSON events of `opencode run --format json`, one line at a time. */
@@ -141,16 +152,17 @@ export class OpencodeCli implements OpencodeRunner {
       child.on('close', (code) => {
         cleanUp();
         const { error, ...result } = events.end();
+        const tools = result.completedTools;
         if (stoppedBy === 'timeout') {
-          reject(new OpencodeTimeoutError(`opencode timed out after ${Math.round(request.timeoutMs / 1000)}s`));
+          reject(new OpencodeTimeoutError(`opencode timed out after ${Math.round(request.timeoutMs / 1000)}s`, tools));
         } else if (stoppedBy === 'shutdown') {
-          reject(new OpencodeError('opencode was stopped because the app is shutting down'));
+          reject(new OpencodeShutdownError('opencode was stopped because the app is shutting down', tools));
         } else if (error) {
-          reject(new OpencodeError(`opencode: ${error}`));
+          reject(new OpencodeError(`opencode: ${error}`, tools));
         } else if (code !== 0) {
-          reject(new OpencodeError(`opencode exited with code ${code}${stderr ? `: ${stderr.trim().slice(-300)}` : ''}`));
+          reject(new OpencodeError(`opencode exited with code ${code}${stderr ? `: ${stderr.trim().slice(-300)}` : ''}`, tools));
         } else if (!result.text) {
-          reject(new OpencodeError('opencode returned no text'));
+          reject(new OpencodeError('opencode returned no text', tools));
         } else {
           resolve(result);
         }

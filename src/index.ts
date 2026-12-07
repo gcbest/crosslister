@@ -5,14 +5,48 @@ import { App } from './app.ts';
 import { OpencodeBrowser } from './browser.ts';
 import { ConfigError, loadConfig, loadEnvFile, PROJECT_ROOT } from './config.ts';
 import { OpencodeDraftWriter } from './draft.ts';
+import { GmailImapWatcher, ImapError } from './gmail-imap.ts';
 import { OpencodeCli } from './opencode.ts';
 import { formatReport, hasFailure, localChecks, runPreflight } from './preflight.ts';
 import { JobQueue } from './queue.ts';
 import { SlackApi } from './slack-api.ts';
 import { SlackSocket } from './slack-socket.ts';
 import { ListingStore } from './store.ts';
+import type { Logger } from './types.ts';
 
 const log = (message: string) => console.log(`${new Date().toISOString()} ${message}`);
+
+/** What `startRuntime` needs, so the start-up order can be tested without Slack, Gmail or Chrome. */
+export interface Runtime {
+  app: Pick<App, 'recover' | 'start' | 'catchUp' | 'gmailReady'>;
+  socket: { start(): Promise<void> };
+  gmail: { start(): Promise<void> } | null;
+  log: Logger;
+}
+
+/**
+ * Brings the app up. Slack comes first and catch-up is never held up by Gmail: Gmail starts in the
+ * background, so a network outage at boot or a slow mailbox sync cannot delay Slack or sale checks.
+ * A fatal Gmail error (bad password, missing label) reaches the app through the watcher's
+ * `onFatalError`; it never crashes the process, which under launchd would take Slack down with it.
+ */
+export async function startRuntime({ app, socket, gmail, log }: Runtime): Promise<void> {
+  await app.recover();
+  await socket.start();
+  app.start();
+  await app.catchUp();
+  if (!gmail) return;
+  gmail.start().then(
+    () => {
+      log('Gmail watch is running.');
+      return app.gmailReady();
+    },
+    (error: unknown) => {
+      // Fatal errors are reported by onFatalError; anything else here is the watcher being stopped.
+      if (!(error instanceof ImapError && error.fatal)) log(`Gmail watch did not start: ${error instanceof Error ? error.message : String(error)}`);
+    },
+  ).catch((error: unknown) => log(`Gmail start-up handling failed: ${error instanceof Error ? error.message : String(error)}`));
+}
 
 /** True if `pid` appears to be another copy of this app (ignores recycled PIDs after a reboot). */
 function isSameAppProcess(pid: number): boolean {
@@ -91,6 +125,19 @@ async function main(): Promise<void> {
     onReconnect: () => app.catchUp(),
     log,
   });
+  const gmail = config.gmail
+    ? new GmailImapWatcher({
+        ...config.gmail,
+        getCursor: () => store.gmailCursor,
+        setCursor: (cursor) => store.setGmailCursor(cursor),
+        onSaleEmail: (email) => app.handleSaleEmail(email),
+        onFatalError: (error) =>
+          void app
+            .gmailFailed(error.message)
+            .catch((err: unknown) => log(`Gmail fatal-error handling failed: ${err instanceof Error ? err.message : String(err)}`)),
+        log,
+      })
+    : null;
 
   let stopping = false;
   const shutDown = async (signal: string) => {
@@ -98,6 +145,7 @@ async function main(): Promise<void> {
     stopping = true;
     log(`${signal}: shutting down`);
     socket.stop();
+    gmail?.stop();
     app.stop();
     queue.stop();
     runner.stop();
@@ -112,16 +160,17 @@ async function main(): Promise<void> {
     for (const { status, name, detail } of results) if (status !== 'pass') log(`${status.toUpperCase()} ${name}: ${detail}`);
   });
 
-  await app.recover();
-  await socket.start();
-  app.start();
   const checks = config.saleCheckIntervalMinutes > 0 ? `every ${config.saleCheckIntervalMinutes} min` : 'off';
-  log(`Listening in ${config.slackChannelId}. Publish mode: ${config.publishMode}. Sale checks: ${checks}.${config.autoDelistDryRun ? ' Automatic delisting is a dry run.' : ''}`);
-  await app.catchUp();
+  const gmailNote = config.gmail ? ` Gmail watch: ${config.gmail.mailbox} (IMAP IDLE, starting in the background).` : '';
+  await startRuntime({ app, socket, gmail, log });
+  log(`Listening in ${config.slackChannelId}. Publish mode: ${config.publishMode}. Sale checks: ${checks}.${gmailNote}${config.autoDelistDryRun ? ' Automatic delisting is a dry run.' : ''}`);
 }
 
-main().catch((error: unknown) => {
-  if (error instanceof ConfigError) console.error(error.message);
-  else console.error(error instanceof Error ? (error.stack ?? error.message) : error);
-  process.exit(1);
-});
+// Only when run directly, so tests can import `startRuntime`.
+if (import.meta.main) {
+  main().catch((error: unknown) => {
+    if (error instanceof ConfigError) console.error(error.message);
+    else console.error(error instanceof Error ? (error.stack ?? error.message) : error);
+    process.exit(1);
+  });
+}

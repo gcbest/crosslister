@@ -21,7 +21,9 @@ const MAX_DELIST_ATTEMPTS = 3;
 export class SalesMonitor {
   readonly #deps: SalesDeps;
   readonly #delisting = new Set<string>();
+  readonly #pendingPlatforms = new Set<Platform>();
   #checking = false;
+  #retrying = false;
 
   constructor(deps: SalesDeps) {
     this.#deps = deps;
@@ -30,13 +32,22 @@ export class SalesMonitor {
   /** Background tick: skips if a check is still queued or running, or nothing is live. */
   async tick(): Promise<void> {
     if (this.#checking) return;
-    this.#checking = true;
-    try {
-      await this.#check();
-    } finally {
-      this.#checking = false;
+    await this.#runCheck(false);
+    await this.retryFailedDelists();
+  }
+
+  /**
+   * Checks one platform right away (for an instant sale email trigger).
+   * If a check is already running, queues this platform so the trigger is never dropped.
+   */
+  async checkPlatform(platform: Platform): Promise<void> {
+    if (!this.#livePlatforms().includes(platform)) return;
+    if (this.#checking) {
+      this.#pendingPlatforms.add(platform);
+      return;
     }
-    await this.#retryFailedDelists();
+    await this.#runCheck(false, [platform]);
+    await this.retryFailedDelists();
   }
 
   async checkNow(): Promise<void> {
@@ -48,20 +59,40 @@ export class SalesMonitor {
       await post('Checking sales...');
       const { lines } = await this.#check(true);
       await post(lines.length > 0 ? `Sale check done.\n${lines.join('\n')}` : 'Sale check done. No live listings to check.');
+      await this.#drainPending();
     } finally {
       this.#checking = false;
     }
   }
 
-  #livePlatforms(): Platform[] {
-    const listings = this.#deps.store.all();
-    return PLATFORMS.filter((platform) => listings.some((listing) => listing.platforms[platform].status === 'published'));
+  async #runCheck(manual: boolean, only?: readonly Platform[]): Promise<void> {
+    this.#checking = true;
+    try {
+      await this.#check(manual, only);
+      await this.#drainPending();
+    } finally {
+      this.#checking = false;
+    }
   }
 
-  async #check(manual = false): Promise<{ lines: string[] }> {
+  async #drainPending(): Promise<void> {
+    while (this.#pendingPlatforms.size > 0) {
+      const batch = [...this.#pendingPlatforms];
+      this.#pendingPlatforms.clear();
+      await this.#check(false, batch);
+    }
+  }
+
+  #livePlatforms(only?: readonly Platform[]): Platform[] {
+    const listings = this.#deps.store.all();
+    const candidates = only ? PLATFORMS.filter((platform) => only.includes(platform)) : PLATFORMS;
+    return candidates.filter((platform) => listings.some((listing) => listing.platforms[platform].status === 'published'));
+  }
+
+  async #check(manual = false, only?: readonly Platform[]): Promise<{ lines: string[] }> {
     const { store, queue, browser, log } = this.#deps;
     const lines: string[] = [];
-    for (const platform of this.#livePlatforms()) {
+    for (const platform of this.#livePlatforms(only)) {
       const name = PLATFORM_NAMES[platform];
       let result: SalesResult;
       try {
@@ -120,12 +151,12 @@ export class SalesMonitor {
       return true;
     }
     if (dryRun) {
-      await this.#alert(
+      // Counted as new only the first time, like a real sale would be.
+      return this.#alert(
         `dryrun:${key}`,
         `Dry run: "${listingTitle(listing)}" sold on ${name} (matched by ${via}). ${this.#wouldDelist(listing, [otherPlatform(platform)])}`,
         listing.threadTs,
       );
-      return true;
     }
     await this.#markSold(listing.id, platform, item, key);
     await this.#say(`"${listingTitle(listing)}" sold on ${name}!`, listing.threadTs);
@@ -238,7 +269,10 @@ export class SalesMonitor {
     if (this.#delisting.has(lock)) return;
     if (dryRun && !store.get(listingId)?.platforms[platform].delist?.manual) {
       const listing = store.get(listingId);
-      if (listing) await this.#say(`Dry run: ${this.#wouldDelist(listing, [platform])}`, listing.threadTs);
+      // Said once: the same owed delist can come up again later.
+      if (listing) {
+        await this.#alert(`dryrun-delist:${listingId}:${platform}`, `Dry run: ${this.#wouldDelist(listing, [platform])}`, listing.threadTs);
+      }
       return;
     }
     this.#delisting.add(lock);
@@ -279,15 +313,26 @@ export class SalesMonitor {
     }
   }
 
-  async #retryFailedDelists(): Promise<void> {
-    const { store, dryRun } = this.#deps;
-    if (dryRun) return;
-    for (const listing of store.all()) {
-      for (const platform of PLATFORMS) {
-        const { delist } = listing.platforms[platform];
-        if (!delist || delist.status === 'needs_human' || delist.attempts >= MAX_DELIST_ATTEMPTS) continue;
-        await this.#delist(listing.id, platform);
+  /**
+   * Runs every delist still owed: ones that failed (up to a limit) and ones a crash or restart left
+   * pending. Anything needing a human waits for the human. A dry run only finishes what the user
+   * asked for and that was never tried; it never retries a failure by itself.
+   */
+  async retryFailedDelists(): Promise<void> {
+    if (this.#retrying) return;
+    this.#retrying = true;
+    try {
+      const { store, dryRun } = this.#deps;
+      for (const { id } of store.all()) {
+        for (const platform of PLATFORMS) {
+          const delist = store.get(id)?.platforms[platform].delist; // fresh: an earlier delist may have changed it
+          if (!delist || delist.status === 'needs_human' || delist.attempts >= MAX_DELIST_ATTEMPTS) continue;
+          if (dryRun && !(delist.manual && delist.status === 'pending')) continue;
+          await this.#delist(id, platform);
+        }
       }
+    } finally {
+      this.#retrying = false;
     }
   }
 
@@ -305,22 +350,27 @@ export class SalesMonitor {
     await this.#alert(`ambiguous:${key}`, text, only?.threadTs);
   }
 
-  #doubleSale(listing: Listing, platform: Platform): Promise<void> {
-    return this.#alert(
+  async #doubleSale(listing: Listing, platform: Platform): Promise<void> {
+    await this.#alert(
       `double:${listing.id}`,
       `<@${escapeSlack(listing.userId)}> "${listingTitle(listing)}" looks sold on BOTH sites (also on ${PLATFORM_NAMES[platform]}). Please cancel one order.`,
       listing.threadTs,
     );
   }
 
-  /** Posts an alert once per key. If the post fails, it is tried again next time. */
-  async #alert(key: string, text: string, threadTs?: string): Promise<void> {
-    if (!(await this.#deps.store.addAlert(key))) return;
+  /**
+   * Posts an alert once per key; true if it was posted now. If the post fails, it is tried again
+   * next time, and the failure is only logged: one lost alert must not stop the rest of a check.
+   */
+  async #alert(key: string, text: string, threadTs?: string): Promise<boolean> {
+    if (!(await this.#deps.store.addAlert(key))) return false;
     try {
       await this.#deps.post(text, threadTs);
+      return true;
     } catch (error) {
       await this.#deps.store.clearAlert(key);
-      throw error;
+      this.#deps.log(`Slack alert failed (will try again): ${error instanceof Error ? error.message : String(error)}`);
+      return false;
     }
   }
 

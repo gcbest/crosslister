@@ -50,3 +50,36 @@ test('config reports every problem at once, without echoing secrets', () => {
     },
   );
 });
+
+test('gmail IMAP config is optional, strips app-password spaces, and validates partial config', () => {
+  assert.equal(loadConfig(VALID).gmail, undefined);
+  const withGmail = loadConfig({
+    ...VALID,
+    GMAIL_USER: 'seller@gmail.com',
+    GMAIL_APP_PASSWORD: 'abcd efgh ijkl mnop',
+    GMAIL_MAILBOX: 'crosslister-sold',
+  });
+  assert.deepEqual(withGmail.gmail, {
+    user: 'seller@gmail.com',
+    appPassword: 'abcdefghijklmnop',
+    mailbox: 'crosslister-sold',
+    host: 'imap.gmail.com',
+    port: 993,
+  });
+  assert.throws(
+    () => loadConfig({ ...VALID, GMAIL_USER: 'not-an-email', GMAIL_APP_PASSWORD: '' }),
+    /GMAIL_USER[\s\S]*GMAIL_APP_PASSWORD/,
+  );
+  assert.throws(
+    () => loadConfig({ ...VALID, GMAIL_APP_PASSWORD: 'supersecretpassword' }),
+    (error: Error) => /GMAIL_USER/.test(error.message) && !/supersecretpassword/.test(error.message),
+  );
+});
+
+test('GMAIL_IMAP_PORT is only checked when Gmail is configured', () => {
+  assert.equal(loadConfig({ ...VALID, GMAIL_IMAP_PORT: 'not-a-port' }).gmail, undefined);
+  assert.equal(loadConfig({ ...VALID, GMAIL_IMAP_PORT: '0' }).gmail, undefined);
+  const gmail = { GMAIL_USER: 'seller@gmail.com', GMAIL_APP_PASSWORD: 'abcd' };
+  assert.equal(loadConfig({ ...VALID, ...gmail, GMAIL_IMAP_PORT: '1993' }).gmail?.port, 1993);
+  assert.throws(() => loadConfig({ ...VALID, ...gmail, GMAIL_IMAP_PORT: 'not-a-port' }), /GMAIL_IMAP_PORT/);
+});

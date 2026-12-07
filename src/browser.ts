@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { findJsonObjects, optionalString } from './json.ts';
 import type { JsonObject } from './json.ts';
-import { OpencodeTimeoutError } from './opencode.ts';
+import { OpencodeError, OpencodeShutdownError, OpencodeTimeoutError } from './opencode.ts';
 import type { OpencodeResult, OpencodeRunner } from './opencode.ts';
 import { delistPrompt, publishPrompt, salesPrompt, updatePrompt } from './prompts.ts';
 import { PLATFORM_NAMES } from './types.ts';
@@ -22,6 +22,7 @@ import type {
 import { itemIdFromUrl, normalizeItemId, platformUrl } from './urls.ts';
 
 export const BROWSER_AGENT = 'crosslister-browser';
+const HALF_DONE = 'It may be half done, so check the site before retrying.';
 const NO_BROWSER =
   'opencode never used the browser. Check that OpenCode Browse is installed and connected (`browse status`).';
 
@@ -94,22 +95,35 @@ export class OpencodeBrowser implements BrowserAgent {
       });
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
-      return error instanceof OpencodeTimeoutError && changesSomething
-        ? { status: 'needs_human', detail: `${detail}. It may be half done, so check the site before retrying.` }
+      // Failing before the browser did anything is safe to retry automatically; failing after may not be.
+      return changesSomething && mayHaveActed(error)
+        ? { status: 'needs_human', detail: `${detail}. ${HALF_DONE}` }
         : { status: 'error', detail };
     }
     const json = findJsonObjects(result.text).findLast((value) => typeof value['status'] === 'string');
     if (!json) {
-      return /NEEDS_HUMAN/i.test(result.text)
-        ? { status: 'needs_human', detail: result.text.slice(0, 300) }
-        : { status: 'error', detail: `Unreadable reply from opencode: ${result.text.slice(0, 200)}` };
+      if (/NEEDS_HUMAN/i.test(result.text)) return { status: 'needs_human', detail: result.text.slice(0, 300) };
+      const detail = `Unreadable reply from opencode: ${result.text.slice(0, 200)}`;
+      return changesSomething && usedBrowser(result.completedTools)
+        ? { status: 'needs_human', detail: `${detail}. ${HALF_DONE}` }
+        : { status: 'error', detail };
     }
     const status = statusOf(json);
     if (status === 'needs_human' || status === 'error') return { status, detail: detailOf(json) ?? 'No reason given' };
     // Any claim of success must be backed by a real browser call; models can make one up.
-    if (!result.completedTools.some((tool) => tool.startsWith('browse_'))) return { status: 'error', detail: NO_BROWSER };
+    if (!usedBrowser(result.completedTools)) return { status: 'error', detail: NO_BROWSER };
     return { json };
   }
+}
+
+function usedBrowser(tools: readonly string[]): boolean {
+  return tools.some((tool) => tool.startsWith('browse_'));
+}
+
+/** A run cut short by a timeout or shutdown, or failing after a browser step, may have changed the site. */
+function mayHaveActed(error: unknown): boolean {
+  if (error instanceof OpencodeTimeoutError || error instanceof OpencodeShutdownError) return true;
+  return error instanceof OpencodeError && usedBrowser(error.completedTools);
 }
 
 function statusOf(json: JsonObject): string {

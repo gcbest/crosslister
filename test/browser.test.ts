@@ -3,7 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { OpencodeBrowser } from '../src/browser.ts';
-import { OpencodeError, OpencodeTimeoutError } from '../src/opencode.ts';
+import { OpencodeError, OpencodeShutdownError, OpencodeTimeoutError } from '../src/opencode.ts';
 import type { OpencodeRequest, OpencodeRunner } from '../src/opencode.ts';
 import { DRAFT, makeListing, platform, tempDir } from './helpers.ts';
 
@@ -82,8 +82,39 @@ test('timeouts on changes need a human; other failures are errors', async () => 
   assert.equal((await timeout.delist(makeListing(), 'ebay')).status, 'needs_human');
   assert.equal((await timeout.checkSales('ebay')).status, 'error');
   assert.deepEqual(await browser(new OpencodeError('no model')).agent.publish(fresh(), 'ebay', 'live'), { status: 'error', detail: 'no model' });
-  assert.equal((await browser('gibberish').agent.publish(fresh(), 'ebay', 'live')).status, 'error');
+  assert.equal((await browser('gibberish', []).agent.publish(fresh(), 'ebay', 'live')).status, 'error');
   assert.equal((await browser(json({ status: 'great' })).agent.delist(makeListing(), 'ebay')).status, 'error');
+});
+
+test('a run that may have changed the site needs a human; one that never reached the browser is retryable', async () => {
+  const halfDone = /check the site before retrying/;
+  const cases: { error: Error; status: 'needs_human' | 'error' }[] = [
+    { error: new OpencodeShutdownError('shutting down'), status: 'needs_human' },
+    { error: new OpencodeShutdownError('shutting down', []), status: 'needs_human' },
+    { error: new OpencodeError('opencode: Model unavailable', ['browse_navigate', 'browse_click']), status: 'needs_human' },
+    { error: new OpencodeError('opencode exited with code 1', ['skill']), status: 'error' },
+    { error: new OpencodeError('opencode not found at "opencode" (set OPENCODE_BIN)'), status: 'error' },
+    { error: new OpencodeError('opencode: API error'), status: 'error' },
+  ];
+  for (const { error, status } of cases) {
+    const { agent } = browser(error);
+    for (const result of [await agent.publish(fresh(), 'ebay', 'live'), await agent.update(makeListing(), 'ebay', []), await agent.delist(makeListing(), 'ebay')]) {
+      assert.equal(result.status, status, error.message);
+      if (status === 'needs_human') assert.match(result.detail!, halfDone);
+      else assert.doesNotMatch(result.detail!, halfDone);
+    }
+    // A sale check changes nothing, so it is always just an error.
+    assert.equal((await agent.checkSales('ebay')).status, 'error');
+  }
+
+  // An unreadable reply after real browser steps may hide a half-done change.
+  const unreadable = browser('I clicked around and then got confused', ['browse_navigate']).agent;
+  const delist = await unreadable.delist(makeListing(), 'ebay');
+  assert.equal(delist.status, 'needs_human');
+  assert.match(delist.detail!, /Unreadable reply[\s\S]*check the site/);
+  assert.equal((await unreadable.publish(fresh(), 'ebay', 'live')).status, 'needs_human');
+  assert.equal((await unreadable.checkSales('ebay')).status, 'error');
+  assert.equal((await browser('confused', []).agent.delist(makeListing(), 'ebay')).status, 'error');
 });
 
 test('links to other sites and made-up IDs are dropped', async () => {

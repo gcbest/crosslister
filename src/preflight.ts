@@ -4,8 +4,9 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { BROWSER_AGENT } from './browser.ts';
 import { defaultOpencodeBin, loadConfig, PROJECT_ROOT } from './config.ts';
-import type { Config, Env } from './config.ts';
+import type { Config, Env, GmailConfig } from './config.ts';
 import { DRAFT_AGENT } from './draft.ts';
+import { verifyGmailImap } from './gmail-imap.ts';
 import { envWithoutSlack } from './opencode.ts';
 import { SlackApi, SlackApiError } from './slack-api.ts';
 
@@ -30,6 +31,7 @@ export interface PreflightDeps {
   homeDir?: string;
   run?: (bin: string, args: string[], cwd: string) => Promise<CommandResult>;
   slack?: (config: Config) => SlackCheckClient;
+  gmail?: (config: GmailConfig) => Promise<unknown>;
 }
 
 const COMMAND_TIMEOUT_MS = 20_000;
@@ -49,7 +51,9 @@ export async function runPreflight(deps: PreflightDeps = {}): Promise<CheckResul
   }
   results.push(...(await localChecks(deps)));
   results.push(...(config ? await slackChecks(config, deps) : [{ name: 'Slack', status: 'warn' as const, detail: 'not checked until the config is fixed' }]));
-  return results.map((result) => ({ ...result, detail: redact(result.detail) }));
+  if (config?.gmail) results.push(await gmailCheck(config.gmail, deps));
+  const secrets = [config?.gmail?.appPassword].filter((value): value is string => Boolean(value));
+  return results.map((result) => ({ ...result, detail: redact(result.detail, secrets) }));
 }
 
 /** Checks that need neither Slack nor a valid configuration. Never throws, and never runs a model. */
@@ -171,6 +175,20 @@ async function slackChecks(config: Config, deps: PreflightDeps): Promise<CheckRe
   }
 }
 
+async function gmailCheck(gmail: GmailConfig, deps: PreflightDeps): Promise<CheckResult> {
+  const verify = deps.gmail ?? ((cfg: GmailConfig) => verifyGmailImap(cfg));
+  try {
+    await verify(gmail);
+    return { name: 'Gmail IMAP', status: 'pass', detail: `${gmail.user} (${gmail.mailbox})` };
+  } catch (error) {
+    return {
+      name: 'Gmail IMAP',
+      status: 'fail',
+      detail: `${messageOf(error)}. Check GMAIL_USER, GMAIL_APP_PASSWORD and GMAIL_MAILBOX.`,
+    };
+  }
+}
+
 async function runCommand(bin: string, args: string[], cwd: string): Promise<CommandResult> {
   const options = { cwd, env: envWithoutSlack(), timeout: COMMAND_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 };
   try {
@@ -201,6 +219,8 @@ function messageOf(error: unknown): string {
 }
 
 /** Errors about a malformed header quote it, token and all. */
-function redact(text: string): string {
-  return text.replace(/\bx(?:ox[a-z]|app)-[^\s)]{4,}/g, '[redacted]');
+function redact(text: string, secrets: string[] = []): string {
+  let out = text.replace(/\bx(?:ox[a-z]|app)-[^\s)]{4,}/g, '[redacted]');
+  for (const secret of secrets) if (secret.length >= 4) out = out.replaceAll(secret, '[redacted]');
+  return out;
 }

@@ -85,7 +85,12 @@ export function isOpen(listing: Listing): boolean {
   return !['sold', 'delisted', 'cancelled'].includes(listing.status);
 }
 
-export function statusMessage(listings: Listing[], queued: number): string {
+/** Well under Slack's limit for one message, so a long status is never cut off mid-line by Slack. */
+export const MAX_STATUS_LENGTH = 3500;
+/** Room kept for the "…and N more" line. */
+const MORE_ROOM = 40;
+
+export function statusMessage(listings: Listing[], queued: number, maxLength = MAX_STATUS_LENGTH): string {
   const open = listings.filter(isOpen);
   if (open.length === 0) return 'Nothing is being tracked. Post photos here to start a listing.';
   const blocks = open.map((listing) => {
@@ -93,7 +98,23 @@ export function statusMessage(listings: Listing[], queued: number): string {
     return `*${listingTitle(listing)}*${price} - ${listing.status}\n${platformLines(listing)}`;
   });
   const jobs = queued > 0 ? `\n\nBrowser jobs waiting or running: ${queued}` : '';
-  return `${open.length} tracked:\n\n${blocks.join('\n\n')}${jobs}`;
+  const full = `${open.length} tracked:\n\n${blocks.join('\n\n')}${jobs}`;
+  if (full.length <= maxLength) return full;
+  const budget = maxLength - jobs.length - MORE_ROOM;
+  let text = `${open.length} tracked:`;
+  let shown = 0;
+  for (const block of blocks) {
+    if (text.length + 2 + block.length > budget) break;
+    text += `\n\n${block}`;
+    shown += 1;
+  }
+  if (shown === 0) {
+    // Even one listing is too long (long failure details): show what fits of it.
+    text += `\n\n${blocks[0]!.slice(0, Math.max(0, budget - text.length - 3))}…`;
+    shown = 1;
+  }
+  const more = shown < blocks.length ? `\n\n…and ${blocks.length - shown} more` : '';
+  return `${text}${more}${jobs}`;
 }
 
 export const CHANNEL_HELP =

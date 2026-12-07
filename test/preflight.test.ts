@@ -167,3 +167,23 @@ test('real commands run in the project without Slack secrets, and failures are r
   assert.equal(absent[0]!.status, 'fail');
   assert.match(absent[0]!.detail, /not found/);
 });
+
+test('preflight checks Gmail IMAP when configured, and redacts its password on failure', async (t) => {
+  const { deps } = setUp(t, {
+    env: { GMAIL_USER: 'seller@gmail.com', GMAIL_APP_PASSWORD: 'appsecretpassword', GMAIL_MAILBOX: 'crosslister-sold' },
+  });
+  const okResults = await runPreflight({ ...deps, gmail: async () => ({ uidValidity: 1, uidNext: 2 }) });
+  const okGmail = okResults.find((result) => result.name === 'Gmail IMAP');
+  assert.deepEqual(okGmail, { name: 'Gmail IMAP', status: 'pass', detail: 'seller@gmail.com (crosslister-sold)' });
+
+  const failResults = await runPreflight({
+    ...deps,
+    gmail: async () => {
+      throw new Error('login failed for appsecretpassword');
+    },
+  });
+  const failGmail = failResults.find((result) => result.name === 'Gmail IMAP');
+  assert.equal(failGmail?.status, 'fail');
+  assert.match(failGmail!.detail, /\[redacted\]/);
+  assert.doesNotMatch(failGmail!.detail, /appsecretpassword/);
+});

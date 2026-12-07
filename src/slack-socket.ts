@@ -26,12 +26,25 @@ export interface SlackSocketOptions {
   backoffBaseMs?: number;
   backoffMaxMs?: number;
   helloTimeoutMs?: number;
-  /** Replace a connection that has been silent this long (sleep/wake, dropped Wi-Fi). */
+  /**
+   * Replace a connection that has been silent this long. Only a backstop for a silently dropped
+   * connection: Slack's keepalive pings are WebSocket control frames the WHATWG API hides, and a
+   * quiet channel can easily go many minutes without a message.
+   */
   staleAfterMs?: number;
+  /** How often to look for a jump in the wall clock, which means the Mac slept. */
+  sleepCheckMs?: number;
+  /** A gap this much longer than `sleepCheckMs` counts as a sleep; the connection is replaced at once. */
+  sleepJumpMs?: number;
+  /** Wall clock, for tests. */
+  now?: () => number;
   random?: () => number;
 }
 
 const OPEN = 1;
+const DEFAULT_STALE_AFTER_MS = 30 * 60_000;
+const DEFAULT_SLEEP_CHECK_MS = 30_000;
+const DEFAULT_SLEEP_JUMP_MS = 60_000;
 const FATAL_ERRORS = new Set([
   'invalid_auth',
   'not_authed',
@@ -44,7 +57,8 @@ const FATAL_ERRORS = new Set([
 
 /**
  * Slack Socket Mode client. Replacement connections are opened before the old one is closed, so
- * refreshes and stale-connection recovery do not drop events.
+ * refreshes and stale-connection recovery do not drop events. It never sends its own ping messages:
+ * Socket Mode keeps the connection alive with protocol-level pings the runtime answers by itself.
  */
 export class SlackSocket {
   readonly #options: SlackSocketOptions;
@@ -59,6 +73,7 @@ export class SlackSocket {
   #retryTimer: NodeJS.Timeout | undefined;
   #helloTimer: NodeJS.Timeout | undefined;
   #staleTimer: NodeJS.Timeout | undefined;
+  #sleepTimer: NodeJS.Timeout | undefined;
   #ready: { resolve: () => void; reject: (error: Error) => void } | null = null;
 
   constructor(options: SlackSocketOptions) {
@@ -70,15 +85,31 @@ export class SlackSocket {
   start(): Promise<void> {
     this.#stopped = false;
     this.#connectedBefore = false;
-    const staleAfter = this.#options.staleAfterMs ?? 5 * 60_000;
+    const now = this.#options.now ?? Date.now;
+    const staleAfter = this.#options.staleAfterMs ?? DEFAULT_STALE_AFTER_MS;
     this.#staleTimer = setInterval(
       () => {
-        if (!this.#active || Date.now() - this.#lastActivity < staleAfter) return;
-        this.#lastActivity = Date.now();
+        if (!this.#active || now() - this.#lastActivity < staleAfter) return;
+        this.#log('Slack socket: silent for too long, reconnecting');
+        this.#lastActivity = now();
         void this.#connect();
       },
       Math.max(10, staleAfter / 10),
     );
+    // Timers do not run while the Mac sleeps, so a wake shows up as a jump in the wall clock.
+    // The old connection is almost certainly dead by then; replace it rather than wait it out.
+    const sleepCheck = this.#options.sleepCheckMs ?? DEFAULT_SLEEP_CHECK_MS;
+    const sleepJump = this.#options.sleepJumpMs ?? DEFAULT_SLEEP_JUMP_MS;
+    let lastCheck = now();
+    this.#sleepTimer = setInterval(() => {
+      const current = now();
+      const gap = current - lastCheck;
+      lastCheck = current;
+      if (gap - sleepCheck < sleepJump) return;
+      this.#log(`Slack socket: woke after ${Math.round(gap / 1000)}s, reconnecting`);
+      this.#lastActivity = current;
+      void this.#connect();
+    }, sleepCheck);
     return new Promise((resolve, reject) => {
       this.#ready = { resolve, reject };
       void this.#connect();
@@ -90,6 +121,7 @@ export class SlackSocket {
     clearTimeout(this.#retryTimer);
     clearTimeout(this.#helloTimer);
     clearInterval(this.#staleTimer);
+    clearInterval(this.#sleepTimer);
     this.#retryTimer = undefined;
     const sockets = [this.#active, this.#pending];
     this.#active = null;
@@ -145,7 +177,7 @@ export class SlackSocket {
 
   #onMessage(socket: SocketLike, data: unknown): void {
     if (this.#stopped) return;
-    this.#lastActivity = Date.now();
+    this.#lastActivity = (this.#options.now ?? Date.now)();
     let message: Record<string, unknown>;
     try {
       message = JSON.parse(String(data)) as Record<string, unknown>;

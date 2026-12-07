@@ -33,6 +33,8 @@ export interface AppOptions {
   saleCheckIntervalMinutes: number;
   dryRun: boolean;
   dataDir: string;
+  /** How often owed delists are retried, whatever the sale-check interval. Default 5 minutes. */
+  delistRetryMs?: number;
 }
 
 export interface AppDeps {
@@ -47,6 +49,8 @@ export interface AppDeps {
 const MAX_REMEMBERED_EVENTS = 1000;
 const CATCH_UP_RETRY_MS = 60_000;
 const MAX_CATCH_UP_RETRY_MS = 30 * 60_000;
+const DELIST_RETRY_MS = 5 * 60_000;
+const GMAIL_ALERT = 'gmail:fatal';
 
 export class App {
   readonly #options: AppOptions;
@@ -57,6 +61,7 @@ export class App {
   readonly #threads = new Map<string, Promise<void>>();
   readonly #background = new Set<Promise<void>>();
   #timer: NodeJS.Timeout | undefined;
+  #delistTimer: NodeJS.Timeout | undefined;
   #stopped = false;
   /** Where the gap being caught up on begins. Live messages move the stored watermark past it. */
   #catchUpFrom: string | undefined;
@@ -74,20 +79,63 @@ export class App {
     this.#publisher = new Publisher({ ...shared, delistOwed: (id) => this.#sales.delistOwed(id) });
   }
 
+  /** Call after `recover()`. Starts the timers and finishes any delist a restart cut short. */
   start(): void {
     const minutes = this.#options.saleCheckIntervalMinutes;
     if (minutes > 0) this.#timer = setInterval(() => this.#run('sale check', () => this.#sales.tick()), minutes * 60_000);
+    // Its own timer, so failed delists are retried even with sale checks turned off.
+    const retry = () => this.#run('delist retry', () => this.#sales.retryFailedDelists());
+    this.#delistTimer = setInterval(retry, this.#options.delistRetryMs ?? DELIST_RETRY_MS);
+    retry();
   }
 
   stop(): void {
     this.#stopped = true;
     clearInterval(this.#timer);
+    clearInterval(this.#delistTimer);
     clearTimeout(this.#catchUpTimer);
   }
 
   /** One background sale check, as the timer does it. */
   tick(): Promise<void> {
     return this.#sales.tick();
+  }
+
+  /**
+   * Triggered by an incoming sale email (e.g. Gmail IMAP IDLE); checks only that platform.
+   * Returns at once: the check runs in the background, and `idle()` waits for it.
+   */
+  handleSaleEmail(email: { platform: Platform; subject?: string }): void {
+    if (this.#stopped) return;
+    const name = PLATFORM_NAMES[email.platform];
+    const subject = email.subject ? ` ("${email.subject.slice(0, 120)}")` : '';
+    this.#deps.log(`gmail: ${name} sold email${subject}; checking ${name} sales`);
+    this.#run('gmail sale check', () => this.#sales.checkPlatform(email.platform));
+  }
+
+  /** The Gmail watcher stopped for good (bad password, missing label). Said once until it works again. */
+  async gmailFailed(detail: string): Promise<void> {
+    const { store, log } = this.#deps;
+    log(`Gmail watch stopped: ${detail}`);
+    if (this.#stopped || !(await store.addAlert(GMAIL_ALERT))) return;
+    const minutes = this.#options.saleCheckIntervalMinutes;
+    const fallback =
+      minutes > 0 ? `Sales are still checked every ${minutes} min.` : 'Sale checks are off, so reply "check sales" to look for sales.';
+    try {
+      await this.#deps.slack.postMessage(
+        this.#options.channelId,
+        `Gmail sale-email watch stopped: ${escapeSlack(detail)}\n` +
+          `Fix GMAIL_USER, GMAIL_APP_PASSWORD or GMAIL_MAILBOX in .env and restart. ${fallback}`,
+      );
+    } catch (error) {
+      await store.clearAlert(GMAIL_ALERT);
+      log(`Slack post failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  /** The Gmail watcher is running: a later failure is worth saying again. */
+  async gmailReady(): Promise<void> {
+    await this.#deps.store.clearAlert(GMAIL_ALERT);
   }
 
   /** Resolves once all work started so far, and anything it started, has finished. */
@@ -356,6 +404,8 @@ export class App {
         return this.#markLive(listing, command);
       case 'sold':
       case 'delist':
+        if (listing.status === 'drafting') return say('Still drafting. Try again when the draft is here.');
+        if (command.kind === 'delist' && listing.status === 'cancelled') return say('This listing is cancelled. Nothing to delist.');
         if (listing.status === 'publishing') return say('Still publishing. Try again when that has finished.');
         if (isUpdating(listing)) return say('Still updating. Try again when that has finished.');
         this.#run(command.kind, () =>

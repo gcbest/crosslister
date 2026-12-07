@@ -370,3 +370,18 @@ test('photo names are made safe', () => {
   assert.equal(photoFilename(1, '.env', 'image/png'), '02-photo.png');
   assert.equal(CHANNEL.length, 11);
 });
+
+test('sold and delist wait while drafting, and a cancelled listing has nothing to delist', async (t) => {
+  for (const command of ['sold ebay', 'sold', 'delist']) {
+    const h = await harness(t, {}, [unlisted({ status: 'drafting', draft: null })]);
+    await h.reply(command);
+    assert.equal(h.slack.said(/Still drafting/), 1, command);
+    assert.equal(h.listing().status, 'drafting', command);
+    assert.deepEqual(h.browser.calls, [], command);
+  }
+  const cancelled = await harness(t, {}, [unlisted({ status: 'cancelled' })]);
+  await cancelled.reply('delist');
+  assert.equal(cancelled.slack.said(/cancelled\. Nothing to delist/), 1);
+  assert.equal(cancelled.listing().status, 'cancelled');
+  assert.deepEqual(cancelled.browser.calls, []);
+});

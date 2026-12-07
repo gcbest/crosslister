@@ -190,6 +190,7 @@ export async function harness(t: TestContext, options: Partial<AppOptions> = {},
     { channelId: CHANNEL, botUserId: BOT, allowedUserIds: [], publishMode: 'draft', saleCheckIntervalMinutes: 0, dryRun: false, dataDir, ...options },
     { slack, store, queue: new JobQueue(), drafts, browser, log: () => {} },
   );
+  t.after(() => app.stop());
   const send = (event: Record<string, unknown>, eventId?: string) => {
     counter += 1;
     app.handleEvent({ event_id: eventId ?? `Ev${counter}`, event: { type: 'message', channel: CHANNEL, user: USER, ts: `9000.${counter}`, ...event } });

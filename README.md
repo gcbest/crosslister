@@ -84,6 +84,24 @@ Every `SALE_CHECK_INTERVAL_MINUTES`, sites with live listings are checked for sa
 
 Between the sale and the next check, someone could still buy the item on the other site. If both sell, you are told.
 
+### Instant sale checks via Gmail IMAP (optional)
+
+Rather than polling Chrome every 20 minutes, you can watch Gmail over IMAP `IDLE` so eBay and Mercari sold emails trigger an immediate single-site sale check (verified on the real site before delisting), and poll only rarely as a fallback:
+
+1. Turn on 2-Step Verification on your Google account and create a 16-character App Password at [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords).
+2. *(Recommended)* Create a Gmail filter that applies a dedicated label (for example `crosslister-sold`) to eBay and Mercari sold emails so the app only ever watches that label.
+3. Set `GMAIL_USER`, `GMAIL_APP_PASSWORD`, and optionally `GMAIL_MAILBOX=crosslister-sold` (defaults to `INBOX`) in `.env`.
+4. Keep a slow fallback poll, for example `SALE_CHECK_INTERVAL_MINUTES=60`, as a safety net for an email that never arrives, gets filtered elsewhere, or triggers a check that fails. (`0` still turns polling off entirely.)
+5. Run `npm run check` to verify the IMAP login and mailbox.
+
+The watcher opens the mailbox read-only (`EXAMINE` + `BODY.PEEK`), never marks messages as read, starts from the newest UID on first run so old emails are never replayed, and catches up on emails that arrived while disconnected. Several sale emails at once trigger one check per site.
+
+In a dedicated label, any email from eBay or Mercari triggers a check, whatever its subject (listing titles can contain words like "draft" or "watching"); the check confirms the sale on the site before anything is delisted. In `INBOX`, the subject must also read like a sale.
+
+Gmail starts after Slack, in the background, so a slow mailbox or a network outage never holds up Slack. If the login is rejected (wrong or revoked app password) or the mailbox is missing, the watcher stops, the app posts one warning in the channel, and Slack and any polling carry on. Fix `.env` and restart.
+
+Failed delists are retried every 5 minutes (up to 3 attempts), and a delist cut short by a restart is resumed on start-up, whether or not polling is on.
+
 ## How it works
 
 - `src/app.ts` handles Slack messages, `publisher.ts` lists, `sales.ts` checks and delists, `matching.ts` decides what sold.
