@@ -91,6 +91,19 @@ export interface SlackFileRef {
   url: string;
 }
 
+/** Where an item imported from an existing listing link came from, and how the import went. */
+export interface ImportState {
+  platform: Platform;
+  /** The listing link as posted, cleaned of tracking parameters. */
+  url: string;
+  platformItemId?: string;
+  status: 'queued' | 'importing' | 'done' | 'needs_human' | 'error' | 'sold' | 'already_gone';
+  attempts: number;
+  detail?: string;
+  /** Show the imported draft and wait for "go" instead of cross-listing at once. */
+  review?: boolean;
+}
+
 export interface Listing {
   id: string;
   channel: string;
@@ -104,6 +117,8 @@ export interface Listing {
   status: ListingStatus;
   mode: PublishMode;
   cancelRequested?: boolean;
+  /** Set when the listing was started from a link to an existing listing rather than photos. */
+  importFrom?: ImportState;
   platforms: Record<Platform, PlatformState>;
   soldOn?: Platform;
   soldAt?: string;
@@ -146,6 +161,18 @@ export interface UpdateResult {
   detail?: string;
 }
 
+/** A listing read off a marketplace page, already checked and normalized. */
+export interface ImportResult {
+  /** `published` and `draft` describe the source listing; `sold` and `already_gone` mean nothing to cross-list. */
+  status: 'published' | 'draft' | 'sold' | 'already_gone' | 'needs_human' | 'error';
+  draft?: Draft;
+  url?: string;
+  platformItemId?: string;
+  /** Full-size gallery photos, in order, https only. */
+  photoUrls?: string[];
+  detail?: string;
+}
+
 /** Everything the app asks of a browser. Swap the implementation to leave OpenCode Browse. */
 export interface BrowserAgent {
   publish(listing: Listing, platform: Platform, mode: PublishMode): Promise<PublishResult>;
@@ -153,6 +180,8 @@ export interface BrowserAgent {
   update(listing: Listing, platform: Platform, photos: string[], sync?: PhotoSync): Promise<UpdateResult>;
   checkSales(platform: Platform): Promise<SalesResult>;
   delist(listing: Listing, platform: Platform): Promise<DelistResult>;
+  /** Reads one existing listing. Read-only: changes nothing on the site. */
+  importListing(url: string, platform: Platform): Promise<ImportResult>;
 }
 
 /** Everything the app asks of a vision/text model. */

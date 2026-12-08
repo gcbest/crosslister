@@ -103,6 +103,25 @@ export class ListingStore {
     });
   }
 
+  /**
+   * Like `insert`, but in the same write also refuses when `isDuplicate` matches a listing already
+   * tracked, and returns that one. So two posts of the same link at once cannot both get in.
+   */
+  insertUnless(
+    listing: Listing,
+    seenTs: string,
+    isDuplicate: (known: Listing) => boolean,
+  ): Promise<{ inserted: true } | { inserted: false; existing?: Listing }> {
+    return this.#write((data) => {
+      advance(data, seenTs);
+      if (data.listings.some((known) => known.threadTs === listing.threadTs)) return { inserted: false };
+      const existing = data.listings.find(isDuplicate);
+      if (existing) return { inserted: false, existing: structuredClone(existing) };
+      data.listings.push(structuredClone(listing));
+      return { inserted: true };
+    });
+  }
+
   /** Read-modify-write under the write lock, so callers can check and claim in one step. */
   async update(id: string, change: (listing: Listing) => void): Promise<Listing> {
     return this.#write((data) => {

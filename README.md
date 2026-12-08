@@ -2,7 +2,7 @@
 
 # slack-crosslister
 
-Post photos in a Slack channel, approve the draft, and it gets listed on eBay and Mercari. When it sells on one, it is taken down from the other.
+Post photos in a Slack channel, approve the draft, and it gets listed on eBay and Mercari. Or post a link to something you already have listed on one of them, and it is copied to the other. When it sells on one, it is taken down from the other.
 
 Runs on your Mac with Node 26 and **zero runtime dependencies**. No hosting, database or marketplace API: [OpenCode Browse](https://opencode.ai/product/browse) works in the Chrome you are already signed in to.
 
@@ -65,13 +65,35 @@ Post photos of one item, with a note if you like: `$45, slight scuff on back, he
 | `update`, `update ebay`, `update mercari` | Pushes draft edits and photo changes to the live or draft listing(s) on eBay/Mercari. New photos are added; after `cover` or `remove photo`, the site's photos are replaced by the full list |
 | `update <note>` | AI-edits the draft of an already-listed item and shows it before pushing |
 | anything else | Before listing: applied to the draft by AI, then shown again. After listing: ignored unless you attach photos or start with `update` |
-| `retry` | Tries again whatever failed (drafting, publishing, updating, or delisting) |
+| `retry` | Tries again whatever failed (drafting, importing a link, publishing, updating, or delisting) |
 | `live <link>` | You published a draft yourself: watch that listing for a sale |
 | `sold ebay`, `sold mercari` | Takes it off the other site |
 | `sold`, `delist` | Takes it off both |
 | `cancel` | Drops a draft |
 
 In the channel itself: `status` (or `list`), `check sales`, `help`.
+
+### Cross-listing something already listed
+
+Post a link to one of your live eBay or Mercari listings in the channel, and it is cross-listed to the other site:
+
+| Post | What happens |
+| --- | --- |
+| `https://www.ebay.com/itm/123456789012` | Reads the listing, then lists it on Mercari using `PUBLISH_MODE` |
+| `crosslist <link> live`, `<link> go draft` | The same, live or as a draft whatever `PUBLISH_MODE` says |
+| `<link> price 40, shipping heavy` | Edits the copy first. The source keeps its own price (shown as `eBay: $45`); `update ebay` pushes edits there too |
+| `<link> review` | Reads it and shows the details; nothing is listed until you reply `go` |
+| `<link> mention the box is included` | Free text is applied by AI and shown first, like any AI edit |
+| `crosslist <link>` with photos attached | Adds your photos after the listing's own |
+
+eBay links from any eBay site (`/itm/...`) and Mercari links (`/item/m...`) work, with or without tracking parameters. The browser only reads the listing (title, description, price, condition, brand, category, shipping, flaws and the gallery photos); it changes nothing there. Then:
+
+- The photos are downloaded from eBay's or Mercari's image servers only (`i.ebayimg.com`, `*.mercdn.net`, ...), over https, without any Slack token or cookie, size-capped and checked to really be images. Redirects to anywhere else are refused.
+- If the listing has sold or is gone, nothing is cross-listed. If Chrome needs you (login, CAPTCHA) or reading fails, you are told; reply `retry` to read it again and carry on, or `cancel`.
+- Posting a link to an item that is already tracked (by item number or link) replies in the thread instead of adding it twice.
+- After that it is an ordinary listing with both sites: sales on either are detected and the other is delisted, and every thread command works.
+
+A photo post whose note merely mentions a listing link (`$40, same as <link> but blue`) is still a normal photo post; start it with `crosslist` to import instead.
 
 ## Sales and delisting
 
@@ -105,6 +127,7 @@ Failed delists are retried every 5 minutes (up to 3 attempts), and a delist cut 
 ## How it works
 
 - `src/app.ts` handles Slack messages, `publisher.ts` lists, `sales.ts` checks and delists, `matching.ts` decides what sold.
+- `src/remote-images.ts` downloads the photos of a listing posted as a link, from marketplace image hosts only.
 - `src/browser.ts` and `draft.ts` are the only parts that know about opencode. Swap them behind the interfaces in `types.ts`.
 - `slack-socket.ts` receives messages live; after a reconnect or restart the app reads what it missed from the channel history.
 - All browser work goes through one queue, so jobs never collide in Chrome.

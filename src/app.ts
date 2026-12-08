@@ -1,11 +1,20 @@
 import { randomBytes } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import path from 'node:path';
-import { applyPhotoChanges, applyPriceChanges, parseChannelCommand, parseThreadCommand, plainText } from './commands.ts';
-import type { PriceChange, ThreadCommand } from './commands.ts';
-import { CHANNEL_HELP, draftMessage, escapeSlack, isOpen, photoList, platformLines, statusMessage } from './messages.ts';
+import {
+  applyDraftEdits,
+  applyPhotoChanges,
+  applyPriceChanges,
+  parseChannelCommand,
+  parseLinkMessage,
+  parseThreadCommand,
+  plainText,
+} from './commands.ts';
+import type { LinkRequest, PriceChange, ThreadCommand } from './commands.ts';
+import { CHANNEL_HELP, draftMessage, escapeSlack, isOpen, listingStage, photoList, platformLines, statusMessage } from './messages.ts';
 import { nextPhotoIndex, savePhotos } from './photos.ts';
 import { Publisher } from './publisher.ts';
+import { fetchRemoteImage } from './remote-images.ts';
 import type { JobQueue } from './queue.ts';
 import { SalesMonitor } from './sales.ts';
 import { SlackApiError } from './slack-api.ts';
@@ -13,9 +22,21 @@ import type { DownloadedImage, SlackMessage } from './slack-api.ts';
 import type { EventsApiPayload } from './slack-socket.ts';
 import { compareTs } from './store.ts';
 import type { ListingStore } from './store.ts';
-import { PLATFORM_NAMES, PLATFORMS } from './types.ts';
-import type { BrowserAgent, DraftWriter, Listing, Logger, Platform, PlatformState, PublishMode, SlackFileRef } from './types.ts';
-import { itemIdFromUrl, platformUrl } from './urls.ts';
+import { otherPlatform, PLATFORM_NAMES, PLATFORMS, priceForPlatform } from './types.ts';
+import type {
+  BrowserAgent,
+  Draft,
+  DraftWriter,
+  ImportResult,
+  ImportState,
+  Listing,
+  Logger,
+  Platform,
+  PlatformState,
+  PublishMode,
+  SlackFileRef,
+} from './types.ts';
+import { itemIdFromUrl, normalizeItemId, normalizeUrl, platformUrl } from './urls.ts';
 
 export interface SlackClient {
   postMessage(channel: string, text: string, threadTs?: string): Promise<void>;
@@ -44,7 +65,15 @@ export interface AppDeps {
   drafts: DraftWriter;
   browser: BrowserAgent;
   log: Logger;
+  /**
+   * Downloads a photo of an imported listing. Defaults to `fetchRemoteImage`, which only reaches
+   * marketplace image hosts and never sends the Slack token. Tests pass a fake.
+   */
+  images?: (url: string) => Promise<DownloadedImage>;
 }
+
+/** The most photos each site takes on one listing. */
+const MAX_PHOTOS: Record<Platform, number> = { ebay: 24, mercari: 12 };
 
 const MAX_REMEMBERED_EVENTS = 1000;
 const CATCH_UP_RETRY_MS = 60_000;
@@ -57,6 +86,7 @@ export class App {
   readonly #deps: AppDeps;
   readonly #publisher: Publisher;
   readonly #sales: SalesMonitor;
+  readonly #images: (url: string) => Promise<DownloadedImage>;
   readonly #seen = new Set<string>();
   readonly #threads = new Map<string, Promise<void>>();
   readonly #background = new Set<Promise<void>>();
@@ -73,6 +103,7 @@ export class App {
   constructor(options: AppOptions, deps: AppDeps) {
     this.#options = options;
     this.#deps = deps;
+    this.#images = deps.images ?? ((url) => fetchRemoteImage(url));
     const post = (text: string, threadTs?: string) => deps.slack.postMessage(options.channelId, text, threadTs);
     const shared = { store: deps.store, queue: deps.queue, browser: deps.browser, post, log: deps.log };
     this.#sales = new SalesMonitor({ ...shared, dryRun: options.dryRun });
@@ -146,7 +177,7 @@ export class App {
   /** Cleans up after a crash or restart in the middle of something. */
   async recover(): Promise<void> {
     this.#catchUpFrom = this.#deps.store.lastSeenTs;
-    for (const { id, threadTs, status, platforms } of this.#deps.store.all()) {
+    for (const { id, threadTs, status, platforms, importFrom, cancelRequested } of this.#deps.store.all()) {
       const interrupted = PLATFORMS.filter((platform) => ['queued', 'publishing'].includes(platforms[platform].status));
       const interruptedUpdates = PLATFORMS.filter((platform) =>
         ['queued', 'updating'].includes(platforms[platform].update?.status ?? ''),
@@ -158,7 +189,10 @@ export class App {
           if (state.status === 'publishing') {
             state.status = 'needs_human';
             state.detail = 'interrupted by a restart; check the site for a half-finished listing';
-          } else state.status = 'pending';
+          } else {
+            state.status = 'pending';
+            state.detail = 'interrupted by a restart';
+          }
         }
         for (const platform of interruptedUpdates) {
           const state = current.platforms[platform];
@@ -172,14 +206,32 @@ export class App {
             state.update = { status: 'error', attempts: state.update.attempts, detail: 'interrupted by a restart' };
           }
         }
-        if (current.status === 'drafting') current.status = 'error';
+        if (current.status === 'drafting' && current.importFrom) {
+          // Reading a listing changes nothing, but it is never re-run without being asked.
+          const { importFrom: state } = current;
+          if (current.cancelRequested) {
+            current.status = 'cancelled';
+          } else {
+            current.status = 'error';
+            if (state.status !== 'done') {
+              state.status = 'error';
+              state.detail = 'interrupted by a restart';
+            }
+          }
+        } else if (current.status === 'drafting') current.status = 'error';
         if (current.status === 'publishing') {
           const listed = PLATFORMS.some((platform) => ['published', 'draft'].includes(current.platforms[platform].status));
           current.status = listed ? 'listed' : 'review';
         }
       });
+      if (status === 'drafting' && importFrom && cancelRequested) {
+        await this.#say('Cancelled. Nothing was cross-listed.', threadTs);
+        continue;
+      }
       const what =
-        status === 'drafting'
+        status === 'drafting' && importFrom
+          ? `Importing the ${PLATFORM_NAMES[importFrom.platform]} listing was interrupted. Nothing was cross-listed.`
+          : status === 'drafting'
           ? 'Drafting was interrupted.'
           : interruptedUpdates.length > 0 && status !== 'publishing' && interrupted.length === 0
             ? `Updating was interrupted.\n${platformLines(listing)}`
@@ -239,7 +291,8 @@ export class App {
     const messages = missed(await newest());
     // Someone may have replied to a post we have not seen yet either.
     for (const message of messages) {
-      if (Number(message['reply_count']) > 0 && imageFiles(message['files']).length > 0) threads.add(String(message['ts']));
+      const startsListing = imageFiles(message['files']).length > 0 || parseLinkMessage(String(message['text'] ?? '')) !== null;
+      if (Number(message['reply_count']) > 0 && startsListing) threads.add(String(message['ts']));
     }
     let complete = true;
     for (const threadTs of threads) {
@@ -292,7 +345,11 @@ export class App {
       this.#run('thread command', () => this.#inThread(threadTs, () => this.#handleThread(threadTs, text, files)));
       return;
     }
-    if (files.length > 0) this.#run('intake', () => this.#intake(ts, user, text, files));
+    const link = parseLinkMessage(text);
+    // Photos with a note that happens to mention a listing link are still a photo post.
+    if (link && (files.length === 0 || link.explicit || link.bare)) {
+      this.#run('link intake', () => this.#intakeLink(ts, user, text, files, link));
+    } else if (files.length > 0) this.#run('intake', () => this.#intake(ts, user, text, files));
     else {
       this.#sawMessage(ts);
       this.#run('channel command', () => this.#handleChannel(text));
@@ -369,6 +426,263 @@ export class App {
     }
   }
 
+  // ---- Cross-listing from a link ---------------------------------------------------------------
+
+  /** A link to a listing on one site: read it, then list it on the other site. */
+  async #intakeLink(ts: string, userId: string, text: string, files: SlackFileRef[], request: LinkRequest): Promise<void> {
+    const { store } = this.#deps;
+    const { platform: source, url, platformItemId } = request.link;
+    const target = otherPlatform(source);
+    if (request.otherLinks > 0) {
+      await store.advanceLastSeenTs(ts);
+      return this.#say('That message has more than one listing link. Post one link per message, and I will cross-list each.', ts);
+    }
+    const now = new Date().toISOString();
+    const pending = (): PlatformState => ({ status: 'pending', attempts: 0, updatedAt: now });
+    const importFrom: ImportState = { platform: source, url, platformItemId, status: 'queued', attempts: 0 };
+    if (request.review) importFrom.review = true;
+    const listing: Listing = {
+      id: `${now.slice(0, 10)}-${randomBytes(4).toString('hex')}`,
+      channel: this.#options.channelId,
+      threadTs: ts,
+      userId,
+      note: plainText(text.replace(/(<https?:\/\/[^>]+>)([,;])/gi, '$1 $2')),
+      files,
+      photos: [],
+      draft: null,
+      status: 'drafting',
+      mode: request.mode ?? this.#options.publishMode,
+      importFrom,
+      platforms: { ebay: pending(), mercari: pending() },
+      delistedFrom: [],
+      saleKeys: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    const inserted = store.insertUnless(listing, ts, (known) => isOpen(known) && tracksItem(known, source, url, platformItemId));
+    await this.#inThread(ts, async () => void (await inserted));
+    const outcome = await inserted;
+    if (!outcome.inserted) {
+      if (!outcome.existing) return; // this message is already tracked (redelivered after a restart)
+      const title = outcome.existing.draft ? ` (*${escapeSlack(outcome.existing.draft.title)}*)` : '';
+      return this.#say(
+        `Already tracking this ${PLATFORM_NAMES[source]} item${title}, so I did not add it again. Reply in its thread instead.\n${platformLines(outcome.existing)}`,
+        ts,
+      );
+    }
+    const how = request.review ? `then show it to you before cross-listing to ${PLATFORM_NAMES[target]}` : `then ${modePhrase(listing.mode)} on ${PLATFORM_NAMES[target]}`;
+    const extra = files.length > 0 ? ` Your ${files.length} attached photo${files.length === 1 ? '' : 's'} will be added after its photos.` : '';
+    await this.#say(`Reading your ${PLATFORM_NAMES[source]} listing, ${how}.${extra}`, ts);
+    await this.#import(listing.id);
+  }
+
+  /** Reads the source listing in the browser queue, then saves it and cross-lists it. */
+  async #import(listingId: string): Promise<void> {
+    const { store, queue, browser, log } = this.#deps;
+    let result: ImportResult | undefined;
+    let cancelled = false;
+    try {
+      result = await queue.run(async () => {
+        let start = false;
+        const current = await store.update(listingId, (listing) => {
+          const state = listing.importFrom;
+          if (!state || listing.status !== 'drafting' || state.status !== 'queued') return;
+          if (listing.cancelRequested) {
+            listing.status = 'cancelled';
+            cancelled = true;
+            return;
+          }
+          start = true;
+          state.status = 'importing';
+          state.attempts += 1;
+        });
+        if (!start || !current.importFrom) return undefined;
+        try {
+          return await browser.importListing(current.importFrom.url, current.importFrom.platform);
+        } catch (error) {
+          return { status: 'error', detail: error instanceof Error ? error.message : String(error) } satisfies ImportResult;
+        }
+      });
+    } catch (error) {
+      result = { status: 'error', detail: `did not run: ${error instanceof Error ? error.message : String(error)}` };
+    }
+    const listing = store.get(listingId);
+    if (!listing) return;
+    if (cancelled) return this.#say('Cancelled. Nothing was cross-listed.', listing.threadTs);
+    if (!result) return;
+    log(`import ${listing.importFrom?.platform} ${listingId}: ${result.status}${result.detail ? ` (${result.detail})` : ''}`);
+    try {
+      await this.#finishImport(listingId, result);
+    } catch (error) {
+      await this.#importFailed(listingId, { status: 'error', detail: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
+  async #finishImport(listingId: string, result: ImportResult): Promise<void> {
+    const { store, slack, log } = this.#deps;
+    const listing = store.get(listingId);
+    if (!listing?.importFrom) return;
+    const say = (message: string) => this.#say(message, listing.threadTs);
+    const source = listing.importFrom.platform;
+    const target = otherPlatform(source);
+    const sourceName = PLATFORM_NAMES[source];
+
+    if (listing.cancelRequested) {
+      await store.update(listingId, (current) => {
+        if (current.status !== 'drafting' || !current.importFrom) return;
+        current.status = 'cancelled';
+        current.importFrom.status = 'done';
+      });
+      return say('Cancelled. Nothing was cross-listed.');
+    }
+    if (result.status === 'needs_human' || result.status === 'error') {
+      return this.#importFailed(listingId, { status: result.status, detail: result.detail });
+    }
+    if (result.status === 'sold' || result.status === 'already_gone') {
+      await store.update(listingId, (current) => {
+        if (current.status !== 'drafting' || !current.importFrom) return;
+        current.status = 'cancelled';
+        current.importFrom.status = result.status as 'sold' | 'already_gone';
+        current.importFrom.detail = result.detail;
+      });
+      const why = result.status === 'sold' ? 'has already sold' : 'is no longer for sale (ended, removed, or not found)';
+      return say(`That ${sourceName} listing ${why}, so nothing was cross-listed.`);
+    }
+    if (!result.draft) return this.#importFailed(listingId, { status: 'error', detail: 'The listing could not be read' });
+
+    // Photos: the listing's own, then any attached to the Slack message, up to what the target site takes.
+    const directory = path.join(this.#options.dataDir, 'photos', listing.id);
+    await rm(directory, { recursive: true, force: true });
+    const max = MAX_PHOTOS[target];
+    const notes: string[] = [];
+    const sourceUrls = result.photoUrls ?? [];
+    if (sourceUrls.length > max) notes.push(`${PLATFORM_NAMES[target]} takes at most ${max} photos, so I used the first ${max}.`);
+    const imported = await savePhotos(
+      sourceUrls.slice(0, max).map((url, index) => ({ name: `${source}-${index + 1}`, url })),
+      directory,
+      this.#images,
+      log,
+    );
+    if (imported.photos.length === 0) {
+      return this.#importFailed(listingId, {
+        status: 'error',
+        detail: `No photo could be downloaded from the listing. ${imported.failures[0] ?? ''}`.trim(),
+      });
+    }
+    const failures = [...imported.failures];
+    let photos = imported.photos;
+    const room = max - photos.length;
+    if (listing.files.length > 0) {
+      const files = listing.files.slice(0, Math.max(0, room));
+      if (files.length < listing.files.length) notes.push(`Left out ${listing.files.length - files.length} attached photo(s): ${PLATFORM_NAMES[target]} takes at most ${max}.`);
+      const attached = await savePhotos(files, directory, (url) => slack.downloadImage(url), log, nextPhotoIndex(photos));
+      failures.push(...attached.failures);
+      photos = [...photos, ...attached.photos];
+    }
+    if (failures.length > 0) notes.push(`Skipped ${failures.length} photo(s):\n${failures.join('\n')}`);
+
+    // Edits in the original message apply to the copy.
+    const request = parseLinkMessage(listing.note);
+    let draft: Draft = result.draft;
+    const problems: string[] = [];
+    let photosReordered = false;
+    if (request) {
+      const edited = applyDraftEdits(draft, request.edits);
+      draft = edited.draft;
+      problems.push(...edited.errors);
+      if (request.edits.photos) {
+        const arranged = applyPhotoChanges(photos, request.edits.photos);
+        problems.push(...arranged.errors);
+        if (arranged.errors.length === 0) {
+          for (const photo of photos.filter((file) => !arranged.photos.includes(file))) await rm(photo, { force: true });
+          photosReordered = true;
+          photos = arranged.photos;
+        }
+      }
+      if (request.edits.freeform) {
+        try {
+          const { platformPrices, price: before } = draft;
+          draft = { ...(await this.#deps.drafts.revise(draft, request.edits.freeform)) };
+          if (platformPrices && draft.price === before) draft.platformPrices = platformPrices;
+          else delete draft.platformPrices;
+        } catch (error) {
+          problems.push(`I could not apply "${request.edits.freeform}" (${error instanceof Error ? error.message : String(error)})`);
+        }
+      }
+    }
+    // The source keeps the price it really has; a new price is for the copy.
+    const sourcePrice = result.draft.price;
+    if (priceForPlatform(draft, source) !== sourcePrice) draft = { ...draft, platformPrices: { ...draft.platformPrices, [source]: sourcePrice } };
+    if (draft.platformPrices && Object.values(draft.platformPrices).every((price) => price === draft.price)) delete draft.platformPrices;
+
+    const now = new Date().toISOString();
+    const sourceStatus = result.status as 'published' | 'draft';
+    const auto = !listing.importFrom.review && problems.length === 0 && !request?.edits.freeform;
+    let saved = false;
+    const updated = await store.update(listingId, (current) => {
+      if (current.status !== 'drafting' || !current.importFrom || current.cancelRequested) return;
+      saved = true;
+      current.draft = draft;
+      current.photos = photos;
+      current.importFrom.status = 'done';
+      delete current.importFrom.detail;
+      const state: PlatformState = {
+        status: sourceStatus,
+        attempts: 0,
+        url: result.url ?? current.importFrom.url,
+        platformItemId: result.platformItemId ?? current.importFrom.platformItemId,
+        uploadedPhotoCount: imported.photos.length,
+        updatedAt: now,
+      };
+      if (sourceStatus === 'published') state.publishedAt = now;
+      if (photosReordered) state.photosDirty = true;
+      current.platforms[source] = state;
+      current.status = 'listed';
+    });
+    if (!saved) {
+      await rm(directory, { recursive: true, force: true });
+      if (updated.cancelRequested && updated.status === 'drafting') {
+        await store.update(listingId, (current) => {
+          if (current.status === 'drafting') current.status = 'cancelled';
+        });
+        return say('Cancelled. Nothing was cross-listed.');
+      }
+      return;
+    }
+
+    const targetName = PLATFORM_NAMES[target];
+    const sourceLine = `${sourceName}: ${sourceStatus === 'published' ? 'live' : 'draft'} ${updated.platforms[source].url ?? ''}`; // draftMessage escapes it
+    const footer = auto
+      ? `${sourceLine}\n${capitalize(modePhrase(updated.mode))} on ${targetName} now.`
+      : `${sourceLine}\nReply "go" to ${modePhrase(updated.mode)} on ${targetName}, or "go live" / "go draft". Edit first if you like (e.g. "price 40"). Edits apply to the ${targetName} copy; "update ${source}" pushes them to ${sourceName} too.`;
+    const head = [
+      `Imported ${photos.length} photo${photos.length === 1 ? '' : 's'}.`,
+      ...notes.map(escapeSlack),
+      ...(problems.length > 0 ? [escapeSlack(problems.join('\n'))] : []),
+    ].join('\n');
+    await say(`${head}\n\n${draftMessage(draft, updated.mode, `Imported from ${sourceName}`, footer)}`);
+    if (auto) await this.#publish(updated, updated.mode, false, [target]);
+  }
+
+  /** Keeps the listing so "retry" can read it again. Nothing was changed on any site. */
+  async #importFailed(listingId: string, result: { status: 'needs_human' | 'error'; detail?: string }): Promise<void> {
+    const updated = await this.#deps.store.update(listingId, (current) => {
+      if (current.status !== 'drafting' || !current.importFrom) return;
+      current.status = 'error';
+      current.importFrom.status = result.status;
+      current.importFrom.detail = result.detail;
+    });
+    if (updated.status !== 'error' || !updated.importFrom) return;
+    const name = PLATFORM_NAMES[updated.importFrom.platform];
+    const detail = escapeSlack(result.detail ?? 'no reason given');
+    await this.#say(
+      result.status === 'needs_human'
+        ? `<@${escapeSlack(updated.userId)}> Reading the ${name} listing needs you in Chrome (the tab is still open): ${detail}\nFinish there, then reply "retry". Nothing was cross-listed.`
+        : `Could not read the ${name} listing: ${detail}\nReply "retry" to try again, or "cancel". Nothing was cross-listed.`,
+      updated.threadTs,
+    );
+  }
+
   // ---- Commands --------------------------------------------------------------------------------
 
   async #handleChannel(text: string): Promise<void> {
@@ -395,7 +709,7 @@ export class App {
         this.#run('sale check', () => this.#sales.checkNow());
         return;
       case 'status':
-        return say(`${listing.status}\n${platformLines(listing)}`);
+        return say(`${listingStage(listing)}\n${platformLines(listing)}`);
       case 'cancel':
         return this.#cancel(listing);
       case 'retry':
@@ -404,7 +718,9 @@ export class App {
         return this.#markLive(listing, command);
       case 'sold':
       case 'delist':
-        if (listing.status === 'drafting') return say('Still drafting. Try again when the draft is here.');
+        if (listing.status === 'drafting') {
+          return say(listing.importFrom ? 'Still importing. Try again when that has finished.' : 'Still drafting. Try again when the draft is here.');
+        }
         if (command.kind === 'delist' && listing.status === 'cancelled') return say('This listing is cancelled. Nothing to delist.');
         if (listing.status === 'publishing') return say('Still publishing. Try again when that has finished.');
         if (isUpdating(listing)) return say('Still updating. Try again when that has finished.');
@@ -420,17 +736,28 @@ export class App {
   async #cancel(listing: Listing): Promise<void> {
     let reply = 'Cancelled.';
     await this.#deps.store.update(listing.id, (current) => {
-      const states = PLATFORMS.map((platform) => current.platforms[platform].status);
+      const managed = current.importFrom ? [otherPlatform(current.importFrom.platform)] : PLATFORMS;
+      const states = managed.map((platform) => current.platforms[platform].status);
       if (states.some((status) => ['published', 'draft'].includes(status))) {
         reply = 'Already on a site. Reply "delist" to take it down.';
       } else if (current.status === 'sold' || current.status === 'delisted' || current.status === 'cancelled') {
         reply = `Already ${current.status}.`;
+      } else if (current.status === 'drafting' && current.importFrom) {
+        // Reading a listing changes nothing, so it can be dropped at any point.
+        current.cancelRequested = true;
+        reply = 'Cancelling. Nothing will be cross-listed.';
+        return;
       } else if (current.status === 'drafting') {
         reply = 'Still drafting. Cancel once the draft is here.';
       } else if (current.status === 'publishing') {
         reply = 'Cancelling what has not started. The one in the browser now will finish first.';
       } else {
         current.status = 'cancelled';
+        if (current.importFrom?.status === 'done') {
+          const source = PLATFORM_NAMES[current.importFrom.platform];
+          const target = PLATFORM_NAMES[otherPlatform(current.importFrom.platform)];
+          reply = `Cancelled. Your ${source} listing was left alone, and nothing was listed on ${target}.`;
+        }
       }
       if (current.status === 'publishing') current.cancelRequested = true;
     });
@@ -438,7 +765,7 @@ export class App {
   }
 
   async #retry(listing: Listing): Promise<void> {
-    if (listing.status === 'drafting') return this.#say('Still drafting. One moment.', listing.threadTs);
+    if (listing.status === 'drafting') return this.#say(listing.importFrom ? 'Still importing. One moment.' : 'Still drafting. One moment.', listing.threadTs);
     if (listing.status === 'publishing') return this.#say('Already publishing.', listing.threadTs);
     if (isUpdating(listing)) return this.#say('Already updating.', listing.threadTs);
     if (PLATFORMS.some((platform) => listing.platforms[platform].delist)) {
@@ -450,6 +777,21 @@ export class App {
       await this.#update(listing, undefined, true);
       return;
     }
+    if (listing.status === 'error' && listing.importFrom && listing.importFrom.status !== 'done') {
+      let restarted = false;
+      await this.#deps.store.update(listing.id, (current) => {
+        if (current.status !== 'error' || !current.importFrom) return;
+        restarted = true;
+        current.status = 'drafting';
+        current.cancelRequested = false;
+        current.importFrom.status = 'queued';
+        delete current.importFrom.detail;
+      });
+      if (!restarted) return;
+      await this.#say(`Reading the ${PLATFORM_NAMES[listing.importFrom.platform]} listing again...`, listing.threadTs);
+      this.#run('retry import', () => this.#import(listing.id));
+      return;
+    }
     if (listing.status === 'error') {
       const updated = await this.#deps.store.update(listing.id, (current) => {
         current.status = 'drafting';
@@ -458,10 +800,11 @@ export class App {
       this.#run('retry draft', () => this.#draft(updated));
       return;
     }
-    if (PLATFORMS.every((platform) => listing.platforms[platform].attempts === 0)) {
+    if (PLATFORMS.every((platform) => listing.platforms[platform].attempts === 0 && !listing.platforms[platform].detail)) {
       return this.#say('Nothing has been tried yet. Reply "go" to list it.', listing.threadTs);
     }
-    await this.#publish(listing, listing.mode, true);
+    const only = listing.importFrom ? [otherPlatform(listing.importFrom.platform)] : undefined;
+    await this.#publish(listing, listing.mode, true, only);
   }
 
   /** The user published a draft by hand: start watching it for sales. */
@@ -502,7 +845,7 @@ export class App {
       Object.keys(command.edits).length > 0 || command.clear.length > 0 || command.errors.length > 0 || Boolean(command.prices);
     const explicit = hasEdits || Boolean(command.photos) || Boolean(command.go) || Boolean(command.update) || files.length > 0;
 
-    if (listing.status === 'drafting') return say('Still drafting. One moment.');
+    if (listing.status === 'drafting') return say(listing.importFrom ? 'Still importing. One moment.' : 'Still drafting. One moment.');
     if (listing.status === 'publishing') return explicit ? say('Already publishing.') : undefined;
     if (isUpdating(listing)) return explicit ? say('Already updating.') : undefined;
     if (['sold', 'delisted', 'cancelled'].includes(listing.status)) {
@@ -532,7 +875,7 @@ export class App {
         current.photos.push(...saved.photos);
       });
       if (!currentListing.draft || currentListing.status === 'error') {
-        return say(`Added ${addedPhotos.length} photo${addedPhotos.length === 1 ? '' : 's'} (total ${currentListing.photos.length}). Reply "retry" to draft.`);
+        return say(`Added ${addedPhotos.length} photo${addedPhotos.length === 1 ? '' : 's'} (total ${currentListing.photos.length}). Reply "retry" to ${currentListing.importFrom ? 'import' : 'draft'}.`);
       }
     }
 
@@ -631,7 +974,9 @@ export class App {
     }
     if (command.go && !wantsAiEdit) {
       if (photoPrefix) await say(photoPrefix);
-      return this.#publish(currentListing, command.go.mode ?? this.#options.publishMode);
+      const mode = command.go.mode ?? (currentListing.importFrom ? currentListing.mode : this.#options.publishMode);
+      const only = currentListing.importFrom ? [otherPlatform(currentListing.importFrom.platform)] : undefined;
+      return this.#publish(currentListing, mode, false, only);
     }
     // An AI-made change is always shown before anything is published or pushed.
     if (editing) {
@@ -650,8 +995,8 @@ export class App {
     }
   }
 
-  async #publish(listing: Listing, mode: PublishMode, retry = false): Promise<void> {
-    const platforms = await this.#publisher.claim(listing.id, mode, retry);
+  async #publish(listing: Listing, mode: PublishMode, retry = false, only?: Platform[]): Promise<void> {
+    const platforms = await this.#publisher.claim(listing.id, mode, retry, only);
     if (platforms.length === 0) return this.#say(`Nothing left to publish.\n${platformLines(listing)}`, listing.threadTs);
     const names = platforms.map((platform) => PLATFORM_NAMES[platform]).join(', then ');
     const verb = mode === 'live' ? 'Publishing live on' : 'Saving drafts on';
@@ -705,6 +1050,25 @@ export class App {
     if (this.#seen.size > MAX_REMEMBERED_EVENTS) this.#seen.delete(this.#seen.values().next().value!);
     return true;
   }
+}
+
+/** True if the listing already has (or is importing) this item on this site. */
+function tracksItem(listing: Listing, platform: Platform, url: string, platformItemId: string): boolean {
+  const key = normalizeUrl(platform, url);
+  const same = (state: { url?: string; platformItemId?: string } | undefined) => {
+    if (!state) return false;
+    const knownId = itemIdFromUrl(platform, state.url) ?? normalizeItemId(platform, state.platformItemId);
+    return knownId === platformItemId || (key !== undefined && normalizeUrl(platform, state.url) === key);
+  };
+  return same(listing.platforms[platform]) || (listing.importFrom?.platform === platform && same(listing.importFrom));
+}
+
+function modePhrase(mode: PublishMode): string {
+  return mode === 'live' ? 'publish it live' : 'save it as a draft';
+}
+
+function capitalize(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 function isUpdating(listing: Listing): boolean {

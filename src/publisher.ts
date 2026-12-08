@@ -33,13 +33,15 @@ export class Publisher {
 
   /**
    * Claims the platforms still to do, in one atomic step, and returns them.
-   * Empty means nothing is left or a publish is already under way.
+   * Empty means nothing is left or a publish is already under way. `only` limits it to those
+   * platforms, so cross-listing an imported item never touches the site it came from.
    */
-  async claim(listingId: string, mode: PublishMode, retry = false): Promise<Platform[]> {
+  async claim(listingId: string, mode: PublishMode, retry = false, only?: readonly Platform[]): Promise<Platform[]> {
     const claimed: Platform[] = [];
     await this.#deps.store.update(listingId, (listing) => {
       if (listing.status !== 'review' && listing.status !== 'listed') return;
       for (const platform of PLATFORMS) {
+        if (only && !only.includes(platform)) continue;
         const state = listing.platforms[platform];
         const unfinished = ['pending', 'needs_human', 'error'].includes(state.status);
         const promote = !retry && mode === 'live' && state.status === 'draft';
@@ -91,8 +93,10 @@ export class Publisher {
 
     const listing = await store.update(listingId, (current) => {
       if (current.status !== 'publishing') return; // sold or delisted meanwhile
+      const managed = current.importFrom ? [otherPlatform(current.importFrom.platform)] : PLATFORMS;
       const listed = PLATFORMS.some((platform) => ['published', 'draft'].includes(current.platforms[platform].status));
-      current.status = listed ? 'listed' : current.cancelRequested ? 'cancelled' : 'review';
+      const managedListed = managed.some((platform) => ['published', 'draft'].includes(current.platforms[platform].status));
+      current.status = current.cancelRequested && !managedListed ? 'cancelled' : listed ? 'listed' : current.cancelRequested ? 'cancelled' : 'review';
     });
     await post(summary(listing, platforms), listing.threadTs).catch((error: unknown) => {
       log(`Slack post failed: ${error instanceof Error ? error.message : String(error)}`);

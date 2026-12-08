@@ -9,6 +9,7 @@ import { GmailImapWatcher, ImapError } from './gmail-imap.ts';
 import { OpencodeCli } from './opencode.ts';
 import { formatReport, hasFailure, localChecks, runPreflight } from './preflight.ts';
 import { JobQueue } from './queue.ts';
+import { fetchRemoteImage } from './remote-images.ts';
 import { SlackApi } from './slack-api.ts';
 import { SlackSocket } from './slack-socket.ts';
 import { ListingStore } from './store.ts';
@@ -117,6 +118,8 @@ async function main(): Promise<void> {
       log,
       drafts: new OpencodeDraftWriter(runner, { model: config.draftModel, timeoutMs: config.draftTimeoutMs }),
       browser: new OpencodeBrowser(runner, { model: config.browserModel, timeoutMs: config.browserTimeoutMs }),
+      // Photos of listings posted as links: marketplace image hosts only, and never with the Slack token.
+      images: (url) => fetchRemoteImage(url),
     },
   );
   const socket = new SlackSocket({

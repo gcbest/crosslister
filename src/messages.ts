@@ -79,6 +79,11 @@ export function platformLines(listing: Listing): string {
   return PLATFORMS.map((platform) => platformLine(platform, listing.platforms[platform])).join('\n');
 }
 
+/** The listing's status as the user thinks of it: an imported item is "importing", not "drafting". */
+export function listingStage(listing: Listing): string {
+  return listing.status === 'drafting' && listing.importFrom ? 'importing' : listing.status;
+}
+
 /** Listings the user may still want to act on. */
 export function isOpen(listing: Listing): boolean {
   if (PLATFORMS.some((platform) => listing.platforms[platform].delist || listing.platforms[platform].update)) return true;
@@ -92,10 +97,11 @@ const MORE_ROOM = 40;
 
 export function statusMessage(listings: Listing[], queued: number, maxLength = MAX_STATUS_LENGTH): string {
   const open = listings.filter(isOpen);
-  if (open.length === 0) return 'Nothing is being tracked. Post photos here to start a listing.';
+  if (open.length === 0) return 'Nothing is being tracked. Post photos, or a link to an eBay or Mercari listing, here to start one.';
   const blocks = open.map((listing) => {
     const price = listing.draft ? ` ${formatPrices(listing.draft)}` : '';
-    return `*${listingTitle(listing)}*${price} - ${listing.status}\n${platformLines(listing)}`;
+    const title = listing.draft || !listing.importFrom ? listingTitle(listing) : escapeSlack(listing.importFrom.url);
+    return `*${title}*${price} - ${listingStage(listing)}\n${platformLines(listing)}`;
   });
   const jobs = queued > 0 ? `\n\nBrowser jobs waiting or running: ${queued}` : '';
   const full = `${open.length} tracked:\n\n${blocks.join('\n\n')}${jobs}`;
@@ -119,4 +125,5 @@ export function statusMessage(listings: Listing[], queued: number, maxLength = M
 
 export const CHANNEL_HELP =
   'Post photos with an optional note to start a listing. Channel commands: "status", "check sales".\n' +
+  'Or post a link to one of your live eBay or Mercari listings to cross-list it to the other site (PUBLISH_MODE, or add "live" / "draft"; add "review" to check it first; edits like "price 40" apply to the copy).\n' +
   'In a listing thread: "go", "go live", "go draft", edits, "price ebay 48", "drop 10%", attach extra photos, "cover 2", "remove photo 3", "update" (or "update ebay"/"update mercari"), "retry", "cancel", "live <link>", "sold ebay", "sold mercari", "sold", "delist".';

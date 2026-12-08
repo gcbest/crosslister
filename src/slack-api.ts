@@ -11,7 +11,7 @@ export interface SlackApiOptions {
 const MAX_RATE_LIMIT_RETRIES = 3;
 const PAGE_SIZE = 200;
 const MAX_REDIRECTS = 5;
-const MAX_IMAGE_BYTES = 30 * 1024 * 1024;
+export const MAX_IMAGE_BYTES = 30 * 1024 * 1024;
 
 /** A message as conversations.history and conversations.replies return it. */
 export type SlackMessage = Record<string, unknown>;

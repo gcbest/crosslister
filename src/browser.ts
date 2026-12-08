@@ -5,11 +5,15 @@ import { findJsonObjects, optionalString } from './json.ts';
 import type { JsonObject } from './json.ts';
 import { OpencodeError, OpencodeShutdownError, OpencodeTimeoutError } from './opencode.ts';
 import type { OpencodeResult, OpencodeRunner } from './opencode.ts';
-import { delistPrompt, publishPrompt, salesPrompt, updatePrompt } from './prompts.ts';
+import { cleanTitle, parseCondition, parsePrice, parseShipping } from './draft.ts';
+import { delistPrompt, importPrompt, publishPrompt, salesPrompt, updatePrompt } from './prompts.ts';
+import { isAllowedImageUrl } from './remote-images.ts';
 import { PLATFORM_NAMES } from './types.ts';
 import type {
   BrowserAgent,
   DelistResult,
+  Draft,
+  ImportResult,
   Listing,
   PhotoSync,
   Platform,
@@ -19,7 +23,7 @@ import type {
   SoldItem,
   UpdateResult,
 } from './types.ts';
-import { itemIdFromUrl, normalizeItemId, platformUrl } from './urls.ts';
+import { itemIdFromUrl, listingLink, normalizeItemId, platformUrl } from './urls.ts';
 
 export const BROWSER_AGENT = 'crosslister-browser';
 const HALF_DONE = 'It may be half done, so check the site before retrying.';
@@ -81,6 +85,11 @@ export class OpencodeBrowser implements BrowserAgent {
   async delist(listing: Listing, platform: Platform): Promise<DelistResult> {
     const reply = await this.#ask(delistPrompt(listing, platform), `crosslister: delist ${platform}`, true);
     return 'status' in reply ? reply : parseDelist(reply.json);
+  }
+
+  async importListing(url: string, platform: Platform): Promise<ImportResult> {
+    const reply = await this.#ask(importPrompt(url, platform), `crosslister: import ${platform}`, false);
+    return 'status' in reply ? reply : parseImport(reply.json, platform, url);
   }
 
   async #ask(prompt: string, title: string, changesSomething: boolean): Promise<Failure | { json: JsonObject }> {
@@ -182,4 +191,93 @@ function parseUpdate(json: JsonObject, platform: Platform): UpdateResult {
     return { status, url, platformItemId, detail: detailOf(json) };
   }
   return { status: 'error', url, platformItemId, detail: `Unexpected status "${status}" from opencode` };
+}
+
+/** More than either site takes; the publisher uploads what the target site allows. */
+export const MAX_IMPORTED_PHOTOS = 24;
+const MAX_DESCRIPTION = 5000;
+
+const IMPORT_STATUSES: Record<string, ImportResult['status']> = {
+  published: 'published',
+  active: 'published',
+  live: 'published',
+  listed: 'published',
+  for_sale: 'published',
+  draft: 'draft',
+  sold: 'sold',
+  already_gone: 'already_gone',
+  gone: 'already_gone',
+  ended: 'already_gone',
+  deleted: 'already_gone',
+  not_found: 'already_gone',
+};
+
+export function parseImport(json: JsonObject, platform: Platform, requestedUrl: string): ImportResult {
+  const status = IMPORT_STATUSES[statusOf(json)];
+  if (!status) return { status: 'error', detail: `Unexpected status "${statusOf(json)}" from opencode` };
+  const detail = detailOf(json);
+  const requestedId = itemIdFromUrl(platform, requestedUrl);
+  const shownUrl = platformUrl(platform, optionalString(json['url']));
+  const shownId = itemIdFromUrl(platform, shownUrl) ?? normalizeItemId(platform, optionalString(json['platformItemId']));
+  if (requestedId && shownId && shownId !== requestedId) {
+    return { status: 'error', detail: `The page showed a different item (${shownId}, not ${requestedId}), so nothing was imported.` };
+  }
+  const cleanShown = shownUrl ? listingLink(shownUrl)?.url : undefined;
+  const url = cleanShown && itemIdFromUrl(platform, cleanShown) === requestedId ? cleanShown : platformUrl(platform, requestedUrl);
+  const platformItemId = requestedId ?? shownId;
+  if (status === 'sold' || status === 'already_gone' || status === 'needs_human' || status === 'error') {
+    return { status, url, platformItemId, detail };
+  }
+
+  const problems: string[] = [];
+  const title = cleanTitle(optionalString(json['title']) ?? '');
+  if (!title) problems.push('no title');
+  const price = parsePrice(json['price']);
+  if (price === null) problems.push('no price');
+  const conditionText = optionalString(json['conditionText']) ?? '';
+  const condition =
+    parseCondition(json['condition']) ??
+    parseCondition(conditionText) ??
+    (/\b(used|pre-?owned|good)\b/i.test(`${conditionText} ${String(json['condition'] ?? '')}`) ? 'Good' : null);
+  if (!condition) problems.push(`unknown condition "${conditionText || String(json['condition'] ?? '')}"`);
+  const photoUrls = importedPhotoUrls(json['photoUrls']);
+  if (photoUrls.length === 0) problems.push('no usable photos (only eBay and Mercari image links are accepted)');
+  if (problems.length > 0 || price === null || !condition) {
+    return { status: 'error', url, platformItemId, detail: `Could not read the listing: ${problems.join('; ')}` };
+  }
+  const draft: Draft = {
+    title,
+    description: (optionalString(json['description']) ?? title).slice(0, MAX_DESCRIPTION),
+    price,
+    condition,
+    categoryHint: optionalString(json['categoryHint'])?.slice(0, 200) ?? 'Other',
+    shippingTier: parseShipping(json['shippingTier']) ?? 'medium',
+  };
+  const brand = optionalString(json['brand']);
+  const flaws = optionalString(json['flaws']);
+  if (brand && !/^(unbranded|no brand|generic)$/i.test(brand)) draft.brand = brand.slice(0, 100);
+  if (flaws && !/^(no|none|no flaws)$/i.test(flaws)) draft.flaws = flaws.slice(0, 1000);
+  return { status, draft, url, platformItemId, photoUrls, detail };
+}
+
+/** Marketplace image links only, largest size, each once, in order. */
+function importedPhotoUrls(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const urls: string[] = [];
+  for (const raw of value) {
+    const text = optionalString(raw);
+    if (!text) continue;
+    let url: URL;
+    try {
+      url = new URL(text);
+    } catch {
+      continue;
+    }
+    // eBay serves each photo in several sizes; s-l1600 is the largest.
+    if (/(^|\.)ebayimg\.com$/i.test(url.hostname)) url.pathname = url.pathname.replace(/\/s-l\d+\.(jpe?g|png|webp)$/i, '/s-l1600.$1');
+    if (!isAllowedImageUrl(url) || urls.includes(url.href)) continue;
+    urls.push(url.href);
+    if (urls.length === MAX_IMPORTED_PHOTOS) break;
+  }
+  return urls;
 }

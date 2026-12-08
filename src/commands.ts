@@ -2,6 +2,8 @@ import { cleanTitle, parseCondition, parsePrice, parseShipping } from './draft.t
 import { formatPrice } from './messages.ts';
 import { PLATFORM_NAMES, PLATFORMS, priceForPlatform } from './types.ts';
 import type { Draft, Platform, PublishMode } from './types.ts';
+import { findListingLinks } from './urls.ts';
+import type { ListingLink } from './urls.ts';
 
 /** No platform means the shared price, and for a drop the price on every site. */
 export type PriceChange =
@@ -84,6 +86,124 @@ export function parseThreadCommand(text: string): ThreadCommand {
     return { kind: 'live', platform: named ?? platformOf(url), url };
   }
   return parseEdits(plain);
+}
+
+export type EditCommand = Extract<ThreadCommand, { kind: 'edit' }>;
+
+/** A top-level message that asks for an existing listing to be cross-listed. */
+export interface LinkRequest {
+  link: ListingLink;
+  /** How many other listing links the message has. Only one item per message is cross-listed. */
+  otherLinks: number;
+  /** "live" or "draft" in the message; otherwise PUBLISH_MODE applies. */
+  mode?: PublishMode;
+  /** Show the imported draft and wait for "go" rather than cross-listing at once. */
+  review: boolean;
+  /** Edits to make to the imported item before it is cross-listed. */
+  edits: EditCommand;
+  /** Says "crosslist" (or the like), so photos attached to the message belong to this item. */
+  explicit: boolean;
+  /** Nothing in it but the link and words such as "crosslist", "live" or "review". */
+  bare: boolean;
+}
+
+const LINK_KEYWORDS = new Set(['crosslist', 'cross-list', 'xlist', 'import', 'relist']);
+const LINK_FILLER = new Set([
+  ...LINK_KEYWORDS, 'cross', 'list', 'copy', 'please', 'pls', 'plz', 'thanks', 'thank', 'thx', 'you', 'this', 'it', 'item', 'listing',
+  'to', 'on', 'onto', 'over', 'across', 'the', 'other', 'site', 'and', 'as', 'a', 'an', 'go', 'now', 'publish', 'post', 'only',
+  'auto', 'automatically', 'for', 'me', 'ebay', 'mercari', 'just', 'here', 'is', 'can', 'could', 'would',
+]);
+const MODE_WORDS: Record<string, PublishMode | 'review'> = {
+  live: 'live',
+  draft: 'draft',
+  drafts: 'draft',
+  review: 'review',
+  preview: 'review',
+  hold: 'review',
+  wait: 'review',
+};
+
+/**
+ * Reads a channel message holding a link to an eBay or Mercari listing: the link, optional words
+ * such as "crosslist", "live", "draft" or "review", and optional edits ("price 40, shipping heavy").
+ * Null when the message has no listing link.
+ */
+export function parseLinkMessage(text: string): LinkRequest | null {
+  const links = findListingLinks(text);
+  const link = links[0];
+  if (!link) return null;
+  // Strip Slack <url|label> links before plainText so "<url>,live" keeps its comma separator.
+  const withoutSlackLinks = text.replace(/<https?:\/\/[^|>\s]+(?:\|[^>]*)?>/gi, ' ');
+  const rest = plainText(withoutSlackLinks).replace(/\bhttps?:\/\/\S+/gi, ' ');
+  let mode: PublishMode | undefined;
+  let review = false;
+  let explicit = false;
+  const kept: string[] = [];
+  for (const part of rest.split(/(,(?!\d{3}(?!\d))|;|\n)/)) {
+    if (part === ',' || part === ';' || part === '\n') {
+      kept.push(part);
+      continue;
+    }
+    const tokens = part.trim().split(/\s+/).filter(Boolean);
+    const words = tokens.map((token) => token.toLowerCase().replace(/^[^a-z0-9$]+|[^a-z0-9%]+$/g, ''));
+    const known = (word: string) => word === '' || LINK_FILLER.has(word) || word in MODE_WORDS;
+    if (words.every(known)) {
+      for (const word of words) {
+        const meaning = MODE_WORDS[word];
+        if (meaning === 'review') review = true;
+        else if (meaning) mode = meaning;
+        if (LINK_KEYWORDS.has(word) || (word === 'list' && words.includes('cross'))) explicit = true;
+      }
+      // Drop its separator too, so it does not end up inside a free-text value such as flaws.
+      if (/^[,;\n]$/.test(kept.at(-1) ?? '')) kept.pop();
+      continue;
+    }
+    // "crosslist price 40" or "live price 40": leading keywords/modes are not part of the edit.
+    let skip = 0;
+    while (skip < words.length && (LINK_KEYWORDS.has(words[skip]!) || ['please', 'pls'].includes(words[skip]!))) {
+      if (LINK_KEYWORDS.has(words[skip]!)) explicit = true;
+      skip += 1;
+    }
+    let modeSkip = skip;
+    let leadMode: PublishMode | undefined;
+    let leadReview = false;
+    while (modeSkip < words.length && (words[modeSkip]! in MODE_WORDS || words[modeSkip] === 'go')) {
+      const meaning = MODE_WORDS[words[modeSkip]!];
+      if (meaning === 'review') leadReview = true;
+      else if (meaning) leadMode = meaning;
+      modeSkip += 1;
+    }
+    if (modeSkip > skip && modeSkip < tokens.length) {
+      const candidate = parseEdits(tokens.slice(modeSkip).join(' ')) as EditCommand;
+      if (candidate.freeform === '') {
+        skip = modeSkip;
+        if (leadReview) review = true;
+        if (leadMode) mode = leadMode;
+      }
+    }
+    kept.push(skip > 0 ? tokens.slice(skip).join(' ') : part);
+  }
+  const edits = parseEdits(kept.join('')) as EditCommand;
+  if (edits.go?.mode) mode = edits.go.mode;
+  delete edits.go;
+  delete edits.update; // nothing is on the other site yet
+  const bare =
+    Object.keys(edits.edits).length === 0 &&
+    edits.clear.length === 0 &&
+    edits.errors.length === 0 &&
+    !edits.prices &&
+    !edits.photos &&
+    edits.freeform === '';
+  return { link, otherLinks: links.length - 1, ...(mode ? { mode } : {}), review, edits, explicit, bare };
+}
+
+/** The structured part of an edit (fields, prices, clears). Free text and photos are left to the caller. */
+export function applyDraftEdits(draft: Draft, command: EditCommand): { draft: Draft; errors: string[] } {
+  const { price, ...edits } = command.edits;
+  const changes: PriceChange[] = command.prices ?? (price === undefined ? [] : [{ kind: 'set', price }]);
+  const priced = applyPriceChanges({ ...draft, ...edits }, changes);
+  for (const field of command.clear) delete priced.draft[field];
+  return { draft: priced.draft, errors: [...command.errors, ...priced.errors] };
 }
 
 const FREE_TEXT = new Set(['title', 'description', 'brand', 'category', 'flaws']);

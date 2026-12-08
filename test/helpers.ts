@@ -6,12 +6,14 @@ import { App } from '../src/app.ts';
 import type { AppOptions } from '../src/app.ts';
 import { JobQueue } from '../src/queue.ts';
 import type { DownloadedImage } from '../src/slack-api.ts';
+import { itemIdFromUrl } from '../src/urls.ts';
 import { ListingStore } from '../src/store.ts';
 import type {
   BrowserAgent,
   DelistResult,
   Draft,
   DraftWriter,
+  ImportResult,
   Listing,
   PhotoSync,
   Platform,
@@ -136,6 +138,8 @@ export class FakeBrowser implements BrowserAgent {
   onUpdate: (listing: Listing, on: Platform, newPhotos: string[]) => UpdateResult | Promise<UpdateResult> = () => ({ status: 'updated' });
   onSales: (on: Platform) => SalesResult | Promise<SalesResult> = () => ({ status: 'ok', items: [] });
   onDelist: (listing: Listing, on: Platform) => DelistResult | Promise<DelistResult> = () => ({ status: 'delisted' });
+  /** By default the listing is live, with the details of DRAFT and two photos. */
+  onImport: (url: string, on: Platform) => ImportResult | Promise<ImportResult> = (url, on) => importedListing(url, on);
 
   publish(listing: Listing, on: Platform, mode: PublishMode): Promise<PublishResult> {
     return this.#record(`publish ${on} ${mode}`, () => this.onPublish(listing, on, mode));
@@ -150,6 +154,9 @@ export class FakeBrowser implements BrowserAgent {
   delist(listing: Listing, on: Platform): Promise<DelistResult> {
     return this.#record(`delist ${on} ${listing.id}`, () => this.onDelist(listing, on));
   }
+  importListing(url: string, on: Platform): Promise<ImportResult> {
+    return this.#record(`import ${on} ${url}`, () => this.onImport(url, on));
+  }
   async #record<T>(call: string, work: () => T | Promise<T>): Promise<T> {
     this.calls.push(call);
     this.concurrent += 1;
@@ -163,11 +170,40 @@ export class FakeBrowser implements BrowserAgent {
   }
 }
 
+export const EBAY_LINK = 'https://www.ebay.com/itm/333333333333';
+export const MERCARI_LINK = 'https://www.mercari.com/us/item/m44444444444/';
+
+/** What the browser reads off a live listing. */
+export function importedListing(url: string, on: Platform, extra: Partial<ImportResult> = {}): ImportResult {
+  const { flaws, ...draft } = DRAFT;
+  const host = on === 'ebay' ? 'https://i.ebayimg.com/images/g/abc' : 'https://u-mercari-images.mercdn.net/photos';
+  return {
+    status: 'published',
+    draft: { ...draft, flaws },
+    url,
+    platformItemId: itemIdFromUrl(on, url),
+    photoUrls: [`${host}/1.jpg`, `${host}/2.jpg`],
+    ...extra,
+  };
+}
+
+/** Remote photo downloads for imported listings; never touches the network. */
+export class FakeImages {
+  downloads: string[] = [];
+  fail = new Set<string>();
+  async download(url: string): Promise<DownloadedImage> {
+    this.downloads.push(url);
+    if (this.fail.has(url)) throw new Error('download failed');
+    return { data: Buffer.from([0xff, 0xd8, 0xff, 0xe0]), contentType: 'image/jpeg' };
+  }
+}
+
 export interface Harness {
   app: App;
   slack: FakeSlack;
   drafts: FakeDrafts;
   browser: FakeBrowser;
+  images: FakeImages;
   store: ListingStore;
   dataDir: string;
   /** Sends a thread reply (optionally with files) and waits for everything it causes. */
@@ -186,9 +222,10 @@ export async function harness(t: TestContext, options: Partial<AppOptions> = {},
   const slack = new FakeSlack();
   const drafts = new FakeDrafts();
   const browser = new FakeBrowser();
+  const images = new FakeImages();
   const app = new App(
     { channelId: CHANNEL, botUserId: BOT, allowedUserIds: [], publishMode: 'draft', saleCheckIntervalMinutes: 0, dryRun: false, dataDir, ...options },
-    { slack, store, queue: new JobQueue(), drafts, browser, log: () => {} },
+    { slack, store, queue: new JobQueue(), drafts, browser, log: () => {}, images: (url) => images.download(url) },
   );
   t.after(() => app.stop());
   const send = (event: Record<string, unknown>, eventId?: string) => {
@@ -196,7 +233,7 @@ export async function harness(t: TestContext, options: Partial<AppOptions> = {},
     app.handleEvent({ event_id: eventId ?? `Ev${counter}`, event: { type: 'message', channel: CHANNEL, user: USER, ts: `9000.${counter}`, ...event } });
   };
   return {
-    app, slack, drafts, browser, store, dataDir, send,
+    app, slack, drafts, browser, images, store, dataDir, send,
     async reply(text, threadTs = '100.1', files) {
       send({ text, thread_ts: threadTs, ...(files ? { subtype: 'file_share', files } : {}) });
       await app.idle();
