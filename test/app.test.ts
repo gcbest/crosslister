@@ -85,7 +85,7 @@ test('go saves drafts by default, eBay first, one at a time', async (t) => {
   assert.deepEqual(h.browser.calls, ['publish ebay draft', 'publish mercari draft']);
   assert.equal(h.browser.maxConcurrent, 1);
   assert.equal(h.listing().status, 'listed');
-  assert.equal(h.listing().platforms.ebay.status, 'draft');
+  assert.equal(h.listing().platforms.ebay!.status, 'draft');
   assert.match(h.slack.posts.at(-1)!.text, /https:\/\/www\.ebay\.com\/itm\/111111111111[\s\S]*mercari\.com/);
 });
 
@@ -93,12 +93,12 @@ test('PUBLISH_MODE=live, go live and go draft', async (t) => {
   const live = await harness(t, { publishMode: 'live' }, [unlisted()]);
   await live.reply('yes');
   assert.deepEqual(live.browser.calls, ['publish ebay live', 'publish mercari live']);
-  assert.equal(live.listing().platforms.ebay.status, 'published');
-  assert.ok(live.listing().platforms.ebay.publishedAt);
+  assert.equal(live.listing().platforms.ebay!.status, 'published');
+  assert.ok(live.listing().platforms.ebay!.publishedAt);
 
   const draft = await harness(t, { publishMode: 'live' }, [unlisted()]);
   await draft.reply('go draft');
-  assert.equal(draft.listing().platforms.mercari.status, 'draft');
+  assert.equal(draft.listing().platforms.mercari!.status, 'draft');
   await draft.reply('go live');
   assert.deepEqual(draft.browser.calls.slice(2), ['publish ebay live', 'publish mercari live'], 'go live promotes drafts');
   await draft.reply('go live');
@@ -140,21 +140,21 @@ test('partial failure keeps the success; retry runs only the rest', async (t) =>
   const h = await harness(t, { publishMode: 'live' }, [unlisted()]);
   h.browser.onPublish = (_l, on): PublishResult => (on === 'ebay' ? { status: 'error', detail: 'category missing' } : { status: 'published', url: 'https://www.mercari.com/us/item/m1/' });
   await h.reply('go');
-  assert.equal(h.listing().platforms.mercari.status, 'published');
+  assert.equal(h.listing().platforms.mercari!.status, 'published');
   assert.match(h.slack.posts.at(-1)!.text, /eBay: failed \(category missing\)[\s\S]*Mercari: live/);
   h.browser.onPublish = () => ({ status: 'published' });
   h.browser.calls = [];
   await h.reply('retry');
   assert.deepEqual(h.browser.calls, ['publish ebay live']);
-  assert.equal(h.listing().platforms.ebay.detail, undefined);
+  assert.equal(h.listing().platforms.ebay!.detail, undefined);
 });
 
 test('a crashing browser job on one platform does not stop the other', async (t) => {
   const h = await harness(t, {}, [unlisted()]);
   h.browser.onPublish = (_l, on) => { if (on === 'ebay') throw new Error('boom'); return { status: 'draft' }; };
   await h.reply('go');
-  assert.equal(h.listing().platforms.ebay.status, 'error');
-  assert.equal(h.listing().platforms.mercari.status, 'draft');
+  assert.equal(h.listing().platforms.ebay!.status, 'error');
+  assert.equal(h.listing().platforms.mercari!.status, 'draft');
 });
 
 test('NEEDS_HUMAN pings the user; go resumes only that platform', async (t) => {
@@ -188,13 +188,13 @@ test('cancel before, during and after publishing', async (t) => {
   let release = () => {};
   during.browser.onPublish = () => new Promise((resolve) => { release = () => resolve({ status: 'draft' }); });
   during.send({ text: 'go', thread_ts: '100.1' });
-  while (during.listing().platforms.ebay.status !== 'publishing') await new Promise((resolve) => setTimeout(resolve, 2));
+  while (during.listing().platforms.ebay!.status !== 'publishing') await new Promise((resolve) => setTimeout(resolve, 2));
   during.send({ text: 'cancel', thread_ts: '100.1' });
   while (!during.listing().cancelRequested) await new Promise((resolve) => setTimeout(resolve, 2));
   release();
   await during.app.idle();
   assert.deepEqual(during.browser.calls, ['publish ebay draft']);
-  assert.equal(during.listing().platforms.mercari.status, 'pending');
+  assert.equal(during.listing().platforms.mercari!.status, 'pending');
 
   const after = await harness(t, {}, [makeListing()]);
   await after.reply('cancel');
@@ -211,13 +211,13 @@ test('retry before any go does not publish', async (t) => {
 test('live marks hand-published drafts as live, with the new link', async (t) => {
   const h = await harness(t, {}, [makeListing({ platforms: { ebay: platform('draft', { url: 'https://www.ebay.com/sl/draft/1', platformItemId: '999999999999' }), mercari: platform('needs_human') } })]);
   await h.reply('live https://example.com/x');
-  assert.equal(h.listing().platforms.ebay.status, 'draft');
+  assert.equal(h.listing().platforms.ebay!.status, 'draft');
   await h.reply('live <https://www.ebay.com/itm/123456789012>');
-  assert.equal(h.listing().platforms.ebay.status, 'published');
-  assert.equal(h.listing().platforms.ebay.platformItemId, '123456789012');
-  assert.equal(h.listing().platforms.mercari.status, 'needs_human');
+  assert.equal(h.listing().platforms.ebay!.status, 'published');
+  assert.equal(h.listing().platforms.ebay!.platformItemId, '123456789012');
+  assert.equal(h.listing().platforms.mercari!.status, 'needs_human');
   await h.reply('live mercari');
-  assert.equal(h.listing().platforms.mercari.status, 'published');
+  assert.equal(h.listing().platforms.mercari!.status, 'published');
 });
 
 test('chat under a finished listing is left alone, while explicit edits prepare an update', async (t) => {
@@ -252,8 +252,8 @@ test('adding extra photos in a thread reply before publishing includes all of th
   h.browser.onPublish = (listing) => ((seenPhotos = [...listing.photos]), { status: 'published' });
   await h.reply('go live', '100.1');
   assert.equal(seenPhotos.length, 4);
-  assert.equal(h.listing().platforms.ebay.uploadedPhotoCount, 4);
-  assert.equal(h.listing().platforms.mercari.uploadedPhotoCount, 4);
+  assert.equal(h.listing().platforms.ebay!.uploadedPhotoCount, 4);
+  assert.equal(h.listing().platforms.mercari!.uploadedPhotoCount, 4);
 });
 
 test('updating a listed item from a thread reply pushes edits and new photos', async (t) => {
@@ -282,9 +282,9 @@ test('updating a listed item from a thread reply pushes edits and new photos', a
     { platform: 'ebay', photos: [newPhoto], sync: 'append' },
     { platform: 'mercari', photos: [newPhoto], sync: 'append' },
   ]);
-  assert.equal(h.listing().platforms.ebay.uploadedPhotoCount, 2);
-  assert.equal(h.listing().platforms.mercari.uploadedPhotoCount, 1);
-  assert.equal(h.listing().platforms.mercari.update?.status, 'needs_human');
+  assert.equal(h.listing().platforms.ebay!.uploadedPhotoCount, 2);
+  assert.equal(h.listing().platforms.mercari!.uploadedPhotoCount, 1);
+  assert.equal(h.listing().platforms.mercari!.update?.status, 'needs_human');
   assert.equal(h.slack.said(/<@U_SELLER> Mercari update needs you/), 1);
 
   h.browser.calls = [];
@@ -293,8 +293,8 @@ test('updating a listed item from a thread reply pushes edits and new photos', a
   await h.reply('retry', '100.1');
   assert.deepEqual(h.browser.calls, [`update mercari ${h.listing().id}`]);
   assert.deepEqual(h.browser.updatedPhotos, [{ platform: 'mercari', photos: [newPhoto], sync: 'append' }]);
-  assert.equal(h.listing().platforms.mercari.uploadedPhotoCount, 2);
-  assert.equal(h.listing().platforms.mercari.update, undefined);
+  assert.equal(h.listing().platforms.mercari!.uploadedPhotoCount, 2);
+  assert.equal(h.listing().platforms.mercari!.update, undefined);
 });
 
 test('update supports single-platform targeting, AI preview, and sold discovery', async (t) => {
@@ -311,7 +311,7 @@ test('update supports single-platform targeting, AI preview, and sold discovery'
   await h.reply('update');
   assert.equal(h.listing().status, 'sold');
   assert.equal(h.listing().soldOn, 'ebay');
-  assert.equal(h.listing().platforms.mercari.status, 'delisted');
+  assert.equal(h.listing().platforms.mercari!.status, 'delisted');
   assert.deepEqual(h.browser.calls, ['update ebay one', 'delist mercari one']);
 });
 
@@ -325,9 +325,9 @@ test('restart recovery handles interrupted updates without re-running them', asy
     }),
   ]);
   await h.app.recover();
-  assert.equal(h.listing().platforms.ebay.update?.status, 'needs_human');
-  assert.equal(h.listing().platforms.mercari.update?.status, 'error');
-  assert.equal(h.listing().platforms.ebay.status, 'published');
+  assert.equal(h.listing().platforms.ebay!.update?.status, 'needs_human');
+  assert.equal(h.listing().platforms.mercari!.update?.status, 'error');
+  assert.equal(h.listing().platforms.ebay!.status, 'published');
   assert.equal(h.slack.said(/Updating was interrupted/), 1);
   assert.deepEqual(h.browser.calls, []);
 });
@@ -349,8 +349,8 @@ test('restart recovery never silently republishes', async (t) => {
     unlisted({ id: 'two', threadTs: '2', status: 'drafting', draft: null }),
   ]);
   await h.app.recover();
-  assert.equal(h.listing('one').platforms.ebay.status, 'needs_human');
-  assert.equal(h.listing('one').platforms.mercari.status, 'pending');
+  assert.equal(h.listing('one').platforms.ebay!.status, 'needs_human');
+  assert.equal(h.listing('one').platforms.mercari!.status, 'pending');
   assert.equal(h.listing('one').status, 'review');
   assert.equal(h.listing('two').status, 'error');
   assert.deepEqual(h.browser.calls, []);

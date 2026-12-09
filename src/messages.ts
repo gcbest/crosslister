@@ -1,5 +1,11 @@
 import path from 'node:path';
-import { PLATFORM_NAMES, PLATFORMS } from './types.ts';
+import {
+  ALL_PLATFORMS,
+  DEFAULT_PLATFORMS,
+  formatPlatformList,
+  listingPlatforms,
+  PLATFORM_NAMES,
+} from './platforms.ts';
 import type { Draft, Listing, Platform, PlatformState } from './types.ts';
 
 /** Slack treats & < > as markup in message text. */
@@ -12,8 +18,9 @@ export function formatPrice(price: number): string {
 }
 
 /** "$45", or "$45 (eBay: $48)" when a site has its own price. */
-export function formatPrices(draft: Draft): string {
-  const own = PLATFORMS.flatMap((platform) => {
+export function formatPrices(draft: Draft, preferredOrder: readonly Platform[] = ALL_PLATFORMS): string {
+  const order = [...preferredOrder, ...ALL_PLATFORMS.filter((platform) => !preferredOrder.includes(platform))];
+  const own = order.flatMap((platform) => {
     const price = draft.platformPrices?.[platform];
     return price === undefined ? [] : [`${PLATFORM_NAMES[platform]}: ${formatPrice(price)}`];
   });
@@ -29,11 +36,17 @@ export function listingTitle(listing: Listing): string {
   return escapeSlack(listing.draft?.title ?? 'Untitled item');
 }
 
-export function draftMessage(draft: Draft, mode: string, heading = 'Draft', footer?: string): string {
+export function draftMessage(
+  draft: Draft,
+  mode: string,
+  heading = 'Draft',
+  footer?: string,
+  platforms: readonly Platform[] = DEFAULT_PLATFORMS,
+): string {
   const lines = [
     `${heading}:`,
     `Title: ${draft.title}`,
-    `Price: ${formatPrices(draft)}`,
+    `Price: ${formatPrices(draft, platforms)}`,
     `Condition: ${draft.condition}`,
     `Brand: ${draft.brand ?? 'none'}`,
     `Category: ${draft.categoryHint}`,
@@ -45,7 +58,7 @@ export function draftMessage(draft: Draft, mode: string, heading = 'Draft', foot
     ...(footer
       ? [footer]
       : [
-          `Reply "go" to ${mode === 'live' ? 'publish live' : 'save as drafts'} on eBay and Mercari, or "go live" / "go draft".`,
+          `Reply "go" to ${mode === 'live' ? 'publish live' : 'save as drafts'} on ${formatPlatformList(platforms)}, or "go live" / "go draft".`,
           'Edit with e.g. "price 40, shipping heavy", attach more photos, or just say what to change. "cancel" to drop it.',
         ]),
   ];
@@ -75,8 +88,10 @@ export function platformLine(platform: Platform, state: PlatformState): string {
   return line;
 }
 
-export function platformLines(listing: Listing): string {
-  return PLATFORMS.map((platform) => platformLine(platform, listing.platforms[platform])).join('\n');
+export function platformLines(listing: Listing, preferredOrder?: readonly Platform[]): string {
+  return listingPlatforms(listing, preferredOrder)
+    .map((platform) => platformLine(platform, listing.platforms[platform]!))
+    .join('\n');
 }
 
 /** The listing's status as the user thinks of it: an imported item is "importing", not "drafting". */
@@ -86,7 +101,7 @@ export function listingStage(listing: Listing): string {
 
 /** Listings the user may still want to act on. */
 export function isOpen(listing: Listing): boolean {
-  if (PLATFORMS.some((platform) => listing.platforms[platform].delist || listing.platforms[platform].update)) return true;
+  if (listingPlatforms(listing).some((platform) => listing.platforms[platform]?.delist || listing.platforms[platform]?.update)) return true;
   return !['sold', 'delisted', 'cancelled'].includes(listing.status);
 }
 
@@ -95,13 +110,20 @@ export const MAX_STATUS_LENGTH = 3500;
 /** Room kept for the "…and N more" line. */
 const MORE_ROOM = 40;
 
-export function statusMessage(listings: Listing[], queued: number, maxLength = MAX_STATUS_LENGTH): string {
+export function statusMessage(
+  listings: Listing[],
+  queued: number,
+  maxLength = MAX_STATUS_LENGTH,
+  platforms: readonly Platform[] = DEFAULT_PLATFORMS,
+): string {
   const open = listings.filter(isOpen);
-  if (open.length === 0) return 'Nothing is being tracked. Post photos, or a link to an eBay or Mercari listing, here to start one.';
+  if (open.length === 0) {
+    return `Nothing is being tracked. Post photos, or a link to a listing on ${formatPlatformList(platforms, 'or')}, here to start one.`;
+  }
   const blocks = open.map((listing) => {
-    const price = listing.draft ? ` ${formatPrices(listing.draft)}` : '';
+    const price = listing.draft ? ` ${formatPrices(listing.draft, platforms)}` : '';
     const title = listing.draft || !listing.importFrom ? listingTitle(listing) : escapeSlack(listing.importFrom.url);
-    return `*${title}*${price} - ${listingStage(listing)}\n${platformLines(listing)}`;
+    return `*${title}*${price} - ${listingStage(listing)}\n${platformLines(listing, platforms)}`;
   });
   const jobs = queued > 0 ? `\n\nBrowser jobs waiting or running: ${queued}` : '';
   const full = `${open.length} tracked:\n\n${blocks.join('\n\n')}${jobs}`;
@@ -123,7 +145,16 @@ export function statusMessage(listings: Listing[], queued: number, maxLength = M
   return `${text}${more}${jobs}`;
 }
 
-export const CHANNEL_HELP =
-  'Post photos with an optional note to start a listing. Channel commands: "status", "check sales".\n' +
-  'Or post a link to one of your live eBay or Mercari listings to cross-list it to the other site (PUBLISH_MODE, or add "live" / "draft"; add "review" to check it first; edits like "price 40" apply to the copy).\n' +
-  'In a listing thread: "go", "go live", "go draft", edits, "price ebay 48", "drop 10%", attach extra photos, "cover 2", "remove photo 3", "update" (or "update ebay"/"update mercari"), "retry", "cancel", "live <link>", "sold ebay", "sold mercari", "sold", "delist".';
+export function channelHelp(platforms: readonly Platform[] = DEFAULT_PLATFORMS): string {
+  const sample = platforms[0] ?? 'ebay';
+  const updateExamples = platforms.map((platform) => `"update ${platform}"`).join('/');
+  const soldExamples = platforms.map((platform) => `"sold ${platform}"`).join(', ');
+  const siteList = formatPlatformList(platforms, 'or');
+  return (
+    'Post photos with an optional note to start a listing. Channel commands: "status", "check sales".\n' +
+    `Or post a link to one of your live ${siteList} listings to cross-list it to your other enabled site(s) (PUBLISH_MODE, or add "live" / "draft"; add "review" to check it first; add "to <site>" to pick a target; edits like "price 40" apply to the copy).\n` +
+    `In a listing thread: "go", "go live", "go draft", "go ${sample}", edits, "price ${sample} 48", "drop 10%", attach extra photos, "cover 2", "remove photo 3", "update" (or ${updateExamples}), "retry", "cancel", "live <link>", ${soldExamples}, "sold", "delist" (or "delist ${sample}").`
+  );
+}
+
+export const CHANNEL_HELP = channelHelp();

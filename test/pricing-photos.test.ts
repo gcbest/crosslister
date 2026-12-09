@@ -102,7 +102,7 @@ test('cover and remove photo before listing', async (t) => {
   assert.deepEqual(h.listing().files.map((file) => file.name), ['c', 'b']);
   assert.equal(existsSync(photos[0]!), false);
   assert.ok(existsSync(photos[1]!) && existsSync(photos[2]!));
-  assert.equal(h.listing().platforms.ebay.photosDirty, undefined, 'nothing on the site yet');
+  assert.equal(h.listing().platforms.ebay!.photosDirty, undefined, 'nothing on the site yet');
   assert.deepEqual(h.browser.calls, []);
 
   let published: string[] = [];
@@ -131,7 +131,7 @@ test('out of range and last-photo changes are refused and block go and update', 
     const after = await withPhotos(t, ['a', 'b'], { status: 'listed', platforms: live(2) });
     await after.h.reply(`${command}, update`);
     assert.deepEqual(after.h.browser.calls, [], command);
-    assert.equal(after.h.listing().platforms.ebay.photosDirty, undefined);
+    assert.equal(after.h.listing().platforms.ebay!.photosDirty, undefined);
   }
   const { h, photos } = await withPhotos(t, ['a']);
   await h.reply('remove photo 1');
@@ -143,8 +143,8 @@ test('after listing, update replaces the photos on each site until it has worked
   const { h, photos } = await withPhotos(t, ['a', 'b', 'c'], { status: 'listed', platforms: live(3) });
   await h.reply('cover 3, remove photo 1');
   assert.deepEqual(h.browser.calls, []);
-  assert.equal(h.listing().platforms.ebay.photosDirty, true);
-  assert.equal(h.listing().platforms.mercari.photosDirty, true);
+  assert.equal(h.listing().platforms.ebay!.photosDirty, true);
+  assert.equal(h.listing().platforms.mercari!.photosDirty, true);
   assert.equal(h.slack.said(/Reply "update" to sync the photos on eBay and Mercari/), 1);
 
   h.browser.onUpdate = (_l, on) => (on === 'mercari' ? { status: 'error', detail: 'page broke' } : { status: 'updated' });
@@ -154,15 +154,15 @@ test('after listing, update replaces the photos on each site until it has worked
     { platform: 'ebay', photos: full, sync: 'replace' },
     { platform: 'mercari', photos: full, sync: 'replace' },
   ]);
-  assert.equal(h.listing().platforms.ebay.photosDirty, undefined);
-  assert.equal(h.listing().platforms.ebay.uploadedPhotoCount, 2);
-  assert.equal(h.listing().platforms.mercari.photosDirty, true);
+  assert.equal(h.listing().platforms.ebay!.photosDirty, undefined);
+  assert.equal(h.listing().platforms.ebay!.uploadedPhotoCount, 2);
+  assert.equal(h.listing().platforms.mercari!.photosDirty, true);
 
   h.browser.onUpdate = () => ({ status: 'updated' });
   h.browser.updatedPhotos = [];
   await h.reply('retry');
   assert.deepEqual(h.browser.updatedPhotos, [{ platform: 'mercari', photos: full, sync: 'replace' }]);
-  assert.equal(h.listing().platforms.mercari.photosDirty, undefined);
+  assert.equal(h.listing().platforms.mercari!.photosDirty, undefined);
 
   h.browser.updatedPhotos = [];
   await h.reply('update ebay', '100.1', [photo('d.jpg')]);
@@ -181,12 +181,12 @@ test('cover 1 changes nothing, and drafts promoted with go live are in sync agai
   const drafts = { ebay: platform('draft', { uploadedPhotoCount: 2 }), mercari: platform('draft', { uploadedPhotoCount: 2 }) };
   const { h } = await withPhotos(t, ['a', 'b'], { status: 'listed', platforms: drafts });
   await h.reply('cover 1');
-  assert.equal(h.listing().platforms.ebay.photosDirty, undefined);
+  assert.equal(h.listing().platforms.ebay!.photosDirty, undefined);
   await h.reply('cover 2');
-  assert.equal(h.listing().platforms.ebay.photosDirty, true);
+  assert.equal(h.listing().platforms.ebay!.photosDirty, true);
   await h.reply('go live');
-  assert.equal(h.listing().platforms.ebay.status, 'published');
-  assert.equal(h.listing().platforms.ebay.photosDirty, undefined);
+  assert.equal(h.listing().platforms.ebay!.status, 'published');
+  assert.equal(h.listing().platforms.ebay!.photosDirty, undefined);
 });
 
 test('photos cannot change while a site is being updated, or once the item is closed', async (t) => {

@@ -6,6 +6,7 @@ import type { JsonObject } from './json.ts';
 import { OpencodeError, OpencodeShutdownError, OpencodeTimeoutError } from './opencode.ts';
 import type { OpencodeResult, OpencodeRunner } from './opencode.ts';
 import { cleanTitle, parseCondition, parsePrice, parseShipping } from './draft.ts';
+import { getPlatform, MAX_IMPORTED_PHOTOS, upgradePlatformImageUrl } from './platforms.ts';
 import { delistPrompt, importPrompt, publishPrompt, salesPrompt, updatePrompt } from './prompts.ts';
 import { isAllowedImageUrl } from './remote-images.ts';
 import { PLATFORM_NAMES } from './types.ts';
@@ -42,7 +43,8 @@ export class OpencodeBrowser implements BrowserAgent {
   }
 
   async publish(listing: Listing, platform: Platform, mode: PublishMode): Promise<PublishResult> {
-    return this.#withStagedPhotos(listing.photos, async (photos) => {
+    const allowedPhotos = listing.photos.slice(0, getPlatform(platform).maxPhotos);
+    return this.#withStagedPhotos(allowedPhotos, async (photos) => {
       const prompt = publishPrompt(listing, platform, mode, photos);
       const reply = await this.#ask(prompt, `crosslister: publish ${platform}`, true);
       if ('status' in reply) return reply;
@@ -51,7 +53,8 @@ export class OpencodeBrowser implements BrowserAgent {
   }
 
   async update(listing: Listing, platform: Platform, photos: string[], sync: PhotoSync = 'append'): Promise<UpdateResult> {
-    return this.#withStagedPhotos(photos, async (staged) => {
+    const allowedPhotos = sync === 'replace' ? photos.slice(0, getPlatform(platform).maxPhotos) : photos;
+    return this.#withStagedPhotos(allowedPhotos, async (staged) => {
       const prompt = updatePrompt(listing, platform, staged, sync);
       const reply = await this.#ask(prompt, `crosslister: update ${platform}`, true);
       if ('status' in reply) return reply;
@@ -193,8 +196,8 @@ function parseUpdate(json: JsonObject, platform: Platform): UpdateResult {
   return { status: 'error', url, platformItemId, detail: `Unexpected status "${status}" from opencode` };
 }
 
-/** More than either site takes; the publisher uploads what the target site allows. */
-export const MAX_IMPORTED_PHOTOS = 24;
+/** Highest per-listing photo limit across supported marketplaces; each target uses what it allows. */
+export { MAX_IMPORTED_PHOTOS };
 const MAX_DESCRIPTION = 5000;
 
 const IMPORT_STATUSES: Record<string, ImportResult['status']> = {
@@ -241,7 +244,7 @@ export function parseImport(json: JsonObject, platform: Platform, requestedUrl: 
     (/\b(used|pre-?owned|good)\b/i.test(`${conditionText} ${String(json['condition'] ?? '')}`) ? 'Good' : null);
   if (!condition) problems.push(`unknown condition "${conditionText || String(json['condition'] ?? '')}"`);
   const photoUrls = importedPhotoUrls(json['photoUrls']);
-  if (photoUrls.length === 0) problems.push('no usable photos (only eBay and Mercari image links are accepted)');
+  if (photoUrls.length === 0) problems.push('no usable photos (only supported marketplace image links are accepted)');
   if (problems.length > 0 || price === null || !condition) {
     return { status: 'error', url, platformItemId, detail: `Could not read the listing: ${problems.join('; ')}` };
   }
@@ -273,8 +276,7 @@ function importedPhotoUrls(value: unknown): string[] {
     } catch {
       continue;
     }
-    // eBay serves each photo in several sizes; s-l1600 is the largest.
-    if (/(^|\.)ebayimg\.com$/i.test(url.hostname)) url.pathname = url.pathname.replace(/\/s-l\d+\.(jpe?g|png|webp)$/i, '/s-l1600.$1');
+    upgradePlatformImageUrl(url);
     if (!isAllowedImageUrl(url) || urls.includes(url.href)) continue;
     urls.push(url.href);
     if (urls.length === MAX_IMPORTED_PHOTOS) break;

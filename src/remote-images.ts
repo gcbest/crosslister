@@ -1,3 +1,4 @@
+import { IMAGE_HOST_DOMAINS } from './platforms.ts';
 import { MAX_IMAGE_BYTES } from './slack-api.ts';
 import type { DownloadedImage, FetchLike } from './slack-api.ts';
 
@@ -5,7 +6,7 @@ import type { DownloadedImage, FetchLike } from './slack-api.ts';
  * Where marketplace listing photos are served from. Only these are ever fetched, on every redirect
  * hop too, so a link copied off a page can never reach this Mac's network, Slack, or anything else.
  */
-export const IMAGE_HOST_DOMAINS = ['ebayimg.com', 'ebaystatic.com', 'mercdn.net', 'mercari.com'] as const;
+export { IMAGE_HOST_DOMAINS };
 
 const MAX_REDIRECTS = 3;
 const DEFAULT_TIMEOUT_MS = 30_000;

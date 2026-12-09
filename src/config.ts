@@ -2,7 +2,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { PublishMode } from './types.ts';
+import { ALL_PLATFORMS, DEFAULT_PLATFORMS, parsePlatformList } from './platforms.ts';
+import type { Platform, PublishMode } from './types.ts';
 
 export type Env = Record<string, string | undefined>;
 
@@ -21,6 +22,8 @@ export interface Config {
   slackAppToken: string;
   slackChannelId: string;
   allowedUserIds: string[];
+  /** Enabled marketplaces, in the order new listings are published to them. */
+  platforms: Platform[];
   publishMode: PublishMode;
   saleCheckIntervalMinutes: number;
   autoDelistDryRun: boolean;
@@ -104,11 +107,25 @@ export function loadConfig(env: Env = process.env): Config {
     gmail = { user: gmailUser, appPassword: gmailPassword, mailbox: gmailMailbox, host: gmailHost, port: gmailPort };
   }
 
+  const rawPlatforms = get('PLATFORMS');
+  let platforms: Platform[] = [...DEFAULT_PLATFORMS];
+  if (rawPlatforms) {
+    const parsed = parsePlatformList(rawPlatforms);
+    if (parsed.invalid.length > 0) {
+      problems.push(
+        `PLATFORMS contains unknown platform(s): ${parsed.invalid.join(', ')} (supported: ${ALL_PLATFORMS.join(', ')})`,
+      );
+    } else if (parsed.platforms.length > 0) {
+      platforms = parsed.platforms;
+    }
+  }
+
   const config: Config = {
     slackBotToken: required('SLACK_BOT_TOKEN', /^xoxb-/, 'Bot User OAuth Token, starts with xoxb-'),
     slackAppToken: required('SLACK_APP_TOKEN', /^xapp-/, 'App-Level Token, starts with xapp-'),
     slackChannelId: required('SLACK_CHANNEL_ID', /^[CG][A-Z0-9]{6,}$/, 'channel ID such as C0123456789'),
     allowedUserIds: get('SLACK_ALLOWED_USER_IDS').split(/[\s,]+/).filter(Boolean),
+    platforms,
     publishMode: choice('PUBLISH_MODE', ['draft', 'live'], 'draft'),
     saleCheckIntervalMinutes: number('SALE_CHECK_INTERVAL_MINUTES', 20, 0, 1440),
     autoDelistDryRun: choice('AUTO_DELIST_DRY_RUN', ['true', 'false'], 'false') === 'true',

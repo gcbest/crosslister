@@ -46,14 +46,14 @@ test('a bare eBay link is read, then saved as a Mercari draft (PUBLISH_MODE=draf
   assert.deepEqual(listing.draft, DRAFT);
   assert.equal(listing.importFrom?.status, 'done');
   assert.equal(listing.importFrom?.attempts, 1);
-  const ebay = listing.platforms.ebay;
+  const ebay = listing.platforms.ebay!;
   assert.equal(ebay.status, 'published');
   assert.equal(ebay.url, EBAY_LINK);
   assert.equal(ebay.platformItemId, '333333333333');
   assert.ok(ebay.publishedAt);
   assert.equal(ebay.uploadedPhotoCount, 2);
   assert.equal(ebay.attempts, 0, 'never published by this app');
-  assert.equal(listing.platforms.mercari.status, 'draft');
+  assert.equal(listing.platforms.mercari!.status, 'draft');
   assert.equal(listing.photos.length, 2);
   for (const file of listing.photos) assert.ok(file.startsWith(path.join(h.dataDir, 'photos', listing.id)) && existsSync(file));
   assert.deepEqual(h.images.downloads, ['https://i.ebayimg.com/images/g/abc/1.jpg', 'https://i.ebayimg.com/images/g/abc/2.jpg']);
@@ -72,12 +72,12 @@ test('a Mercari link with "live" is published live on eBay, whatever PUBLISH_MOD
   h.send(linkPost('500.1', `crosslist <${MERCARI_LINK}|mercari.com/us/item/m44444444444> live`));
   await h.app.idle();
   assert.deepEqual(h.browser.calls, [`import mercari ${MERCARI_LINK}`, 'publish ebay live']);
-  assert.equal(published!.platforms.mercari.status, 'published', 'the source is on file before the copy is made');
+  assert.equal(published!.platforms.mercari!.status, 'published', 'the source is on file before the copy is made');
   const listing = h.listing();
   assert.equal(listing.mode, 'live');
-  assert.equal(listing.platforms.mercari.platformItemId, 'm44444444444');
-  assert.equal(listing.platforms.ebay.status, 'published');
-  assert.equal(listing.platforms.ebay.platformItemId, '555555555555');
+  assert.equal(listing.platforms.mercari!.platformItemId, 'm44444444444');
+  assert.equal(listing.platforms.ebay!.status, 'published');
+  assert.equal(listing.platforms.ebay!.platformItemId, '555555555555');
   assert.deepEqual(h.images.downloads, ['https://u-mercari-images.mercdn.net/photos/1.jpg', 'https://u-mercari-images.mercdn.net/photos/2.jpg']);
 });
 
@@ -100,8 +100,8 @@ test('the copy never touches the source, even if the source is only a draft', as
   await h.app.idle();
   assert.deepEqual(h.browser.calls.slice(1), ['publish mercari live'], 'the eBay draft is not promoted');
   const listing = h.listing();
-  assert.equal(listing.platforms.ebay.status, 'draft');
-  assert.equal(listing.platforms.ebay.publishedAt, undefined);
+  assert.equal(listing.platforms.ebay!.status, 'draft');
+  assert.equal(listing.platforms.ebay!.publishedAt, undefined);
 });
 
 test('edits in the link message apply to the copy; the source keeps its real price', async (t) => {
@@ -127,11 +127,11 @@ test('a bad edit, a review request or a free-text change holds the copy until "g
   await bad.app.idle();
   assert.deepEqual(bad.browser.calls, [`import ebay ${EBAY_LINK}`]);
   assert.equal(bad.listing().status, 'listed');
-  assert.equal(bad.listing().platforms.mercari.status, 'pending');
+  assert.equal(bad.listing().platforms.mercari!.status, 'pending');
   assert.match(bad.slack.posts.at(-1)!.text, /"shiny" is not a condition[\s\S]*Reply "go" to save it as a draft on Mercari/);
   await bad.reply('go live', '500.1');
   assert.deepEqual(bad.browser.calls.slice(1), ['publish mercari live'], 'eBay is left alone');
-  assert.equal(bad.listing().platforms.ebay.attempts, 0);
+  assert.equal(bad.listing().platforms.ebay!.attempts, 0);
 
   const review = await harness(t);
   review.send(linkPost('500.1', `${EBAY_LINK} review`));
@@ -222,7 +222,7 @@ test('needs_human pings, and "retry" reads it again and cross-lists', async (t) 
   assert.deepEqual(h.browser.calls, [`import ebay ${EBAY_LINK}`, `import ebay ${EBAY_LINK}`, 'publish mercari live']);
   listing = h.listing();
   assert.equal(listing.importFrom?.attempts, 2);
-  assert.equal(listing.platforms.mercari.status, 'published');
+  assert.equal(listing.platforms.mercari!.status, 'published');
 });
 
 test('an import error can be retried or cancelled', async (t) => {
@@ -293,7 +293,7 @@ test('photos: partial failures are reported, none at all is a retryable error', 
   await h.app.idle();
   assert.equal(h.listing().photos.length, 1);
   assert.match(h.slack.posts[1]!.text, /Imported 1 photo\.\nSkipped 1 photo\(s\):\nebay-1: download failed/);
-  assert.equal(h.listing().platforms.ebay.uploadedPhotoCount, 1);
+  assert.equal(h.listing().platforms.ebay!.uploadedPhotoCount, 1);
 
   const none = await harness(t);
   none.images.fail.add('https://i.ebayimg.com/images/g/abc/1.jpg').add('https://i.ebayimg.com/images/g/abc/2.jpg');
@@ -326,7 +326,7 @@ test('photos attached to a crosslist message are added after the listing\'s own'
   const listing = h.listing();
   assert.deepEqual(listing.photos.map((file) => path.basename(file)), ['01-ebay-1.jpg', '02-ebay-2.jpg', '03-extra.jpg']);
   assert.deepEqual(h.slack.downloads, ['https://files.slack.com/extra.jpg']);
-  assert.equal(listing.platforms.ebay.uploadedPhotoCount, 2, '"update ebay" would add the extra one there');
+  assert.equal(listing.platforms.ebay!.uploadedPhotoCount, 2, '"update ebay" would add the extra one there');
   assert.deepEqual(h.drafts.created, []);
 });
 
@@ -399,7 +399,7 @@ test('once cross-listed, a sale on the copy delists the source', async (t) => {
   assert.equal(listing.status, 'sold');
   assert.equal(listing.soldOn, 'mercari');
   assert.ok(h.browser.calls.includes(`delist ebay ${listing.id}`));
-  assert.equal(listing.platforms.ebay.status, 'delisted');
+  assert.equal(listing.platforms.ebay!.status, 'delisted');
 });
 
 test('once cross-listed, a sale on the source delists the copy, and the browser never overlaps', async (t) => {
@@ -433,7 +433,7 @@ test('status shows an import in progress, and in the channel', async (t) => {
   assert.equal(h.slack.said(new RegExp(`\\*${EBAY_LINK.replace(/[./]/g, '\\$&')}\\* - importing`)), 1);
   assert.equal(h.slack.said(/^Still importing\. One moment\.$/), 1);
   assert.equal(h.slack.said(/^Still importing\. Try again when that has finished\.$/), 1);
-  assert.equal(h.listing().platforms.mercari.status, 'draft');
+  assert.equal(h.listing().platforms.mercari!.status, 'draft');
 });
 
 test('the default photo downloader refuses non-marketplace hosts without the network', async (t) => {
@@ -461,13 +461,13 @@ test('review mode keeps the requested mode on "go", never promotes a draft sourc
   await h.app.idle();
   assert.deepEqual(h.browser.calls, [`import ebay ${EBAY_LINK}`]);
   assert.equal(h.listing().mode, 'live');
-  assert.equal(h.listing().platforms.ebay.status, 'draft');
+  assert.equal(h.listing().platforms.ebay!.status, 'draft');
 
   // Replying "go" uses the listing's requested "live" mode and never promotes the eBay draft.
   await h.reply('go', '500.1');
   assert.deepEqual(h.browser.calls, [`import ebay ${EBAY_LINK}`, 'publish mercari live']);
-  assert.equal(h.listing().platforms.ebay.status, 'draft');
-  assert.equal(h.listing().platforms.mercari.status, 'published');
+  assert.equal(h.listing().platforms.ebay!.status, 'draft');
+  assert.equal(h.listing().platforms.mercari!.status, 'published');
 
   // Cancelling a reviewed import before the copy is listed drops tracking without asking to delist the source.
   const c = await harness(t);
@@ -509,6 +509,6 @@ test('duplicate detection catches listings tracked only by URL and interrupted q
   await r.app.recover();
   await r.reply('retry', '600.1');
   assert.deepEqual(r.browser.calls, ['publish mercari live']);
-  assert.equal(r.listing('imp').platforms.ebay.status, 'draft');
-  assert.equal(r.listing('imp').platforms.mercari.status, 'published');
+  assert.equal(r.listing('imp').platforms.ebay!.status, 'draft');
+  assert.equal(r.listing('imp').platforms.mercari!.status, 'published');
 });

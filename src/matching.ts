@@ -46,7 +46,7 @@ function soldItemId(platform: Platform, item: SoldItem): string | undefined {
 }
 
 function couldStillSell(listing: Listing, platform: Platform): boolean {
-  const { status } = listing.platforms[platform];
+  const status = listing.platforms[platform]?.status;
   return status === 'published' || status === 'draft';
 }
 
@@ -61,6 +61,7 @@ export function matchSoldItem(listings: Listing[], platform: Platform, item: Sol
   for (const via of ['id', 'url'] as const) {
     const exact = listings.filter((listing) => {
       const state = listing.platforms[platform];
+      if (!state) return false;
       if (via === 'url') return url !== undefined && normalizeUrl(platform, state.url) === url;
       const known = itemIdFromUrl(platform, state.url) ?? normalizeItemId(platform, state.platformItemId);
       return id !== undefined && known === id;
@@ -68,7 +69,7 @@ export function matchSoldItem(listings: Listing[], platform: Platform, item: Sol
     if (exact.length > 1) return { kind: 'ambiguous', candidates: exact, reason: 'several records share this item' };
     const listing = exact[0];
     if (!listing) continue;
-    const { status } = listing.platforms[platform];
+    const status = listing.platforms[platform]?.status;
     if (status === 'sold' || status === 'delisted') return { kind: 'known', listing, via };
     if (via === 'id' && statedId && statedId !== id) {
       return { kind: 'ambiguous', candidates: [listing], reason: 'the item ID and link disagree' };
@@ -79,7 +80,7 @@ export function matchSoldItem(listings: Listing[], platform: Platform, item: Sol
   const scored = listings
     .filter((listing) => {
       const state = listing.platforms[platform];
-      if (!listing.draft) return false;
+      if (!state || !listing.draft) return false;
       // Sales already recorded by hand have no sale key yet; they may explain this item.
       const soldByHand = state.status === 'sold' && listing.saleKeys.length === 0;
       if (!couldStillSell(listing, platform) && !soldByHand) return false;

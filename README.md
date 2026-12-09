@@ -2,7 +2,7 @@
 
 # slack-crosslister
 
-Post photos in a Slack channel, approve the draft, and it gets listed on eBay and Mercari. Or post a link to something you already have listed on one of them, and it is copied to the other. When it sells on one, it is taken down from the other.
+Post photos in a Slack channel, approve the draft, and it gets listed across your enabled marketplaces (eBay, Mercari, Etsy, and extensible to more). Or post a link to something you already have listed on one of them, and it is copied to the others. When it sells on one, it is taken down from the rest.
 
 Runs on your Mac with Node 26 and **zero runtime dependencies**. No hosting, database or marketplace API: [OpenCode Browse](https://opencode.ai/product/browse) works in the Chrome you are already signed in to.
 
@@ -13,7 +13,7 @@ Runs on your Mac with Node 26 and **zero runtime dependencies**. No hosting, dat
 1. Add the [browse extension](https://chromewebstore.google.com/detail/mfnicocicmmlkpjnaffgihfjhdgjkdjg) to Chrome.
 2. Install the CLI and pair it: `curl -fsSL https://opencode.ai/browse/install | bash`, choosing OpenCode.
 3. Run `opencode service restart`, so opencode's background server picks it up.
-4. Check with `browse status`, and sign in to eBay and Mercari in that Chrome profile.
+4. Check with `browse status`, and sign in to the marketplaces you enable (e.g. eBay, Mercari, Etsy) in that Chrome profile.
 
 **2. Slack.**
 
@@ -30,7 +30,7 @@ cp .env.example .env    # fill in the two tokens and the channel ID
 node src/index.ts
 ```
 
-Set `OPENCODE_DRAFT_MODEL` to a model that accepts images (see `opencode models`). opencode's default model may not.
+Set `PLATFORMS` in `.env` to choose which marketplaces to list on and in what order (default: `ebay,mercari`; built-in options include `ebay`, `mercari`, `etsy`). Set `OPENCODE_DRAFT_MODEL` to a model that accepts images (see `opencode models`). opencode's default model may not.
 
 Run `npm run check` to verify the setup: configuration, opencode and its agents, OpenCode Browse, and Slack access. It changes nothing, and exits with 1 if something has to be fixed. The same checks, minus Slack, run at every start and log what they find.
 
@@ -55,40 +55,41 @@ Post photos of one item, with a note if you like: `$45, slight scuff on back, he
 | Reply | What happens |
 | --- | --- |
 | `go`, `yes`, `y` | Lists it using `PUBLISH_MODE` |
-| `go live`, `go draft` | Lists it that way. `go live` also publishes drafts saved earlier |
+| `go live`, `go draft`, `go etsy`, `go live etsy` | Lists it that way, or on one specific site (also works to add a newly enabled site to an older listing). `go live` also publishes drafts saved earlier |
 | `price 40`, `$40`, `title ...`, `description ...`, `condition good`, `brand ...`, `category ...`, `shipping small`, `flaws ...` | Edits the draft (even after listing). Chain them: `price 40, shipping heavy, go` or `price 35, update` |
-| `price ebay 48`, `mercari $42` | Sets the price on one site. `price 40` sets it everywhere again |
+| `price ebay 48`, `mercari $42`, `etsy $50` | Sets the price on one site. `price 40` sets it everywhere again |
 | `drop 5`, `drop 10%`, `drop ebay $3` | Lowers the price, on every site or one. Chain it: `drop 10%, update` |
 | attach extra photo(s) | Appends them in order (before listing, included on `go`; after listing, pushed on `update`—or attach with `update` to push immediately) |
 | `cover 3` | Makes photo 3 the first one |
 | `remove photo 2` | Removes a photo. Several changes in one message (`cover 3, remove photo 1, update`) all count from the order before it |
-| `update`, `update ebay`, `update mercari` | Pushes draft edits and photo changes to the live or draft listing(s) on eBay/Mercari. New photos are added; after `cover` or `remove photo`, the site's photos are replaced by the full list |
+| `update`, `update ebay`, `update mercari`, `update etsy` | Pushes draft edits and photo changes to the live or draft listing(s). New photos are added; after `cover` or `remove photo`, the site's photos are replaced by the full list |
 | `update <note>` | AI-edits the draft of an already-listed item and shows it before pushing |
 | anything else | Before listing: applied to the draft by AI, then shown again. After listing: ignored unless you attach photos or start with `update` |
 | `retry` | Tries again whatever failed (drafting, importing a link, publishing, updating, or delisting) |
 | `live <link>` | You published a draft yourself: watch that listing for a sale |
-| `sold ebay`, `sold mercari` | Takes it off the other site |
-| `sold`, `delist` | Takes it off both |
+| `sold ebay`, `sold mercari`, `sold etsy` | Takes it off the other site(s) |
+| `sold`, `delist`, `delist etsy` | Takes it off all sites, or off one specific site |
 | `cancel` | Drops a draft |
 
 In the channel itself: `status` (or `list`), `check sales`, `help`.
 
 ### Cross-listing something already listed
 
-Post a link to one of your live eBay or Mercari listings in the channel, and it is cross-listed to the other site:
+Post a link to one of your live eBay, Mercari, or Etsy listings in the channel, and it is cross-listed to your other enabled site(s):
 
 | Post | What happens |
 | --- | --- |
-| `https://www.ebay.com/itm/123456789012` | Reads the listing, then lists it on Mercari using `PUBLISH_MODE` |
+| `https://www.ebay.com/itm/123456789012` | Reads the listing, then lists it on your other enabled site(s) using `PUBLISH_MODE` |
+| `crosslist <link> to etsy` | Cross-lists only to the named site(s) |
 | `crosslist <link> live`, `<link> go draft` | The same, live or as a draft whatever `PUBLISH_MODE` says |
 | `<link> price 40, shipping heavy` | Edits the copy first. The source keeps its own price (shown as `eBay: $45`); `update ebay` pushes edits there too |
 | `<link> review` | Reads it and shows the details; nothing is listed until you reply `go` |
 | `<link> mention the box is included` | Free text is applied by AI and shown first, like any AI edit |
 | `crosslist <link>` with photos attached | Adds your photos after the listing's own |
 
-eBay links from any eBay site (`/itm/...`) and Mercari links (`/item/m...`) work, with or without tracking parameters. The browser only reads the listing (title, description, price, condition, brand, category, shipping, flaws and the gallery photos); it changes nothing there. Then:
+eBay links from any eBay site (`/itm/...`), Mercari links (`/item/m...`), and Etsy links (`/listing/...`) work, with or without tracking parameters. The browser only reads the listing (title, description, price, condition, brand, category, shipping, flaws and the gallery photos); it changes nothing there. Then:
 
-- The photos are downloaded from eBay's or Mercari's image servers only (`i.ebayimg.com`, `*.mercdn.net`, ...), over https, without any Slack token or cookie, size-capped and checked to really be images. Redirects to anywhere else are refused.
+- The photos are downloaded from supported marketplace image servers only (`i.ebayimg.com`, `*.mercdn.net`, `i.etsystatic.com`, ...), over https, without any Slack token or cookie, size-capped and checked to really be images. Redirects to anywhere else are refused. Each target site uses up to its own photo limit (e.g. 24 on eBay, 12 on Mercari, 10 on Etsy).
 - If the listing has sold or is gone, nothing is cross-listed. If Chrome needs you (login, CAPTCHA) or reading fails, you are told; reply `retry` to read it again and carry on, or `cancel`.
 - Posting a link to an item that is already tracked (by item number or link) replies in the thread instead of adding it twice.
 - After that it is an ordinary listing with both sites: sales on either are detected and the other is delisted, and every thread command works.
@@ -126,6 +127,7 @@ Failed delists are retried every 5 minutes (up to 3 attempts), and a delist cut 
 
 ## How it works
 
+- `src/platforms.ts` is the single registry of marketplaces (eBay, Mercari, Etsy). Adding another platform (such as Poshmark, Depop, or Grailed) is one declarative entry in `PLATFORM_REGISTRY`—commands, URL parsing, image host allowlists, photo limits, browser prompts, Gmail sale-email matching, publishing, updating, and delisting all read from it automatically.
 - `src/app.ts` handles Slack messages, `publisher.ts` lists, `sales.ts` checks and delists, `matching.ts` decides what sold.
 - `src/remote-images.ts` downloads the photos of a listing posted as a link, from marketplace image hosts only.
 - `src/browser.ts` and `draft.ts` are the only parts that know about opencode. Swap them behind the interfaces in `types.ts`.

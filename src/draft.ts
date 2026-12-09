@@ -1,7 +1,8 @@
 import { optionalString, parseLastJson } from './json.ts';
 import type { JsonObject } from './json.ts';
 import type { OpencodeRunner } from './opencode.ts';
-import type { Condition, Draft, DraftWriter, ShippingTier } from './types.ts';
+import { DEFAULT_PLATFORMS, formatPlatformList } from './platforms.ts';
+import type { Condition, Draft, DraftWriter, Platform, ShippingTier } from './types.ts';
 
 export const MAX_TITLE = 80;
 export const DRAFT_AGENT = 'crosslister-draft';
@@ -86,8 +87,8 @@ const SCHEMA = `Reply with one JSON object and nothing else:
   "flaws": "visible or stated flaws, or null"
 }`;
 
-export function createPrompt(note: string): string {
-  return `Draft a resale listing for eBay and Mercari from the attached photos of one item.
+export function createPrompt(note: string, platforms: readonly Platform[] = DEFAULT_PLATFORMS): string {
+  return `Draft a resale listing for ${formatPlatformList(platforms)} from the attached photos of one item.
 
 Seller's note (may be empty): ${JSON.stringify(note)}
 The note wins over your own guess for price, condition and flaws. Without a price, estimate a fair US resale price.
@@ -111,6 +112,7 @@ ${SCHEMA}`;
 export interface OpencodeDraftOptions {
   model?: string;
   timeoutMs: number;
+  platforms?: readonly Platform[];
 }
 
 export class OpencodeDraftWriter implements DraftWriter {
@@ -124,7 +126,7 @@ export class OpencodeDraftWriter implements DraftWriter {
 
   async create(photos: string[], note: string): Promise<Draft> {
     try {
-      return await this.#ask(createPrompt(note), 'crosslister: draft', photos);
+      return await this.#ask(createPrompt(note, this.#options.platforms), 'crosslister: draft', photos);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (!/cannot see photos|image input|No JSON object/i.test(message)) throw error;

@@ -1,9 +1,8 @@
 import tls from 'node:tls';
 import type { GmailConfig } from './config.ts';
+import { ALL_PLATFORMS, getPlatform, matchesEmailSender, matchesEmailSubjectName } from './platforms.ts';
 import type { GmailCursor } from './store.ts';
-import { PLATFORMS } from './types.ts';
 import type { Logger, Platform } from './types.ts';
-import { PLATFORM_HOSTS } from './urls.ts';
 
 /** Minimal subset of tls.TLSSocket used here, so tests can drive IMAP over a fake socket. */
 export interface ImapSocketLike {
@@ -79,13 +78,7 @@ const NON_SALE_SUBJECT =
 const AMBIGUOUS_SUBJECT = /\b(price drop|watching|relisted|draft)\b/i;
 
 /** Wording only a seller's sale email uses; it outweighs an ambiguous word from the item title. */
-const EXPLICIT_SALE_SUBJECT = /\b(you made a sale|you sold|time to ship|ready to ship|please ship|ship your item)\b|^\s*sold[:!]/i;
-
-const EBAY_SALE_SUBJECT =
-  /\b(you made a sale|item sold|has sold|you sold|order confirmed|new order|buyer paid|time to ship|ready to ship|sale confirmed|congrats[^.\n]*sold)\b|^\s*sold[:!]/i;
-
-const MERCARI_SALE_SUBJECT =
-  /\b(you made a sale|you sold|item sold|has sold|order confirmed|new order|time to ship|please ship|ship your item|sale confirmed|congrats[^.\n]*sold)\b|\bsold!|^\s*sold:/i;
+const EXPLICIT_SALE_SUBJECT = /\b(you made a sale|you sold|time to ship|ready to ship|please ship|ship your item|ship your order)\b|^\s*sold[:!]/i;
 
 /** Quotes an IMAP string literal safely. Rejects control characters that could split commands. */
 export function imapString(value: string): string {
@@ -158,32 +151,33 @@ function senderDomain(from: string): string {
   return (bare ?? '').replace(/[>.,;]+$/, '').toLowerCase();
 }
 
-const SALE_SUBJECT: Record<Platform, RegExp> = { ebay: EBAY_SALE_SUBJECT, mercari: MERCARI_SALE_SUBJECT };
-
 /**
- * Decides whether an incoming email looks like an eBay or Mercari sale notification.
+ * Decides whether an incoming email looks like a sale notification from any supported marketplace.
  *
- * In a dedicated label, the user's Gmail filter already chose these emails, so any email from
- * eBay/Mercari triggers that site: a missed sale costs far more than one extra sale check, and the
- * check itself confirms the sale on the site before anything is delisted. Subjects are not screened
- * there, because listing titles can contain any word. Forwarded sold emails mentioning the site in
- * the subject also match.
+ * In a dedicated label, the user's Gmail filter already chose these emails, so any email from a
+ * registered marketplace triggers that site: a missed sale costs far more than one extra sale check,
+ * and the check itself confirms the sale on the site before anything is delisted. Subjects are not
+ * screened there, because listing titles can contain any word. Forwarded sold emails mentioning the
+ * site in the subject also match.
  *
  * In `INBOX`, the sender domain and sold wording are both required, and non-sale wording vetoes.
  */
 export function classifySaleEmail(headers: { from: string; subject: string }, mailbox: string): Platform | null {
   const domain = senderDomain(headers.from);
   const subject = headers.subject;
-  const sender = PLATFORMS.find((platform) => PLATFORM_HOSTS[platform].test(domain));
+  const sender = ALL_PLATFORMS.find((platform) => matchesEmailSender(platform, domain));
   const dedicatedLabel = mailbox.trim().toLowerCase() !== 'inbox';
 
   if (dedicatedLabel) {
     if (sender) return sender;
-    if (/\bebay\b/i.test(subject) && EBAY_SALE_SUBJECT.test(subject)) return 'ebay';
-    if (/\bmercari\b/i.test(subject) && MERCARI_SALE_SUBJECT.test(subject)) return 'mercari';
+    for (const platform of ALL_PLATFORMS) {
+      if (matchesEmailSubjectName(platform, subject) && getPlatform(platform).email.saleSubject.test(subject)) {
+        return platform;
+      }
+    }
     return null;
   }
-  if (!sender || !SALE_SUBJECT[sender].test(subject) || NON_SALE_SUBJECT.test(subject)) return null;
+  if (!sender || !getPlatform(sender).email.saleSubject.test(subject) || NON_SALE_SUBJECT.test(subject)) return null;
   if (AMBIGUOUS_SUBJECT.test(subject) && !EXPLICIT_SALE_SUBJECT.test(subject)) return null;
   return sender;
 }

@@ -18,7 +18,7 @@ test('matches by item ID, from the field or from the link', () => {
 
 test('matches by normalized URL when there is no ID in it', () => {
   const listing = titled('one', 'Thing');
-  listing.platforms.ebay.url = 'https://www.ebay.com/p/abc/';
+  listing.platforms.ebay!.url = 'https://www.ebay.com/p/abc/';
   const match = matchSoldItem([listing], 'ebay', { title: 'x', url: 'https://ebay.com/p/abc?x=1' });
   assert.ok(match.kind === 'match' && match.via === 'url');
 });

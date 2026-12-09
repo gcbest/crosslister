@@ -45,7 +45,11 @@ export async function runPreflight(deps: PreflightDeps = {}): Promise<CheckResul
   const results: CheckResult[] = [];
   try {
     config = loadConfig(deps.env);
-    results.push({ name: 'Config', status: 'pass', detail: `channel ${config.slackChannelId}, publish mode ${config.publishMode}` });
+    results.push({
+      name: 'Config',
+      status: 'pass',
+      detail: `channel ${config.slackChannelId}, platforms ${config.platforms.join(', ')}, publish mode ${config.publishMode}`,
+    });
   } catch (error) {
     results.push({ name: 'Config', status: 'fail', detail: messageOf(error) });
   }

@@ -1,8 +1,16 @@
 import { escapeSlack, formatPrice, listingTitle } from './messages.ts';
 import { matchSoldItem, saleKey } from './matching.ts';
+import {
+  ALL_PLATFORMS,
+  DEFAULT_PLATFORMS,
+  formatPlatformList,
+  listingPlatforms,
+  otherPlatforms,
+  PLATFORM_NAMES,
+} from './platforms.ts';
 import type { JobQueue } from './queue.ts';
 import type { ListingStore } from './store.ts';
-import { otherPlatform, PLATFORM_NAMES, PLATFORMS, priceForPlatform } from './types.ts';
+import { priceForPlatform } from './types.ts';
 import type { BrowserAgent, DelistResult, Listing, Logger, Platform, Poster, SalesResult, SoldItem } from './types.ts';
 
 export interface SalesDeps {
@@ -11,6 +19,8 @@ export interface SalesDeps {
   browser: BrowserAgent;
   post: Poster;
   log: Logger;
+  /** Preferred platform order for checking and reporting. */
+  platforms?: readonly Platform[];
   /** Holds back automatic delisting. What the user asks for in a thread is always done. */
   dryRun: boolean;
 }
@@ -20,6 +30,7 @@ const MAX_DELIST_ATTEMPTS = 3;
 
 export class SalesMonitor {
   readonly #deps: SalesDeps;
+  readonly #platforms: readonly Platform[];
   readonly #delisting = new Set<string>();
   readonly #pendingPlatforms = new Set<Platform>();
   #checking = false;
@@ -27,6 +38,7 @@ export class SalesMonitor {
 
   constructor(deps: SalesDeps) {
     this.#deps = deps;
+    this.#platforms = deps.platforms ?? DEFAULT_PLATFORMS;
   }
 
   /** Background tick: skips if a check is still queued or running, or nothing is live. */
@@ -83,10 +95,15 @@ export class SalesMonitor {
     }
   }
 
+  #orderedPlatforms(): Platform[] {
+    return [...this.#platforms, ...ALL_PLATFORMS.filter((platform) => !this.#platforms.includes(platform))];
+  }
+
   #livePlatforms(only?: readonly Platform[]): Platform[] {
     const listings = this.#deps.store.all();
-    const candidates = only ? PLATFORMS.filter((platform) => only.includes(platform)) : PLATFORMS;
-    return candidates.filter((platform) => listings.some((listing) => listing.platforms[platform].status === 'published'));
+    const ordered = this.#orderedPlatforms();
+    const candidates = only ? ordered.filter((platform) => only.includes(platform)) : ordered;
+    return candidates.filter((platform) => listings.some((listing) => listing.platforms[platform]?.status === 'published'));
   }
 
   async #check(manual = false, only?: readonly Platform[]): Promise<{ lines: string[] }> {
@@ -131,7 +148,7 @@ export class SalesMonitor {
     if (match.kind === 'known') {
       // An exact match on a platform we delisted after selling elsewhere would be a double sale.
       const { listing, via } = match;
-      if (via !== 'title' && listing.soldOn === otherPlatform(platform) && listing.platforms[platform].status === 'delisted') {
+      if (via !== 'title' && listing.soldOn && listing.soldOn !== platform && listing.platforms[platform]?.status === 'delisted') {
         await this.#doubleSale(listing, platform);
       }
       return false;
@@ -146,15 +163,16 @@ export class SalesMonitor {
         await this.#askAboutSale(platform, item, key, [listing], `it was already sold on ${PLATFORM_NAMES[listing.soldOn]}`);
         return false;
       }
-      await store.update(listing.id, (current) => markPlatformSold(current, platform));
-      await this.#doubleSale(listing, platform);
+      const updated = await store.update(listing.id, (current) => markPlatformSold(current, platform));
+      await this.#doubleSale(updated, platform);
       return true;
     }
     if (dryRun) {
       // Counted as new only the first time, like a real sale would be.
+      const targets = otherPlatforms(platform, listingPlatforms(listing, this.#platforms));
       return this.#alert(
         `dryrun:${key}`,
-        `Dry run: "${listingTitle(listing)}" sold on ${name} (matched by ${via}). ${this.#wouldDelist(listing, [otherPlatform(platform)])}`,
+        `Dry run: "${listingTitle(listing)}" sold on ${name} (matched by ${via}). ${this.#wouldDelist(listing, targets)}`,
         listing.threadTs,
       );
     }
@@ -166,7 +184,7 @@ export class SalesMonitor {
 
   // ---- Manual commands -------------------------------------------------------------------------
 
-  /** `sold ebay` / `sold mercari` / `sold` (platform unknown: remove from both). */
+  /** `sold ebay` / `sold mercari` / `sold etsy` / `sold` (platform unknown: remove from every site). */
   async soldCommand(listing: Listing, platform?: Platform): Promise<void> {
     const { post } = this.#deps;
     if (listing.soldOn && platform && listing.soldOn !== platform) {
@@ -180,8 +198,22 @@ export class SalesMonitor {
     await this.#close(listing.id, 'sold');
   }
 
-  async delistCommand(listing: Listing): Promise<void> {
-    await this.#close(listing.id, 'delisted');
+  /** `delist` (every site) or `delist <platform>` (only that site). */
+  async delistCommand(listing: Listing, platform?: Platform): Promise<void> {
+    if (!platform) return this.#close(listing.id, 'delisted');
+    if (!listing.platforms[platform]) {
+      return this.#say(`${PLATFORM_NAMES[platform]} is not on this listing.`, listing.threadTs);
+    }
+    const updated = await this.#deps.store.update(listing.id, (current) => {
+      oweDelist(current, platform);
+      const state = current.platforms[platform];
+      if (state?.delist) state.delist = { status: 'pending', attempts: 0, manual: true };
+    });
+    if (mayBeOnSite(updated, platform)) await this.#warnUnsure(updated, [platform]);
+    else if (!updated.platforms[platform]?.delist) {
+      await this.#say(`Nothing to delist on ${PLATFORM_NAMES[platform]}.`, updated.threadTs);
+    }
+    await this.delistOwed(listing.id);
   }
 
   /** `retry` on a listing that still has to come down somewhere. */
@@ -195,9 +227,9 @@ export class SalesMonitor {
   /** The user wants these done now. */
   async #resetDelists(listingId: string): Promise<void> {
     await this.#deps.store.update(listingId, (current) => {
-      for (const platform of PLATFORMS) {
+      for (const platform of listingPlatforms(current, this.#platforms)) {
         const state = current.platforms[platform];
-        if (state.delist) state.delist = { status: 'pending', attempts: 0, manual: true };
+        if (state?.delist) state.delist = { status: 'pending', attempts: 0, manual: true };
       }
     });
   }
@@ -210,10 +242,12 @@ export class SalesMonitor {
       current.soldOn = platform;
       current.soldAt ??= new Date(Number.isFinite(sold) ? sold : Date.now()).toISOString();
       if (key && !current.saleKeys.includes(key)) current.saleKeys.push(key);
-      const state = current.platforms[platform];
+      const state = current.platforms[platform]!;
       if (item?.url) state.url ??= item.url;
       if (item?.platformItemId) state.platformItemId ??= item.platformItemId;
-      oweDelist(current, otherPlatform(platform));
+      for (const other of otherPlatforms(platform, listingPlatforms(current, this.#platforms))) {
+        oweDelist(current, other);
+      }
     });
   }
 
@@ -221,10 +255,11 @@ export class SalesMonitor {
     const listing = await this.#deps.store.update(listingId, (current) => {
       if (current.status !== 'sold') current.status = status;
       if (current.status === 'sold') current.soldAt ??= new Date().toISOString();
-      for (const platform of PLATFORMS) oweDelist(current, platform);
+      for (const platform of listingPlatforms(current, this.#platforms)) oweDelist(current, platform);
     });
-    const unsure = PLATFORMS.filter((platform) => mayBeOnSite(listing, platform));
-    if (!PLATFORMS.some((platform) => listing.platforms[platform].delist)) {
+    const tracked = listingPlatforms(listing, this.#platforms);
+    const unsure = tracked.filter((platform) => mayBeOnSite(listing, platform));
+    if (!tracked.some((platform) => listing.platforms[platform]?.delist)) {
       await this.#say(`Marked ${listing.status}. Nothing left to delist.`, listing.threadTs);
     }
     await this.#warnUnsure(listing, unsure);
@@ -234,12 +269,13 @@ export class SalesMonitor {
   async #afterSale(listingId: string, platform: Platform): Promise<void> {
     const listing = this.#deps.store.get(listingId);
     if (!listing) return;
-    const target = otherPlatform(platform);
-    const name = PLATFORM_NAMES[target];
-    const state = listing.platforms[target];
-    if (mayBeOnSite(listing, target)) await this.#warnUnsure(listing, [target]);
-    else if (!state.delist && state.status !== 'publishing') {
-      await this.#say(`Marked sold on ${PLATFORM_NAMES[platform]}. Nothing to delist on ${name}.`, listing.threadTs);
+    const others = otherPlatforms(platform, listingPlatforms(listing, this.#platforms));
+    const unsure = others.filter((other) => mayBeOnSite(listing, other));
+    await this.#warnUnsure(listing, unsure);
+    const hasWork = others.some((other) => Boolean(listing.platforms[other]?.delist) || listing.platforms[other]?.status === 'publishing');
+    if (!hasWork && unsure.length === 0) {
+      const where = others.length > 0 ? ` on ${formatPlatformList(others, 'or')}` : '';
+      await this.#say(`Marked sold on ${PLATFORM_NAMES[platform]}. Nothing to delist${where}.`, listing.threadTs);
     }
     await this.delistOwed(listingId);
   }
@@ -247,17 +283,18 @@ export class SalesMonitor {
   /** A platform that failed or needed a human may still hold a listing nobody recorded. */
   async #warnUnsure(listing: Listing, platforms: Platform[]): Promise<void> {
     if (platforms.length === 0) return;
-    const names = platforms.map((platform) => PLATFORM_NAMES[platform]).join(' and ');
     await this.#say(
-      `<@${escapeSlack(listing.userId)}> I never confirmed the ${names} listing, so please check there and take it down yourself if it exists.`,
+      `<@${escapeSlack(listing.userId)}> I never confirmed the ${formatPlatformList(platforms)} listing, so please check there and take it down yourself if it exists.`,
       listing.threadTs,
     );
   }
 
   /** Runs every delist this listing still owes, through the shared browser queue. */
   async delistOwed(listingId: string): Promise<void> {
-    for (const platform of PLATFORMS) {
-      if (this.#deps.store.get(listingId)?.platforms[platform].delist?.status === 'pending') {
+    const current = this.#deps.store.get(listingId);
+    if (!current) return;
+    for (const platform of listingPlatforms(current, this.#platforms)) {
+      if (this.#deps.store.get(listingId)?.platforms[platform]?.delist?.status === 'pending') {
         await this.#delist(listingId, platform);
       }
     }
@@ -267,7 +304,7 @@ export class SalesMonitor {
     const { store, queue, browser, log, dryRun } = this.#deps;
     const lock = `${listingId}:${platform}`;
     if (this.#delisting.has(lock)) return;
-    if (dryRun && !store.get(listingId)?.platforms[platform].delist?.manual) {
+    if (dryRun && !store.get(listingId)?.platforms[platform]?.delist?.manual) {
       const listing = store.get(listingId);
       // Said once: the same owed delist can come up again later.
       if (listing) {
@@ -323,12 +360,12 @@ export class SalesMonitor {
     this.#retrying = true;
     try {
       const { store, dryRun } = this.#deps;
-      for (const { id } of store.all()) {
-        for (const platform of PLATFORMS) {
-          const delist = store.get(id)?.platforms[platform].delist; // fresh: an earlier delist may have changed it
+      for (const listing of store.all()) {
+        for (const platform of listingPlatforms(listing, this.#platforms)) {
+          const delist = store.get(listing.id)?.platforms[platform]?.delist; // fresh: an earlier delist may have changed it
           if (!delist || delist.status === 'needs_human' || delist.attempts >= MAX_DELIST_ATTEMPTS) continue;
           if (dryRun && !(delist.manual && delist.status === 'pending')) continue;
-          await this.#delist(id, platform);
+          await this.#delist(listing.id, platform);
         }
       }
     } finally {
@@ -351,11 +388,13 @@ export class SalesMonitor {
   }
 
   async #doubleSale(listing: Listing, platform: Platform): Promise<void> {
-    await this.#alert(
-      `double:${listing.id}`,
-      `<@${escapeSlack(listing.userId)}> "${listingTitle(listing)}" looks sold on BOTH sites (also on ${PLATFORM_NAMES[platform]}). Please cancel one order.`,
-      listing.threadTs,
-    );
+    const tracked = listingPlatforms(listing, this.#platforms);
+    const soldSites = tracked.filter((p) => p === platform || p === listing.soldOn || listing.platforms[p]?.status === 'sold');
+    const message =
+      tracked.length <= 2
+        ? `<@${escapeSlack(listing.userId)}> "${listingTitle(listing)}" looks sold on BOTH sites (also on ${PLATFORM_NAMES[platform]}). Please cancel one order.`
+        : `<@${escapeSlack(listing.userId)}> "${listingTitle(listing)}" looks sold on MULTIPLE sites (${formatPlatformList(soldSites)}). Please cancel the extra order(s).`;
+    await this.#alert(`double:${listing.id}:${platform}`, message, listing.threadTs);
   }
 
   /**
@@ -384,40 +423,44 @@ export class SalesMonitor {
   }
 
   #wouldDelist(listing: Listing, targets: Platform[]): string {
-    const names = targets.filter((platform) => isOnSite(listing, platform)).map((platform) => PLATFORM_NAMES[platform]);
-    const text = names.length > 0 ? `Would delist it on ${names.join(' and ')}.` : 'Nothing to delist.';
+    const active = targets.filter((platform) => isOnSite(listing, platform));
+    const text = active.length > 0 ? `Would delist it on ${formatPlatformList(active)}.` : 'Nothing to delist.';
     this.#deps.log(`dry run ${listing.id}: ${text}`);
     return text;
   }
 }
 
 function isOnSite(listing: Listing, platform: Platform): boolean {
-  const { status } = listing.platforms[platform];
+  const status = listing.platforms[platform]?.status;
   return status === 'published' || status === 'draft';
 }
 
 function mayBeOnSite(listing: Listing, platform: Platform): boolean {
-  const { status, attempts, delist } = listing.platforms[platform];
-  return !delist && attempts > 0 && (status === 'needs_human' || status === 'error');
+  const state = listing.platforms[platform];
+  if (!state) return false;
+  return !state.delist && state.attempts > 0 && (state.status === 'needs_human' || state.status === 'error');
 }
 
 /** A failed "go live" keeps its saved draft's URL, so it can still be taken down. */
 function oweDelist(listing: Listing, platform: Platform): void {
   const state = listing.platforms[platform];
+  if (!state) return;
   const hasUrl = Boolean(state.url) && (state.status === 'needs_human' || state.status === 'error');
   if (isOnSite(listing, platform) || hasUrl) state.delist ??= { status: 'pending', attempts: 0 };
 }
 
 function markPlatformSold(listing: Listing, platform: Platform): void {
-  const state = listing.platforms[platform];
+  const now = new Date().toISOString();
+  const state = listing.platforms[platform] ?? (listing.platforms[platform] = { status: 'pending', attempts: 0, updatedAt: now });
   state.status = 'sold';
-  state.updatedAt = new Date().toISOString();
+  state.updatedAt = now;
   delete state.delist;
   delete state.update;
 }
 
 function applyDelist(listing: Listing, platform: Platform, result: DelistResult): void {
   const state = listing.platforms[platform];
+  if (!state) return;
   if (result.status === 'sold') {
     markPlatformSold(listing, platform);
     listing.soldOn ??= platform;
@@ -429,6 +472,8 @@ function applyDelist(listing: Listing, platform: Platform, result: DelistResult)
     delete state.delist;
     delete state.update;
     if (!listing.delistedFrom.includes(platform)) listing.delistedFrom.push(platform);
+    const stillActive = listingPlatforms(listing).some((p) => ['published', 'draft', 'sold'].includes(listing.platforms[p]!.status));
+    if (!stillActive && listing.status === 'listed') listing.status = 'delisted';
   } else {
     state.delist = { ...state.delist, status: result.status, attempts: (state.delist?.attempts ?? 0) + 1, detail: result.detail };
   }

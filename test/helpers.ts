@@ -133,7 +133,12 @@ export class FakeBrowser implements BrowserAgent {
   maxConcurrent = 0;
   onPublish: (listing: Listing, on: Platform, mode: PublishMode) => PublishResult | Promise<PublishResult> = (_l, on, mode) => ({
     status: mode === 'live' ? 'published' : 'draft',
-    url: on === 'ebay' ? 'https://www.ebay.com/itm/111111111111' : 'https://www.mercari.com/us/item/m22222222222/',
+    url:
+      on === 'ebay'
+        ? 'https://www.ebay.com/itm/111111111111'
+        : on === 'mercari'
+          ? 'https://www.mercari.com/us/item/m22222222222/'
+          : 'https://www.etsy.com/listing/7777777777/patagonia-jacket',
   });
   onUpdate: (listing: Listing, on: Platform, newPhotos: string[]) => UpdateResult | Promise<UpdateResult> = () => ({ status: 'updated' });
   onSales: (on: Platform) => SalesResult | Promise<SalesResult> = () => ({ status: 'ok', items: [] });
@@ -172,11 +177,17 @@ export class FakeBrowser implements BrowserAgent {
 
 export const EBAY_LINK = 'https://www.ebay.com/itm/333333333333';
 export const MERCARI_LINK = 'https://www.mercari.com/us/item/m44444444444/';
+export const ETSY_LINK = 'https://www.etsy.com/listing/5555555555/patagonia-fleece-jacket';
 
 /** What the browser reads off a live listing. */
 export function importedListing(url: string, on: Platform, extra: Partial<ImportResult> = {}): ImportResult {
   const { flaws, ...draft } = DRAFT;
-  const host = on === 'ebay' ? 'https://i.ebayimg.com/images/g/abc' : 'https://u-mercari-images.mercdn.net/photos';
+  const host =
+    on === 'ebay'
+      ? 'https://i.ebayimg.com/images/g/abc'
+      : on === 'mercari'
+        ? 'https://u-mercari-images.mercdn.net/photos'
+        : 'https://i.etsystatic.com/12345678/r/il/abc';
   return {
     status: 'published',
     draft: { ...draft, flaws },

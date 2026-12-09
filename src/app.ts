@@ -11,8 +11,17 @@ import {
   plainText,
 } from './commands.ts';
 import type { LinkRequest, PriceChange, ThreadCommand } from './commands.ts';
-import { CHANNEL_HELP, draftMessage, escapeSlack, isOpen, listingStage, photoList, platformLines, statusMessage } from './messages.ts';
+import { channelHelp, draftMessage, escapeSlack, isOpen, listingStage, photoList, platformLines, statusMessage } from './messages.ts';
 import { nextPhotoIndex, savePhotos } from './photos.ts';
+import {
+  DEFAULT_PLATFORMS,
+  formatPlatformList,
+  getPlatform,
+  listingPlatforms,
+  managedPlatforms,
+  otherPlatforms,
+  PLATFORM_NAMES,
+} from './platforms.ts';
 import { Publisher } from './publisher.ts';
 import { fetchRemoteImage } from './remote-images.ts';
 import type { JobQueue } from './queue.ts';
@@ -22,7 +31,7 @@ import type { DownloadedImage, SlackMessage } from './slack-api.ts';
 import type { EventsApiPayload } from './slack-socket.ts';
 import { compareTs } from './store.ts';
 import type { ListingStore } from './store.ts';
-import { otherPlatform, PLATFORM_NAMES, PLATFORMS, priceForPlatform } from './types.ts';
+import { priceForPlatform } from './types.ts';
 import type {
   BrowserAgent,
   Draft,
@@ -50,6 +59,8 @@ export interface AppOptions {
   channelId: string;
   botUserId: string;
   allowedUserIds: string[];
+  /** Enabled marketplaces, in the order new listings are published to them. Defaults to eBay and Mercari. */
+  platforms?: readonly Platform[];
   publishMode: PublishMode;
   saleCheckIntervalMinutes: number;
   dryRun: boolean;
@@ -72,9 +83,6 @@ export interface AppDeps {
   images?: (url: string) => Promise<DownloadedImage>;
 }
 
-/** The most photos each site takes on one listing. */
-const MAX_PHOTOS: Record<Platform, number> = { ebay: 24, mercari: 12 };
-
 const MAX_REMEMBERED_EVENTS = 1000;
 const CATCH_UP_RETRY_MS = 60_000;
 const MAX_CATCH_UP_RETRY_MS = 30 * 60_000;
@@ -83,6 +91,7 @@ const GMAIL_ALERT = 'gmail:fatal';
 
 export class App {
   readonly #options: AppOptions;
+  readonly #platforms: readonly Platform[];
   readonly #deps: AppDeps;
   readonly #publisher: Publisher;
   readonly #sales: SalesMonitor;
@@ -102,10 +111,11 @@ export class App {
 
   constructor(options: AppOptions, deps: AppDeps) {
     this.#options = options;
+    this.#platforms = options.platforms && options.platforms.length > 0 ? [...options.platforms] : [...DEFAULT_PLATFORMS];
     this.#deps = deps;
     this.#images = deps.images ?? ((url) => fetchRemoteImage(url));
     const post = (text: string, threadTs?: string) => deps.slack.postMessage(options.channelId, text, threadTs);
-    const shared = { store: deps.store, queue: deps.queue, browser: deps.browser, post, log: deps.log };
+    const shared = { store: deps.store, queue: deps.queue, browser: deps.browser, post, log: deps.log, platforms: this.#platforms };
     this.#sales = new SalesMonitor({ ...shared, dryRun: options.dryRun });
     this.#publisher = new Publisher({ ...shared, delistOwed: (id) => this.#sales.delistOwed(id) });
   }
@@ -177,15 +187,18 @@ export class App {
   /** Cleans up after a crash or restart in the middle of something. */
   async recover(): Promise<void> {
     this.#catchUpFrom = this.#deps.store.lastSeenTs;
-    for (const { id, threadTs, status, platforms, importFrom, cancelRequested } of this.#deps.store.all()) {
-      const interrupted = PLATFORMS.filter((platform) => ['queued', 'publishing'].includes(platforms[platform].status));
-      const interruptedUpdates = PLATFORMS.filter((platform) =>
-        ['queued', 'updating'].includes(platforms[platform].update?.status ?? ''),
+    for (const entry of this.#deps.store.all()) {
+      const { id, threadTs, status, platforms, importFrom, cancelRequested } = entry;
+      const tracked = listingPlatforms(entry, this.#platforms);
+      const interrupted = tracked.filter((platform) => ['queued', 'publishing'].includes(platforms[platform]!.status));
+      const interruptedUpdates = tracked.filter((platform) =>
+        ['queued', 'updating'].includes(platforms[platform]!.update?.status ?? ''),
       );
       if (status !== 'drafting' && status !== 'publishing' && interrupted.length === 0 && interruptedUpdates.length === 0) continue;
       const listing = await this.#deps.store.update(id, (current) => {
         for (const platform of interrupted) {
           const state = current.platforms[platform];
+          if (!state) continue;
           if (state.status === 'publishing') {
             state.status = 'needs_human';
             state.detail = 'interrupted by a restart; check the site for a half-finished listing';
@@ -196,6 +209,7 @@ export class App {
         }
         for (const platform of interruptedUpdates) {
           const state = current.platforms[platform];
+          if (!state) continue;
           if (state.update?.status === 'updating') {
             state.update = {
               status: 'needs_human',
@@ -220,7 +234,9 @@ export class App {
           }
         } else if (current.status === 'drafting') current.status = 'error';
         if (current.status === 'publishing') {
-          const listed = PLATFORMS.some((platform) => ['published', 'draft'].includes(current.platforms[platform].status));
+          const listed = listingPlatforms(current, this.#platforms).some((platform) =>
+            ['published', 'draft'].includes(current.platforms[platform]!.status),
+          );
           current.status = listed ? 'listed' : 'review';
         }
       });
@@ -232,10 +248,10 @@ export class App {
         status === 'drafting' && importFrom
           ? `Importing the ${PLATFORM_NAMES[importFrom.platform]} listing was interrupted. Nothing was cross-listed.`
           : status === 'drafting'
-          ? 'Drafting was interrupted.'
-          : interruptedUpdates.length > 0 && status !== 'publishing' && interrupted.length === 0
-            ? `Updating was interrupted.\n${platformLines(listing)}`
-            : `Publishing was interrupted.\n${platformLines(listing)}`;
+            ? 'Drafting was interrupted.'
+            : interruptedUpdates.length > 0 && status !== 'publishing' && interrupted.length === 0
+              ? `Updating was interrupted.\n${platformLines(listing, this.#platforms)}`
+              : `Publishing was interrupted.\n${platformLines(listing, this.#platforms)}`;
       await this.#say(`${what}\nReply "retry" to continue.`, threadTs);
     }
   }
@@ -365,7 +381,6 @@ export class App {
 
   async #intake(ts: string, userId: string, text: string, files: SlackFileRef[]): Promise<void> {
     const now = new Date().toISOString();
-    const pending = (): PlatformState => ({ status: 'pending', attempts: 0, updatedAt: now });
     const listing: Listing = {
       id: `${now.slice(0, 10)}-${randomBytes(4).toString('hex')}`,
       channel: this.#options.channelId,
@@ -377,7 +392,7 @@ export class App {
       draft: null,
       status: 'drafting',
       mode: this.#options.publishMode,
-      platforms: { ebay: pending(), mercari: pending() },
+      platforms: initPlatforms(this.#platforms, now),
       delistedFrom: [],
       saleKeys: [],
       createdAt: now,
@@ -414,7 +429,7 @@ export class App {
         current.status = 'review';
       });
       if (updated.status !== 'review') return;
-      await this.#say(draftMessage(draft, this.#options.publishMode), listing.threadTs);
+      await this.#say(draftMessage(draft, this.#options.publishMode, 'Draft', undefined, this.#platforms), listing.threadTs);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       log(`draft ${listing.id}: ${reason}`);
@@ -428,17 +443,25 @@ export class App {
 
   // ---- Cross-listing from a link ---------------------------------------------------------------
 
-  /** A link to a listing on one site: read it, then list it on the other site. */
+  /** A link to a listing on one site: read it, then list it on the other enabled (or named) site(s). */
   async #intakeLink(ts: string, userId: string, text: string, files: SlackFileRef[], request: LinkRequest): Promise<void> {
     const { store } = this.#deps;
     const { platform: source, url, platformItemId } = request.link;
-    const target = otherPlatform(source);
     if (request.otherLinks > 0) {
       await store.advanceLastSeenTs(ts);
       return this.#say('That message has more than one listing link. Post one link per message, and I will cross-list each.', ts);
     }
+    const targets = request.targets?.length
+      ? request.targets.filter((platform) => platform !== source)
+      : otherPlatforms(source, this.#platforms);
+    if (targets.length === 0) {
+      await store.advanceLastSeenTs(ts);
+      return this.#say(
+        `No other platform is enabled to cross-list from ${PLATFORM_NAMES[source]} (enabled: ${formatPlatformList(this.#platforms)}).`,
+        ts,
+      );
+    }
     const now = new Date().toISOString();
-    const pending = (): PlatformState => ({ status: 'pending', attempts: 0, updatedAt: now });
     const importFrom: ImportState = { platform: source, url, platformItemId, status: 'queued', attempts: 0 };
     if (request.review) importFrom.review = true;
     const listing: Listing = {
@@ -453,7 +476,7 @@ export class App {
       status: 'drafting',
       mode: request.mode ?? this.#options.publishMode,
       importFrom,
-      platforms: { ebay: pending(), mercari: pending() },
+      platforms: initPlatforms([source, ...targets], now),
       delistedFrom: [],
       saleKeys: [],
       createdAt: now,
@@ -466,11 +489,12 @@ export class App {
       if (!outcome.existing) return; // this message is already tracked (redelivered after a restart)
       const title = outcome.existing.draft ? ` (*${escapeSlack(outcome.existing.draft.title)}*)` : '';
       return this.#say(
-        `Already tracking this ${PLATFORM_NAMES[source]} item${title}, so I did not add it again. Reply in its thread instead.\n${platformLines(outcome.existing)}`,
+        `Already tracking this ${PLATFORM_NAMES[source]} item${title}, so I did not add it again. Reply in its thread instead.\n${platformLines(outcome.existing, this.#platforms)}`,
         ts,
       );
     }
-    const how = request.review ? `then show it to you before cross-listing to ${PLATFORM_NAMES[target]}` : `then ${modePhrase(listing.mode)} on ${PLATFORM_NAMES[target]}`;
+    const targetNames = formatPlatformList(targets);
+    const how = request.review ? `then show it to you before cross-listing to ${targetNames}` : `then ${modePhrase(listing.mode)} on ${targetNames}`;
     const extra = files.length > 0 ? ` Your ${files.length} attached photo${files.length === 1 ? '' : 's'} will be added after its photos.` : '';
     await this.#say(`Reading your ${PLATFORM_NAMES[source]} listing, ${how}.${extra}`, ts);
     await this.#import(listing.id);
@@ -524,7 +548,7 @@ export class App {
     if (!listing?.importFrom) return;
     const say = (message: string) => this.#say(message, listing.threadTs);
     const source = listing.importFrom.platform;
-    const target = otherPlatform(source);
+    const targets = managedPlatforms(listing, this.#platforms);
     const sourceName = PLATFORM_NAMES[source];
 
     if (listing.cancelRequested) {
@@ -549,14 +573,24 @@ export class App {
       return say(`That ${sourceName} listing ${why}, so nothing was cross-listed.`);
     }
     if (!result.draft) return this.#importFailed(listingId, { status: 'error', detail: 'The listing could not be read' });
+    if (targets.length === 0) {
+      return this.#importFailed(listingId, { status: 'error', detail: 'No target platforms to cross-list to' });
+    }
 
-    // Photos: the listing's own, then any attached to the Slack message, up to what the target site takes.
+    // Photos: the listing's own, then any attached to the Slack message, up to the largest target photo limit.
     const directory = path.join(this.#options.dataDir, 'photos', listing.id);
     await rm(directory, { recursive: true, force: true });
-    const max = MAX_PHOTOS[target];
+    const max = Math.max(...targets.map((platform) => getPlatform(platform).maxPhotos));
+    const singleTarget = targets.length === 1 ? targets[0] : undefined;
     const notes: string[] = [];
     const sourceUrls = result.photoUrls ?? [];
-    if (sourceUrls.length > max) notes.push(`${PLATFORM_NAMES[target]} takes at most ${max} photos, so I used the first ${max}.`);
+    if (sourceUrls.length > max) {
+      notes.push(
+        singleTarget
+          ? `${PLATFORM_NAMES[singleTarget]} takes at most ${max} photos, so I used the first ${max}.`
+          : `I used the first ${max} photos (the most any target site takes).`,
+      );
+    }
     const imported = await savePhotos(
       sourceUrls.slice(0, max).map((url, index) => ({ name: `${source}-${index + 1}`, url })),
       directory,
@@ -574,10 +608,24 @@ export class App {
     const room = max - photos.length;
     if (listing.files.length > 0) {
       const files = listing.files.slice(0, Math.max(0, room));
-      if (files.length < listing.files.length) notes.push(`Left out ${listing.files.length - files.length} attached photo(s): ${PLATFORM_NAMES[target]} takes at most ${max}.`);
+      if (files.length < listing.files.length) {
+        notes.push(
+          singleTarget
+            ? `Left out ${listing.files.length - files.length} attached photo(s): ${PLATFORM_NAMES[singleTarget]} takes at most ${max}.`
+            : `Left out ${listing.files.length - files.length} attached photo(s): target sites take at most ${max}.`,
+        );
+      }
       const attached = await savePhotos(files, directory, (url) => slack.downloadImage(url), log, nextPhotoIndex(photos));
       failures.push(...attached.failures);
       photos = [...photos, ...attached.photos];
+    }
+    if (targets.length > 1) {
+      for (const target of targets) {
+        const limit = getPlatform(target).maxPhotos;
+        if (photos.length > limit) {
+          notes.push(`${PLATFORM_NAMES[target]} takes at most ${limit} photos, so it will use the first ${limit}.`);
+        }
+      }
     }
     if (failures.length > 0) notes.push(`Skipped ${failures.length} photo(s):\n${failures.join('\n')}`);
 
@@ -650,18 +698,18 @@ export class App {
       return;
     }
 
-    const targetName = PLATFORM_NAMES[target];
-    const sourceLine = `${sourceName}: ${sourceStatus === 'published' ? 'live' : 'draft'} ${updated.platforms[source].url ?? ''}`; // draftMessage escapes it
+    const targetNames = formatPlatformList(targets);
+    const sourceLine = `${sourceName}: ${sourceStatus === 'published' ? 'live' : 'draft'} ${updated.platforms[source]?.url ?? ''}`; // draftMessage escapes it
     const footer = auto
-      ? `${sourceLine}\n${capitalize(modePhrase(updated.mode))} on ${targetName} now.`
-      : `${sourceLine}\nReply "go" to ${modePhrase(updated.mode)} on ${targetName}, or "go live" / "go draft". Edit first if you like (e.g. "price 40"). Edits apply to the ${targetName} copy; "update ${source}" pushes them to ${sourceName} too.`;
+      ? `${sourceLine}\n${capitalize(modePhrase(updated.mode))} on ${targetNames} now.`
+      : `${sourceLine}\nReply "go" to ${modePhrase(updated.mode)} on ${targetNames}, or "go live" / "go draft". Edit first if you like (e.g. "price 40"). Edits apply to the ${targetNames} ${targets.length === 1 ? 'copy' : 'copies'}; "update ${source}" pushes them to ${sourceName} too.`;
     const head = [
       `Imported ${photos.length} photo${photos.length === 1 ? '' : 's'}.`,
       ...notes.map(escapeSlack),
       ...(problems.length > 0 ? [escapeSlack(problems.join('\n'))] : []),
     ].join('\n');
-    await say(`${head}\n\n${draftMessage(draft, updated.mode, `Imported from ${sourceName}`, footer)}`);
-    if (auto) await this.#publish(updated, updated.mode, false, [target]);
+    await say(`${head}\n\n${draftMessage(draft, updated.mode, `Imported from ${sourceName}`, footer, this.#platforms)}`);
+    if (auto) await this.#publish(updated, updated.mode, false, targets);
   }
 
   /** Keeps the listing so "retry" can read it again. Nothing was changed on any site. */
@@ -690,9 +738,9 @@ export class App {
       case 'check_sales':
         return this.#sales.checkNow();
       case 'status':
-        return this.#say(statusMessage(this.#deps.store.all(), this.#deps.queue.size));
+        return this.#say(statusMessage(this.#deps.store.all(), this.#deps.queue.size, undefined, this.#platforms));
       case 'help':
-        return this.#say(CHANNEL_HELP);
+        return this.#say(channelHelp(this.#platforms));
     }
   }
 
@@ -704,12 +752,12 @@ export class App {
 
     switch (command.kind) {
       case 'help':
-        return say(CHANNEL_HELP);
+        return say(channelHelp(this.#platforms));
       case 'check_sales':
         this.#run('sale check', () => this.#sales.checkNow());
         return;
       case 'status':
-        return say(`${listingStage(listing)}\n${platformLines(listing)}`);
+        return say(`${listingStage(listing)}\n${platformLines(listing, this.#platforms)}`);
       case 'cancel':
         return this.#cancel(listing);
       case 'retry':
@@ -725,7 +773,7 @@ export class App {
         if (listing.status === 'publishing') return say('Still publishing. Try again when that has finished.');
         if (isUpdating(listing)) return say('Still updating. Try again when that has finished.');
         this.#run(command.kind, () =>
-          command.kind === 'sold' ? this.#sales.soldCommand(listing, command.platform) : this.#sales.delistCommand(listing),
+          command.kind === 'sold' ? this.#sales.soldCommand(listing, command.platform) : this.#sales.delistCommand(listing, command.platform),
         );
         return;
       case 'edit':
@@ -736,8 +784,8 @@ export class App {
   async #cancel(listing: Listing): Promise<void> {
     let reply = 'Cancelled.';
     await this.#deps.store.update(listing.id, (current) => {
-      const managed = current.importFrom ? [otherPlatform(current.importFrom.platform)] : PLATFORMS;
-      const states = managed.map((platform) => current.platforms[platform].status);
+      const managed = managedPlatforms(current, this.#platforms);
+      const states = managed.map((platform) => current.platforms[platform]!.status);
       if (states.some((status) => ['published', 'draft'].includes(status))) {
         reply = 'Already on a site. Reply "delist" to take it down.';
       } else if (current.status === 'sold' || current.status === 'delisted' || current.status === 'cancelled') {
@@ -755,7 +803,7 @@ export class App {
         current.status = 'cancelled';
         if (current.importFrom?.status === 'done') {
           const source = PLATFORM_NAMES[current.importFrom.platform];
-          const target = PLATFORM_NAMES[otherPlatform(current.importFrom.platform)];
+          const target = formatPlatformList(managed, 'or');
           reply = `Cancelled. Your ${source} listing was left alone, and nothing was listed on ${target}.`;
         }
       }
@@ -768,12 +816,13 @@ export class App {
     if (listing.status === 'drafting') return this.#say(listing.importFrom ? 'Still importing. One moment.' : 'Still drafting. One moment.', listing.threadTs);
     if (listing.status === 'publishing') return this.#say('Already publishing.', listing.threadTs);
     if (isUpdating(listing)) return this.#say('Already updating.', listing.threadTs);
-    if (PLATFORMS.some((platform) => listing.platforms[platform].delist)) {
+    const tracked = listingPlatforms(listing, this.#platforms);
+    if (tracked.some((platform) => listing.platforms[platform]?.delist)) {
       await this.#say('Trying to delist again.', listing.threadTs);
       this.#run('retry delist', () => this.#sales.retryDelists(listing.id));
       return;
     }
-    if (PLATFORMS.some((platform) => listing.platforms[platform].update)) {
+    if (tracked.some((platform) => listing.platforms[platform]?.update)) {
       await this.#update(listing, undefined, true);
       return;
     }
@@ -800,43 +849,49 @@ export class App {
       this.#run('retry draft', () => this.#draft(updated));
       return;
     }
-    if (PLATFORMS.every((platform) => listing.platforms[platform].attempts === 0 && !listing.platforms[platform].detail)) {
+    if (tracked.every((platform) => listing.platforms[platform]!.attempts === 0 && !listing.platforms[platform]!.detail)) {
       return this.#say('Nothing has been tried yet. Reply "go" to list it.', listing.threadTs);
     }
-    const only = listing.importFrom ? [otherPlatform(listing.importFrom.platform)] : undefined;
+    const only = listing.importFrom ? managedPlatforms(listing, this.#platforms) : undefined;
     await this.#publish(listing, listing.mode, true, only);
   }
 
   /** The user published a draft by hand: start watching it for sales. */
   async #markLive(listing: Listing, command: Extract<ThreadCommand, { kind: 'live' }>): Promise<void> {
     const url = command.platform ? platformUrl(command.platform, command.url) : undefined;
-    if (command.url && !url) return this.#say('That link is not an eBay or Mercari listing.', listing.threadTs);
-    let changed: string[] = [];
+    if (command.url && !url) return this.#say('That link is not a supported marketplace listing.', listing.threadTs);
+    let changed: Platform[] = [];
+    const now = new Date().toISOString();
     const updated = await this.#deps.store.update(listing.id, (current) => {
       changed = [];
       if (current.status !== 'listed' && current.status !== 'review') return;
-      for (const platform of PLATFORMS) {
-        if (command.platform && platform !== command.platform) continue;
-        const state = current.platforms[platform];
+      const candidates = command.platform ? [command.platform] : listingPlatforms(current, this.#platforms);
+      for (const platform of candidates) {
+        let state = current.platforms[platform];
+        if (!state) {
+          if (!command.platform) continue;
+          state = { status: 'pending', attempts: 0, updatedAt: now };
+          current.platforms[platform] = state;
+        }
         // Naming a platform also covers one that failed and was finished by hand.
         const allowed = command.platform ? !['sold', 'delisted'].includes(state.status) : state.status === 'draft';
         if (!allowed) continue;
         state.status = 'published';
         state.detail = undefined;
-        state.publishedAt ??= new Date().toISOString();
-        state.uploadedPhotoCount ??= current.photos.length;
+        state.publishedAt ??= now;
+        state.uploadedPhotoCount ??= Math.min(current.photos.length, getPlatform(platform).maxPhotos);
         if (url) {
           state.url = url;
           state.platformItemId = itemIdFromUrl(platform, url);
         } else if (!itemIdFromUrl(platform, state.url)) {
           state.platformItemId = undefined; // a draft's ID is not the listing's ID
         }
-        changed.push(PLATFORM_NAMES[platform]);
+        changed.push(platform);
       }
       if (changed.length > 0) current.status = 'listed';
     });
     if (changed.length === 0) return this.#say('Nothing to mark live here.', listing.threadTs);
-    await this.#say(`Watching ${changed.join(' and ')} for a sale.\n${platformLines(updated)}`, listing.threadTs);
+    await this.#say(`Watching ${formatPlatformList(changed)} for a sale.\n${platformLines(updated, this.#platforms)}`, listing.threadTs);
   }
 
   async #edit(listing: Listing, command: Extract<ThreadCommand, { kind: 'edit' }>, files: SlackFileRef[] = []): Promise<void> {
@@ -883,9 +938,10 @@ export class App {
       return say('There is no draft yet. Reply "retry" to try again.');
     }
 
-    const onSite = PLATFORMS.filter((platform) => ['published', 'draft'].includes(currentListing.platforms[platform].status));
-    const unfinished = PLATFORMS.some((platform) =>
-      ['pending', 'needs_human', 'error'].includes(currentListing.platforms[platform].status),
+    const tracked = listingPlatforms(currentListing, this.#platforms);
+    const onSite = tracked.filter((platform) => ['published', 'draft'].includes(currentListing.platforms[platform]!.status));
+    const unfinished = tracked.some((platform) =>
+      ['pending', 'needs_human', 'error'].includes(currentListing.platforms[platform]!.status),
     );
     // Plain chat under a finished listing is ignored; AI edits there need photos or "update ...".
     const wantsAiEdit = command.freeform !== '' && (unfinished || addedPhotos.length > 0 || Boolean(command.update));
@@ -910,7 +966,10 @@ export class App {
           if (!saved || same) return;
           if (current.files.length === before.length) current.files = arrange(current.files);
           current.photos = after;
-          for (const platform of onSite) current.platforms[platform].photosDirty = true;
+          for (const platform of onSite) {
+            const state = current.platforms[platform];
+            if (state) state.photosDirty = true;
+          }
         });
         if (!saved) return;
         addedPhotos = addedPhotos.filter((photo) => after.includes(photo));
@@ -947,13 +1006,14 @@ export class App {
       if (!saved) return;
     }
 
-    const onSiteNames = onSite.map((platform) => PLATFORM_NAMES[platform]).join(' and ');
+    const onSiteNames = formatPlatformList(onSite);
+    const updateExamples = onSite.map((platform) => `"update ${platform}"`).join(' / ');
     const footer =
       onSite.length === 0
         ? undefined
         : unfinished
           ? `Reply "update" to push changes to ${onSiteNames}, or "go" / "retry" for the rest.`
-          : `Reply "update" to push these changes to ${onSiteNames} (or "update ebay" / "update mercari").`;
+          : `Reply "update" to push these changes to ${onSiteNames}${onSite.length > 1 ? ` (or ${updateExamples})` : ''}.`;
     const photoPrefix = [
       addedPhotos.length > 0
         ? `Added ${addedPhotos.length} photo${addedPhotos.length === 1 ? '' : 's'} (total ${currentListing.photos.length}).`
@@ -965,23 +1025,27 @@ export class App {
 
     if (problems.length > 0) {
       const head = photoPrefix ? `${photoPrefix}\n` : '';
-      return say(`${head}${escapeSlack(problems.join('\n'))}\n\n${draftMessage(draft, this.#options.publishMode, 'Draft', footer)}`);
+      return say(`${head}${escapeSlack(problems.join('\n'))}\n\n${draftMessage(draft, this.#options.publishMode, 'Draft', footer, this.#platforms)}`);
     }
     if (command.update && !wantsAiEdit) {
       if (photoPrefix) await say(photoPrefix);
-      if (onSite.length === 0) return say('Nothing is on eBay or Mercari yet. Reply "go" to list it.');
+      if (onSite.length === 0) return say(`Nothing is on ${formatPlatformList(this.#platforms, 'or')} yet. Reply "go" to list it.`);
       return this.#update(currentListing, command.update.platform);
     }
     if (command.go && !wantsAiEdit) {
       if (photoPrefix) await say(photoPrefix);
       const mode = command.go.mode ?? (currentListing.importFrom ? currentListing.mode : this.#options.publishMode);
-      const only = currentListing.importFrom ? [otherPlatform(currentListing.importFrom.platform)] : undefined;
+      const only = command.go.platform
+        ? [command.go.platform]
+        : currentListing.importFrom
+          ? managedPlatforms(currentListing, this.#platforms)
+          : undefined;
       return this.#publish(currentListing, mode, false, only);
     }
     // An AI-made change is always shown before anything is published or pushed.
     if (editing) {
       const prefix = photoPrefix ? `${photoPrefix}\n\n` : '';
-      return say(`${prefix}${draftMessage(draft, this.#options.publishMode, 'Updated draft', footer)}`);
+      return say(`${prefix}${draftMessage(draft, this.#options.publishMode, 'Updated draft', footer, this.#platforms)}`);
     }
     if (photosChanged) {
       const next = onSite.length > 0 ? `Reply "update" to sync the photos on ${onSiteNames}.` : 'These will be used when you reply "go".';
@@ -997,7 +1061,7 @@ export class App {
 
   async #publish(listing: Listing, mode: PublishMode, retry = false, only?: Platform[]): Promise<void> {
     const platforms = await this.#publisher.claim(listing.id, mode, retry, only);
-    if (platforms.length === 0) return this.#say(`Nothing left to publish.\n${platformLines(listing)}`, listing.threadTs);
+    if (platforms.length === 0) return this.#say(`Nothing left to publish.\n${platformLines(listing, this.#platforms)}`, listing.threadTs);
     const names = platforms.map((platform) => PLATFORM_NAMES[platform]).join(', then ');
     const verb = mode === 'live' ? 'Publishing live on' : 'Saving drafts on';
     await this.#say(`${verb} ${names}. This takes a few minutes.`, listing.threadTs);
@@ -1008,7 +1072,7 @@ export class App {
     const platforms = await this.#publisher.claimUpdate(listing.id, target, retryOnly);
     if (platforms.length === 0) {
       const where = target ? ` on ${PLATFORM_NAMES[target]}` : '';
-      return this.#say(`Nothing to update${where}.\n${platformLines(listing)}`, listing.threadTs);
+      return this.#say(`Nothing to update${where}.\n${platformLines(listing, this.#platforms)}`, listing.threadTs);
     }
     const names = platforms.map((platform) => PLATFORM_NAMES[platform]).join(', then ');
     await this.#say(`Updating on ${names}. This takes a few minutes.`, listing.threadTs);
@@ -1052,6 +1116,12 @@ export class App {
   }
 }
 
+function initPlatforms(platforms: readonly Platform[], now: string): Partial<Record<Platform, PlatformState>> {
+  const map: Partial<Record<Platform, PlatformState>> = {};
+  for (const platform of platforms) map[platform] = { status: 'pending', attempts: 0, updatedAt: now };
+  return map;
+}
+
 /** True if the listing already has (or is importing) this item on this site. */
 function tracksItem(listing: Listing, platform: Platform, url: string, platformItemId: string): boolean {
   const key = normalizeUrl(platform, url);
@@ -1072,8 +1142,8 @@ function capitalize(text: string): string {
 }
 
 function isUpdating(listing: Listing): boolean {
-  return PLATFORMS.some(
-    (platform) => listing.platforms[platform].update?.status === 'queued' || listing.platforms[platform].update?.status === 'updating',
+  return listingPlatforms(listing).some(
+    (platform) => listing.platforms[platform]?.update?.status === 'queued' || listing.platforms[platform]?.update?.status === 'updating',
   );
 }
 

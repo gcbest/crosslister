@@ -1,8 +1,15 @@
 import { cleanTitle, parseCondition, parsePrice, parseShipping } from './draft.ts';
 import { formatPrice } from './messages.ts';
-import { PLATFORM_NAMES, PLATFORMS, priceForPlatform } from './types.ts';
+import {
+  ALL_PLATFORMS,
+  PLATFORM_NAMES,
+  PLATFORM_TOKEN_PATTERN,
+  PLATFORM_TOKENS,
+  resolvePlatformToken,
+} from './platforms.ts';
+import { priceForPlatform } from './types.ts';
 import type { Draft, Platform, PublishMode } from './types.ts';
-import { findListingLinks } from './urls.ts';
+import { findListingLinks, platformForUrl } from './urls.ts';
 import type { ListingLink } from './urls.ts';
 
 /** No platform means the shared price, and for a drop the price on every site. */
@@ -27,19 +34,38 @@ export type ThreadCommand =
       errors: string[];
       /** Text that is not a known command, for the AI to apply as an edit. */
       freeform: string;
-      go?: { mode?: PublishMode };
+      go?: { mode?: PublishMode; platform?: Platform };
       update?: { platform?: Platform };
     }
   | { kind: 'cancel' }
   | { kind: 'retry' }
   | { kind: 'sold'; platform?: Platform }
-  | { kind: 'delist' }
+  | { kind: 'delist'; platform?: Platform }
   | { kind: 'live'; platform?: Platform; url?: string }
   | { kind: 'status' }
   | { kind: 'check_sales' }
   | { kind: 'help' };
 
 export type ChannelCommand = 'check_sales' | 'status' | 'help';
+
+const TARGET_PATTERN = `${PLATFORM_TOKEN_PATTERN}|both|all`;
+const SOLD_RE = new RegExp(`^sold(?: (?:on )?(${TARGET_PATTERN}))?$`);
+const DELIST_RE = new RegExp(`^delist(?: (?:from |on )?(${TARGET_PATTERN}))?$`);
+const LIVE_RE = new RegExp(`^live(?:\\s+(?:on\\s+)?(${PLATFORM_TOKEN_PATTERN}))?(?:\\s+(https:\\/\\/\\S+))?$`, 'i');
+const GO_MODE_THEN_TARGET = new RegExp(`^(?<mode>live|draft)(?: (?:on |to )?(?<target>${TARGET_PATTERN}))?$`);
+const GO_TARGET_THEN_MODE = new RegExp(`^(?:(?:on |to )?(?<target>${TARGET_PATTERN}))(?: (?<mode>live|draft))?$`);
+const UPDATE_RE = new RegExp(`^update(?: (?:on )?(${TARGET_PATTERN}))?$`);
+const DROP_RE = new RegExp(
+  `^(?:price )?drop(?: price)?(?: (?:on )?(${TARGET_PATTERN}))?(?: price)?(?: by)? (-?\\$?\\s?-?[\\d.,]+\\s?%?)(?: (?:on )?(${TARGET_PATTERN}))?$`,
+);
+const SITE_PRICE_RE = new RegExp(
+  `^(?:(price)(?: on| for)? (${PLATFORM_TOKEN_PATTERN})|(${PLATFORM_TOKEN_PATTERN})( price)?)(?:\\s*[:=]\\s*| )(?:to |at )?(\\S.*)$`,
+);
+
+function parseTarget(token: string | undefined): Platform | undefined {
+  if (!token || token === 'both' || token === 'all') return undefined;
+  return resolvePlatformToken(token);
+}
 
 /** Turns Slack's message markup back into what the user typed. */
 export function plainText(text: string): string {
@@ -76,14 +102,21 @@ export function parseThreadCommand(text: string): ThreadCommand {
   if (channel) return { kind: channel };
   if (simple === 'cancel') return { kind: 'cancel' };
   if (simple === 'retry') return { kind: 'retry' };
-  if (simple === 'delist') return { kind: 'delist' };
-  const sold = /^sold(?: (?:on )?(ebay|mercari|both))?$/.exec(simple);
-  if (sold) return sold[1] && sold[1] !== 'both' ? { kind: 'sold', platform: sold[1] as Platform } : { kind: 'sold' };
-  const live = /^live(?:\s+(?:on\s+)?(ebay|mercari))?(?:\s+(https:\/\/\S+))?$/i.exec(plain);
+  const delist = DELIST_RE.exec(simple);
+  if (delist) {
+    const platform = parseTarget(delist[1]);
+    return platform ? { kind: 'delist', platform } : { kind: 'delist' };
+  }
+  const sold = SOLD_RE.exec(simple);
+  if (sold) {
+    const platform = parseTarget(sold[1]);
+    return platform ? { kind: 'sold', platform } : { kind: 'sold' };
+  }
+  const live = LIVE_RE.exec(plain);
   if (live) {
     const url = live[2];
-    const named = live[1]?.toLowerCase() as Platform | undefined;
-    return { kind: 'live', platform: named ?? platformOf(url), url };
+    const named = resolvePlatformToken(live[1]);
+    return { kind: 'live', platform: named ?? platformForUrl(url), url };
   }
   return parseEdits(plain);
 }
@@ -99,6 +132,8 @@ export interface LinkRequest {
   mode?: PublishMode;
   /** Show the imported draft and wait for "go" rather than cross-listing at once. */
   review: boolean;
+  /** Explicit target site(s) named in the message (e.g. "to etsy"); omitted means all other enabled sites. */
+  targets?: Platform[];
   /** Edits to make to the imported item before it is cross-listed. */
   edits: EditCommand;
   /** Says "crosslist" (or the like), so photos attached to the message belong to this item. */
@@ -109,9 +144,10 @@ export interface LinkRequest {
 
 const LINK_KEYWORDS = new Set(['crosslist', 'cross-list', 'xlist', 'import', 'relist']);
 const LINK_FILLER = new Set([
-  ...LINK_KEYWORDS, 'cross', 'list', 'copy', 'please', 'pls', 'plz', 'thanks', 'thank', 'thx', 'you', 'this', 'it', 'item', 'listing',
-  'to', 'on', 'onto', 'over', 'across', 'the', 'other', 'site', 'and', 'as', 'a', 'an', 'go', 'now', 'publish', 'post', 'only',
-  'auto', 'automatically', 'for', 'me', 'ebay', 'mercari', 'just', 'here', 'is', 'can', 'could', 'would',
+  ...LINK_KEYWORDS, ...PLATFORM_TOKENS, 'cross', 'list', 'copy', 'please', 'pls', 'plz', 'thanks', 'thank', 'thx', 'you', 'this',
+  'it', 'item', 'listing', 'my', 'from', 'to', 'on', 'onto', 'over', 'across', 'the', 'other', 'site', 'sites', 'both', 'all',
+  'and', 'as', 'a', 'an', 'go', 'now', 'publish', 'post', 'only', 'auto', 'automatically', 'for', 'me', 'just', 'here', 'is',
+  'can', 'could', 'would',
 ]);
 const MODE_WORDS: Record<string, PublishMode | 'review'> = {
   live: 'live',
@@ -124,9 +160,9 @@ const MODE_WORDS: Record<string, PublishMode | 'review'> = {
 };
 
 /**
- * Reads a channel message holding a link to an eBay or Mercari listing: the link, optional words
- * such as "crosslist", "live", "draft" or "review", and optional edits ("price 40, shipping heavy").
- * Null when the message has no listing link.
+ * Reads a channel message holding a link to a supported marketplace listing: the link, optional
+ * words such as "crosslist", "live", "draft", "review", or target sites ("to etsy"), and optional
+ * edits ("price 40, shipping heavy"). Null when the message has no listing link.
  */
 export function parseLinkMessage(text: string): LinkRequest | null {
   const links = findListingLinks(text);
@@ -138,6 +174,10 @@ export function parseLinkMessage(text: string): LinkRequest | null {
   let mode: PublishMode | undefined;
   let review = false;
   let explicit = false;
+  const targets: Platform[] = [];
+  const addTarget = (platform: Platform | undefined) => {
+    if (platform && platform !== link.platform && !targets.includes(platform)) targets.push(platform);
+  };
   const kept: string[] = [];
   for (const part of rest.split(/(,(?!\d{3}(?!\d))|;|\n)/)) {
     if (part === ',' || part === ';' || part === '\n') {
@@ -153,40 +193,57 @@ export function parseLinkMessage(text: string): LinkRequest | null {
         if (meaning === 'review') review = true;
         else if (meaning) mode = meaning;
         if (LINK_KEYWORDS.has(word) || (word === 'list' && words.includes('cross'))) explicit = true;
+        addTarget(resolvePlatformToken(word));
       }
       // Drop its separator too, so it does not end up inside a free-text value such as flaws.
       if (/^[,;\n]$/.test(kept.at(-1) ?? '')) kept.pop();
       continue;
     }
-    // "crosslist price 40" or "live price 40": leading keywords/modes are not part of the edit.
+    // "crosslist price 40", "crosslist to etsy price 40" or "live price 40": leading keywords/modes are not part of the edit.
     let skip = 0;
     while (skip < words.length && (LINK_KEYWORDS.has(words[skip]!) || ['please', 'pls'].includes(words[skip]!))) {
       if (LINK_KEYWORDS.has(words[skip]!)) explicit = true;
       skip += 1;
     }
-    let modeSkip = skip;
+    let leadSkip = skip;
     let leadMode: PublishMode | undefined;
     let leadReview = false;
-    while (modeSkip < words.length && (words[modeSkip]! in MODE_WORDS || words[modeSkip] === 'go')) {
-      const meaning = MODE_WORDS[words[modeSkip]!];
-      if (meaning === 'review') leadReview = true;
-      else if (meaning) leadMode = meaning;
-      modeSkip += 1;
+    const leadTargets: Platform[] = [];
+    while (leadSkip < words.length) {
+      const word = words[leadSkip]!;
+      if (word in MODE_WORDS || word === 'go') {
+        const meaning = MODE_WORDS[word];
+        if (meaning === 'review') leadReview = true;
+        else if (meaning) leadMode = meaning;
+        leadSkip += 1;
+        continue;
+      }
+      if ((word === 'to' || word === 'on' || word === 'onto') && leadSkip + 1 < words.length) {
+        const target = resolvePlatformToken(words[leadSkip + 1]);
+        if (target) {
+          leadTargets.push(target);
+          leadSkip += 2;
+          continue;
+        }
+      }
+      break;
     }
-    if (modeSkip > skip && modeSkip < tokens.length) {
-      const candidate = parseEdits(tokens.slice(modeSkip).join(' ')) as EditCommand;
+    if (leadSkip > skip && leadSkip < tokens.length) {
+      const candidate = parseEdits(tokens.slice(leadSkip).join(' ')) as EditCommand;
       if (candidate.freeform === '') {
-        skip = modeSkip;
+        skip = leadSkip;
         if (leadReview) review = true;
         if (leadMode) mode = leadMode;
+        for (const target of leadTargets) addTarget(target);
       }
     }
     kept.push(skip > 0 ? tokens.slice(skip).join(' ') : part);
   }
   const edits = parseEdits(kept.join('')) as EditCommand;
   if (edits.go?.mode) mode = edits.go.mode;
+  if (edits.go?.platform) addTarget(edits.go.platform);
   delete edits.go;
-  delete edits.update; // nothing is on the other site yet
+  delete edits.update; // nothing is on the target site(s) yet
   const bare =
     Object.keys(edits.edits).length === 0 &&
     edits.clear.length === 0 &&
@@ -194,7 +251,16 @@ export function parseLinkMessage(text: string): LinkRequest | null {
     !edits.prices &&
     !edits.photos &&
     edits.freeform === '';
-  return { link, otherLinks: links.length - 1, ...(mode ? { mode } : {}), review, edits, explicit, bare };
+  return {
+    link,
+    otherLinks: links.length - 1,
+    ...(mode ? { mode } : {}),
+    ...(targets.length > 0 ? { targets } : {}),
+    review,
+    edits,
+    explicit,
+    bare,
+  };
 }
 
 /** The structured part of an edit (fields, prices, clears). Free text and photos are left to the caller. */
@@ -207,6 +273,18 @@ export function applyDraftEdits(draft: Draft, command: EditCommand): { draft: Dr
 }
 
 const FREE_TEXT = new Set(['title', 'description', 'brand', 'category', 'flaws']);
+
+function parseGo(segment: string): { mode?: PublishMode; platform?: Platform } | null {
+  const head = /^(?:go|yes|y)(?: (.*))?$/.exec(simplify(segment));
+  if (!head) return null;
+  const rest = head[1];
+  if (!rest) return {};
+  const match = GO_MODE_THEN_TARGET.exec(rest) ?? GO_TARGET_THEN_MODE.exec(rest);
+  if (!match) return null;
+  const mode = match.groups?.['mode'] as PublishMode | undefined;
+  const platform = parseTarget(match.groups?.['target']);
+  return { ...(mode ? { mode } : {}), ...(platform ? { platform } : {}) };
+}
 
 function parseEdits(text: string): ThreadCommand {
   const command: Extract<ThreadCommand, { kind: 'edit' }> = {
@@ -235,8 +313,8 @@ function parseEdits(text: string): ThreadCommand {
       continue;
     }
     if (!segment) continue;
-    const go = /^(?:go|yes|y)(?: (live|draft))?$/.exec(simplify(segment));
-    const update = /^update(?: (?:on )?(ebay|mercari|both))?$/.exec(simplify(segment));
+    const go = parseGo(segment);
+    const update = UPDATE_RE.exec(simplify(segment));
     const price = /^(?:price\s*(?:to|:|=)?\s*)?(\$\s*[\d.,]+|[\d.,]+(?=\s*$))$/i.exec(segment);
     const edit =
       /^(price|title|description|desc|condition|brand|category|shipping|ship|flaws?)(?:\s*[:=]\s*|\s+)(\S[\s\S]*)$/i.exec(segment);
@@ -248,9 +326,10 @@ function parseEdits(text: string): ThreadCommand {
       value = value.replace(/[,;\s]+$/, '');
       finish();
       if (go) {
-        command.go = go[1] ? { mode: go[1] as PublishMode } : {};
+        command.go = go;
       } else if (update) {
-        command.update = update[1] && update[1] !== 'both' ? { platform: update[1] as Platform } : {};
+        const platform = parseTarget(update[1]);
+        command.update = platform ? { platform } : {};
       } else if (photo) {
         photos.push(photo);
       } else if (drop || sitePrice) {
@@ -292,9 +371,7 @@ function parsePhotoChange(segment: string): PhotoChange | null {
 
 /** "drop 5", "drop $5", "drop 10%", "drop ebay 5". A string is what is wrong with it. */
 function parseDrop(segment: string): PriceChange | string | null {
-  const match = /^(?:price )?drop(?: price)?(?: (?:on )?(ebay|mercari|both))?(?: price)?(?: by)? (-?\$?\s?-?[\d.,]+\s?%?)(?: (?:on )?(ebay|mercari|both))?$/.exec(
-    simplify(segment),
-  );
+  const match = DROP_RE.exec(simplify(segment));
   if (!match) return null;
   const raw = match[2]!.replace(/\s/g, '');
   const percent = raw.endsWith('%');
@@ -302,13 +379,13 @@ function parseDrop(segment: string): PriceChange | string | null {
   if (amount === null || !(amount > 0) || (percent && amount >= 100)) {
     return percent ? `"drop ${raw}" must be more than 0% and less than 100%` : `"drop ${raw}" is not an amount above $0`;
   }
-  const on = match[1] ?? match[3];
-  return { kind: 'drop', ...(on && on !== 'both' ? { platform: on as Platform } : {}), amount, unit: percent ? '%' : '$' };
+  const platform = parseTarget(match[1] ?? match[3]);
+  return { kind: 'drop', ...(platform ? { platform } : {}), amount, unit: percent ? '%' : '$' };
 }
 
 /** "price ebay 48", "ebay price 48", "ebay $48". A string is what is wrong with it. */
 function parseSitePrice(segment: string, inFreeText: boolean): PriceChange | string | null {
-  const match = /^(?:(price)(?: on| for)? (ebay|mercari)|(ebay|mercari)( price)?)(?:\s*[:=]\s*| )(?:to |at )?(\S.*)$/.exec(simplify(segment));
+  const match = SITE_PRICE_RE.exec(simplify(segment));
   if (!match) return null;
   const [, before, platform, platformFirst, after, value = ''] = match;
   const named = Boolean(before || after);
@@ -317,7 +394,9 @@ function parseSitePrice(segment: string, inFreeText: boolean): PriceChange | str
   const looksLikePrice = inFreeText && !named ? /^\$\s?[\d.,]+$/ : /^\$?\s?[\d.,]+$/;
   if ((inFreeText || !named) && !looksLikePrice.test(value)) return null;
   if (price === null) return `"${value}" is not a price above 0`;
-  return { kind: 'set', platform: (platform ?? platformFirst) as Platform, price };
+  const resolved = resolvePlatformToken(platform ?? platformFirst);
+  if (!resolved) return null;
+  return { kind: 'set', platform: resolved, price };
 }
 
 /** Applies price changes in order. One that cannot be applied is reported and changes nothing. */
@@ -351,7 +430,7 @@ export function applyPriceChanges(draft: Draft, changes: PriceChange[]): { draft
     }
     const lowered = lower(price);
     const loweredOwn: Partial<Record<Platform, number>> = {};
-    for (const site of PLATFORMS) {
+    for (const site of ALL_PLATFORMS) {
       const from = own[site];
       if (from !== undefined) loweredOwn[site] = lower(from);
     }
@@ -447,9 +526,4 @@ function simplify(text: string): string {
     .replace(/[.!]+$/, '')
     .replace(/\s+/g, ' ')
     .trim();
-}
-
-function platformOf(url: string | undefined): Platform | undefined {
-  if (!url) return undefined;
-  return /mercari\./i.test(url) ? 'mercari' : /ebay\./i.test(url) ? 'ebay' : undefined;
 }

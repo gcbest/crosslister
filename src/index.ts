@@ -106,6 +106,7 @@ async function main(): Promise<void> {
       channelId: config.slackChannelId,
       botUserId: userId,
       allowedUserIds: config.allowedUserIds,
+      platforms: config.platforms,
       publishMode: config.publishMode,
       saleCheckIntervalMinutes: config.saleCheckIntervalMinutes,
       dryRun: config.autoDelistDryRun,
@@ -116,7 +117,7 @@ async function main(): Promise<void> {
       store,
       queue,
       log,
-      drafts: new OpencodeDraftWriter(runner, { model: config.draftModel, timeoutMs: config.draftTimeoutMs }),
+      drafts: new OpencodeDraftWriter(runner, { model: config.draftModel, timeoutMs: config.draftTimeoutMs, platforms: config.platforms }),
       browser: new OpencodeBrowser(runner, { model: config.browserModel, timeoutMs: config.browserTimeoutMs }),
       // Photos of listings posted as links: marketplace image hosts only, and never with the Slack token.
       images: (url) => fetchRemoteImage(url),
@@ -166,7 +167,9 @@ async function main(): Promise<void> {
   const checks = config.saleCheckIntervalMinutes > 0 ? `every ${config.saleCheckIntervalMinutes} min` : 'off';
   const gmailNote = config.gmail ? ` Gmail watch: ${config.gmail.mailbox} (IMAP IDLE, starting in the background).` : '';
   await startRuntime({ app, socket, gmail, log });
-  log(`Listening in ${config.slackChannelId}. Publish mode: ${config.publishMode}. Sale checks: ${checks}.${gmailNote}${config.autoDelistDryRun ? ' Automatic delisting is a dry run.' : ''}`);
+  log(
+    `Listening in ${config.slackChannelId}. Platforms: ${config.platforms.join(', ')}. Publish mode: ${config.publishMode}. Sale checks: ${checks}.${gmailNote}${config.autoDelistDryRun ? ' Automatic delisting is a dry run.' : ''}`,
+  );
 }
 
 // Only when run directly, so tests can import `startRuntime`.

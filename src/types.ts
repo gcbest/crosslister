@@ -1,16 +1,23 @@
-export type Platform = 'ebay' | 'mercari';
+import {
+  ALL_PLATFORMS,
+  DEFAULT_PLATFORMS,
+  listingPlatforms,
+  managedPlatforms,
+  otherPlatforms,
+  PLATFORM_NAMES,
+} from './platforms.ts';
+import type { Platform } from './platforms.ts';
+
+export { ALL_PLATFORMS, DEFAULT_PLATFORMS, listingPlatforms, managedPlatforms, otherPlatforms, PLATFORM_NAMES };
+export type { Platform };
 export type PublishMode = 'draft' | 'live';
 export type Condition = 'New' | 'Like New' | 'Good' | 'Fair' | 'Poor';
 export type ShippingTier = 'small' | 'medium' | 'heavy';
 
-export const PLATFORMS: readonly Platform[] = ['ebay', 'mercari'];
+/** All registered platforms. Use `listingPlatforms(listing)` or configured `platforms` for per-listing/per-install sets. */
+export const PLATFORMS: readonly Platform[] = ALL_PLATFORMS;
 export const CONDITIONS: readonly Condition[] = ['New', 'Like New', 'Good', 'Fair', 'Poor'];
 export const SHIPPING_TIERS: readonly ShippingTier[] = ['small', 'medium', 'heavy'];
-export const PLATFORM_NAMES: Record<Platform, string> = { ebay: 'eBay', mercari: 'Mercari' };
-
-export function otherPlatform(platform: Platform): Platform {
-  return platform === 'ebay' ? 'mercari' : 'ebay';
-}
 
 export interface Draft {
   title: string;
@@ -119,7 +126,8 @@ export interface Listing {
   cancelRequested?: boolean;
   /** Set when the listing was started from a link to an existing listing rather than photos. */
   importFrom?: ImportState;
-  platforms: Record<Platform, PlatformState>;
+  /** Per-platform state for the marketplaces this listing tracks. Missing keys simply mean not tracked on that site. */
+  platforms: Partial<Record<Platform, PlatformState>>;
   soldOn?: Platform;
   soldAt?: string;
   delistedFrom: Platform[];

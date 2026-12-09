@@ -1,7 +1,14 @@
 import { escapeSlack, platformLines } from './messages.ts';
+import {
+  DEFAULT_PLATFORMS,
+  formatPlatformList,
+  getPlatform,
+  listingPlatforms,
+  managedPlatforms,
+  otherPlatforms,
+} from './platforms.ts';
 import type { JobQueue } from './queue.ts';
 import type { ListingStore } from './store.ts';
-import { otherPlatform, PLATFORM_NAMES, PLATFORMS } from './types.ts';
 import type {
   BrowserAgent,
   Listing,
@@ -20,29 +27,39 @@ export interface PublisherDeps {
   browser: BrowserAgent;
   post: Poster;
   log: Logger;
+  /** Preferred platform order for publishing and reporting. */
+  platforms?: readonly Platform[];
   /** Called when an item turned out to be sold or delisted while it was being published. */
   delistOwed: (listingId: string) => Promise<void>;
 }
 
 export class Publisher {
   readonly #deps: PublisherDeps;
+  readonly #platforms: readonly Platform[];
 
   constructor(deps: PublisherDeps) {
     this.#deps = deps;
+    this.#platforms = deps.platforms ?? DEFAULT_PLATFORMS;
   }
 
   /**
    * Claims the platforms still to do, in one atomic step, and returns them.
    * Empty means nothing is left or a publish is already under way. `only` limits it to those
-   * platforms, so cross-listing an imported item never touches the site it came from.
+   * platforms (and lazily adds an explicitly requested platform to an older listing).
    */
   async claim(listingId: string, mode: PublishMode, retry = false, only?: readonly Platform[]): Promise<Platform[]> {
     const claimed: Platform[] = [];
+    const now = new Date().toISOString();
     await this.#deps.store.update(listingId, (listing) => {
       if (listing.status !== 'review' && listing.status !== 'listed') return;
-      for (const platform of PLATFORMS) {
-        if (only && !only.includes(platform)) continue;
-        const state = listing.platforms[platform];
+      const candidates = only ? [...only] : listingPlatforms(listing, this.#platforms);
+      for (const platform of candidates) {
+        let state = listing.platforms[platform];
+        if (!state) {
+          if (!only || retry) continue;
+          state = { status: 'pending', attempts: 0, updatedAt: now };
+          listing.platforms[platform] = state;
+        }
         const unfinished = ['pending', 'needs_human', 'error'].includes(state.status);
         const promote = !retry && mode === 'live' && state.status === 'draft';
         if (!unfinished && !promote) continue;
@@ -66,7 +83,7 @@ export class Publisher {
           let start = false;
           const listing = await store.update(listingId, (current) => {
             const state = current.platforms[platform];
-            if (state.status !== 'queued') return;
+            if (!state || state.status !== 'queued') return;
             start = current.status === 'publishing' && !current.cancelRequested;
             set(state, start ? 'publishing' : 'pending');
             if (start) state.attempts += 1;
@@ -86,22 +103,25 @@ export class Publisher {
           log(`publish ${platform} ${listingId} did not run: ${String(error)}`);
           await store.update(listingId, (current) => {
             const state = current.platforms[platform];
-            if (state.status === 'queued') set(state, 'pending');
+            if (state?.status === 'queued') set(state, 'pending');
           });
         });
     }
 
     const listing = await store.update(listingId, (current) => {
       if (current.status !== 'publishing') return; // sold or delisted meanwhile
-      const managed = current.importFrom ? [otherPlatform(current.importFrom.platform)] : PLATFORMS;
-      const listed = PLATFORMS.some((platform) => ['published', 'draft'].includes(current.platforms[platform].status));
-      const managedListed = managed.some((platform) => ['published', 'draft'].includes(current.platforms[platform].status));
+      const tracked = listingPlatforms(current, this.#platforms);
+      const managed = managedPlatforms(current, this.#platforms);
+      const listed = tracked.some((platform) => ['published', 'draft'].includes(current.platforms[platform]!.status));
+      const managedListed = managed.some((platform) => ['published', 'draft'].includes(current.platforms[platform]!.status));
       current.status = current.cancelRequested && !managedListed ? 'cancelled' : listed ? 'listed' : current.cancelRequested ? 'cancelled' : 'review';
     });
-    await post(summary(listing, platforms), listing.threadTs).catch((error: unknown) => {
+    await post(summary(listing, platforms, this.#platforms), listing.threadTs).catch((error: unknown) => {
       log(`Slack post failed: ${error instanceof Error ? error.message : String(error)}`);
     });
-    if (PLATFORMS.some((platform) => listing.platforms[platform].delist)) await this.#deps.delistOwed(listingId);
+    if (listingPlatforms(listing, this.#platforms).some((platform) => listing.platforms[platform]?.delist)) {
+      await this.#deps.delistOwed(listingId);
+    }
   }
 
   /**
@@ -112,13 +132,14 @@ export class Publisher {
     const claimed: Platform[] = [];
     await this.#deps.store.update(listingId, (listing) => {
       if (listing.status !== 'listed' || !listing.draft) return;
-      if (PLATFORMS.some((p) => listing.platforms[p].update?.status === 'queued' || listing.platforms[p].update?.status === 'updating')) {
+      const tracked = listingPlatforms(listing, this.#platforms);
+      if (tracked.some((p) => listing.platforms[p]?.update?.status === 'queued' || listing.platforms[p]?.update?.status === 'updating')) {
         return;
       }
-      const candidates = target ? [target] : PLATFORMS;
+      const candidates = target ? [target] : tracked;
       for (const platform of candidates) {
         const state = listing.platforms[platform];
-        if (state.status !== 'published' && state.status !== 'draft') continue;
+        if (!state || (state.status !== 'published' && state.status !== 'draft')) continue;
         if (retryOnly && state.update?.status !== 'needs_human' && state.update?.status !== 'error') continue;
         state.update = { status: 'queued', attempts: state.update?.attempts ?? 0 };
         claimed.push(platform);
@@ -137,7 +158,7 @@ export class Publisher {
           let start = false;
           const listing = await store.update(listingId, (current) => {
             const state = current.platforms[platform];
-            if (state.update?.status !== 'queued') return;
+            if (!state || state.update?.status !== 'queued') return;
             const onSite = state.status === 'published' || state.status === 'draft';
             if (current.status !== 'listed' || !current.draft || !onSite) {
               delete state.update;
@@ -147,9 +168,15 @@ export class Publisher {
             state.update = { status: 'updating', attempts: state.update.attempts + 1 };
           });
           if (!start) return;
-          const { uploadedPhotoCount: uploaded, photosDirty } = listing.platforms[platform];
+          const state = listing.platforms[platform]!;
+          const maxPhotos = getPlatform(platform).maxPhotos;
+          const { uploadedPhotoCount: uploaded, photosDirty } = state;
           const sync = photosDirty ? 'replace' : 'append';
-          const photos = photosDirty ? listing.photos : uploaded !== undefined ? listing.photos.slice(uploaded) : [];
+          const photos = photosDirty
+            ? listing.photos.slice(0, maxPhotos)
+            : uploaded !== undefined
+              ? listing.photos.slice(uploaded, maxPhotos)
+              : [];
           const photoCount = listing.photos.length;
           let result: UpdateResult;
           try {
@@ -165,17 +192,19 @@ export class Publisher {
           log(`update ${platform} ${listingId} did not run: ${String(error)}`);
           await store.update(listingId, (current) => {
             const state = current.platforms[platform];
-            if (state.update?.status === 'queued') delete state.update;
+            if (state?.update?.status === 'queued') delete state.update;
           });
         });
     }
 
     const listing = store.get(listingId);
     if (!listing) return;
-    await post(updateSummary(listing, platforms, outcomes), listing.threadTs).catch((error: unknown) => {
+    await post(updateSummary(listing, platforms, outcomes, this.#platforms), listing.threadTs).catch((error: unknown) => {
       log(`Slack post failed: ${error instanceof Error ? error.message : String(error)}`);
     });
-    if (PLATFORMS.some((platform) => listing.platforms[platform].delist)) await this.#deps.delistOwed(listingId);
+    if (listingPlatforms(listing, this.#platforms).some((platform) => listing.platforms[platform]?.delist)) {
+      await this.#deps.delistOwed(listingId);
+    }
   }
 }
 
@@ -186,6 +215,7 @@ function set(state: PlatformState, status: PlatformState['status']): void {
 
 function applyResult(listing: Listing, platform: Platform, result: PublishResult, photoCount: number): void {
   const state = listing.platforms[platform];
+  if (!state) return;
   set(state, result.status);
   state.detail = result.detail;
   // Keep what an earlier attempt learned: it is how a retry finds the existing draft.
@@ -193,7 +223,7 @@ function applyResult(listing: Listing, platform: Platform, result: PublishResult
   if (result.platformItemId) state.platformItemId = result.platformItemId;
   const onSite = result.status === 'published' || result.status === 'draft';
   if (onSite) {
-    state.uploadedPhotoCount = photoCount;
+    state.uploadedPhotoCount = Math.min(photoCount, getPlatform(platform).maxPhotos);
     delete state.photosDirty;
   }
   if (result.status === 'published') state.publishedAt = new Date().toISOString();
@@ -204,12 +234,13 @@ function applyResult(listing: Listing, platform: Platform, result: PublishResult
 
 function applyUpdateResult(listing: Listing, platform: Platform, result: UpdateResult, photoCount: number): void {
   const state = listing.platforms[platform];
+  if (!state) return;
   if (result.url) state.url = result.url;
   if (result.platformItemId) state.platformItemId = result.platformItemId;
   if (result.status === 'updated') {
     delete state.update;
     state.detail = undefined;
-    state.uploadedPhotoCount = photoCount;
+    state.uploadedPhotoCount = Math.min(photoCount, getPlatform(platform).maxPhotos);
     delete state.photosDirty;
     state.updatedAt = new Date().toISOString();
   } else if (result.status === 'sold') {
@@ -219,18 +250,20 @@ function applyUpdateResult(listing: Listing, platform: Platform, result: UpdateR
     listing.status = 'sold';
     listing.soldOn ??= platform;
     listing.soldAt ??= new Date().toISOString();
-    const other = otherPlatform(platform);
-    const otherState = listing.platforms[other];
-    delete otherState.update;
-    if (otherState.status === 'published' || otherState.status === 'draft') {
-      otherState.delist ??= { status: 'pending', attempts: 0 };
+    for (const other of otherPlatforms(platform, listingPlatforms(listing))) {
+      const otherState = listing.platforms[other];
+      if (!otherState) continue;
+      delete otherState.update;
+      if (otherState.status === 'published' || otherState.status === 'draft') {
+        otherState.delist ??= { status: 'pending', attempts: 0 };
+      }
     }
   } else if (result.status === 'already_gone') {
     delete state.update;
     set(state, 'delisted');
     state.delistedAt = state.updatedAt;
     if (!listing.delistedFrom.includes(platform)) listing.delistedFrom.push(platform);
-    const stillActive = PLATFORMS.some((p) => ['published', 'draft', 'sold'].includes(listing.platforms[p].status));
+    const stillActive = listingPlatforms(listing).some((p) => ['published', 'draft', 'sold'].includes(listing.platforms[p]!.status));
     if (!stillActive && listing.status === 'listed') listing.status = 'delisted';
   } else {
     state.update = { status: result.status, attempts: state.update?.attempts ?? 1, detail: result.detail };
@@ -238,40 +271,45 @@ function applyUpdateResult(listing: Listing, platform: Platform, result: UpdateR
   }
 }
 
-function updateSummary(listing: Listing, platforms: Platform[], outcomes: Map<Platform, UpdateResult['status']>): string {
+function updateSummary(
+  listing: Listing,
+  platforms: Platform[],
+  outcomes: Map<Platform, UpdateResult['status']>,
+  preferredOrder: readonly Platform[],
+): string {
   const lines: string[] = [];
   const updated = platforms.filter((p) => outcomes.get(p) === 'updated');
   const gone = platforms.filter((p) => outcomes.get(p) === 'already_gone');
   const sold = platforms.filter((p) => outcomes.get(p) === 'sold');
-  if (updated.length > 0) lines.push(`Updated on ${updated.map((p) => PLATFORM_NAMES[p]).join(' and ')}.`);
-  if (gone.length > 0) lines.push(`Already gone on ${gone.map((p) => PLATFORM_NAMES[p]).join(' and ')}.`);
-  if (sold.length > 0) lines.push(`${sold.map((p) => PLATFORM_NAMES[p]).join(' and ')} says this item already sold!`);
-  lines.push(platformLines(listing));
-  const human = platforms.filter((p) => listing.platforms[p].update?.status === 'needs_human');
-  const failed = platforms.filter((p) => listing.platforms[p].update?.status === 'error');
+  if (updated.length > 0) lines.push(`Updated on ${formatPlatformList(updated)}.`);
+  if (gone.length > 0) lines.push(`Already gone on ${formatPlatformList(gone)}.`);
+  if (sold.length > 0) lines.push(`${formatPlatformList(sold)} says this item already sold!`);
+  lines.push(platformLines(listing, preferredOrder));
+  const human = platforms.filter((p) => listing.platforms[p]?.update?.status === 'needs_human');
+  const failed = platforms.filter((p) => listing.platforms[p]?.update?.status === 'error');
   if (human.length > 0) {
-    const names = human.map((p) => PLATFORM_NAMES[p]).join(' and ');
-    lines.push(`<@${escapeSlack(listing.userId)}> ${names} update needs you in Chrome (the tab is still open). Finish there, then reply "retry".`);
+    lines.push(
+      `<@${escapeSlack(listing.userId)}> ${formatPlatformList(human)} update needs you in Chrome (the tab is still open). Finish there, then reply "retry".`,
+    );
   } else if (failed.length > 0) {
     lines.push('Reply "retry" to try the failed update again.');
   }
   return lines.join('\n');
 }
 
-function summary(listing: Listing, platforms: Platform[]): string {
-  const states = platforms.map((platform) => listing.platforms[platform].status);
-  const lines = [platformLines(listing)];
+function summary(listing: Listing, platforms: Platform[], preferredOrder: readonly Platform[]): string {
+  const states = platforms.map((platform) => listing.platforms[platform]?.status).filter(Boolean);
+  const lines = [platformLines(listing, preferredOrder)];
   if (listing.status === 'sold' || listing.status === 'delisted') {
     if (states.some((status) => status === 'needs_human' || status === 'error')) {
       lines.push(`This item is ${listing.status}. If a listing or draft got created just now, please remove it.`);
     }
     return lines.join('\n');
   }
-  const human = platforms.filter((platform) => listing.platforms[platform].status === 'needs_human');
+  const human = platforms.filter((platform) => listing.platforms[platform]?.status === 'needs_human');
   if (human.length > 0) {
-    const names = human.map((platform) => PLATFORM_NAMES[platform]).join(' and ');
     lines.push(
-      `<@${escapeSlack(listing.userId)}> ${names} needs you in Chrome (the tab is still open). Finish there, then reply "retry", or "live <link>" if you published it yourself.`,
+      `<@${escapeSlack(listing.userId)}> ${formatPlatformList(human)} needs you in Chrome (the tab is still open). Finish there, then reply "retry", or "live <link>" if you published it yourself.`,
     );
   } else if (states.includes('error')) {
     lines.push('Reply "retry" to try the failed platform again.');

@@ -25,9 +25,9 @@ test('sold on eBay takes it off Mercari, once', async (t) => {
   assert.equal(listing.soldOn, 'ebay');
   assert.match(listing.soldAt!, /^2026-11-05/);
   assert.deepEqual(listing.delistedFrom, ['mercari']);
-  assert.equal(listing.platforms.ebay.status, 'sold');
-  assert.equal(listing.platforms.mercari.status, 'delisted');
-  assert.ok(listing.platforms.mercari.delistedAt);
+  assert.equal(listing.platforms.ebay!.status, 'sold');
+  assert.equal(listing.platforms.mercari!.status, 'delisted');
+  assert.ok(listing.platforms.mercari!.delistedAt);
   assert.ok(h.slack.posts.every((post) => post.threadTs === '100.1'));
   assert.equal(h.slack.said(/sold on eBay/), 1);
   assert.equal(h.slack.said(/delisted on Mercari/), 1);
@@ -159,7 +159,7 @@ test('a Slack outage does not stop a delist', async (t) => {
   sells(h, 'ebay', EBAY_SALE);
   h.slack.failPosts = true;
   await h.app.tick().catch(() => {});
-  assert.equal(h.listing().platforms.mercari.status, 'delisted');
+  assert.equal(h.listing().platforms.mercari!.status, 'delisted');
 });
 
 test('NEEDS_HUMAN during a check is reported once and changes nothing', async (t) => {
@@ -182,7 +182,7 @@ test('NEEDS_HUMAN during a delist is not marked delisted and waits for retry', a
   h.browser.onDelist = () => ({ status: 'needs_human', detail: '2FA' });
   await h.app.tick();
   assert.equal(h.listing().status, 'sold');
-  assert.equal(h.listing().platforms.mercari.status, 'published');
+  assert.equal(h.listing().platforms.mercari!.status, 'published');
   assert.deepEqual(h.listing().delistedFrom, []);
   assert.equal(h.slack.said(/<@U_SELLER> Mercari is NOT delisted yet[\s\S]*2FA/), 1);
   await h.app.tick();
@@ -191,8 +191,8 @@ test('NEEDS_HUMAN during a delist is not marked delisted and waits for retry', a
   assert.match(h.slack.posts.at(-1)!.text, /still to delist/);
   h.browser.onDelist = () => ({ status: 'already_gone' });
   await h.reply('retry');
-  assert.equal(h.listing().platforms.mercari.status, 'delisted');
-  assert.equal(h.listing().platforms.mercari.delist, undefined);
+  assert.equal(h.listing().platforms.mercari!.status, 'delisted');
+  assert.equal(h.listing().platforms.mercari!.delist, undefined);
 });
 
 test('a failed delist is retried by the poller, up to a limit', async (t) => {
@@ -213,7 +213,7 @@ test('dry run reports a detected sale once and delists nothing', async (t) => {
   await h.app.tick();
   assert.deepEqual(delists(h), []);
   assert.equal(h.listing().status, 'listed');
-  assert.equal(h.listing().platforms.mercari.status, 'published');
+  assert.equal(h.listing().platforms.mercari!.status, 'published');
   assert.deepEqual(h.slack.posts.map((post) => post.text.match(/Would delist it on .*\./)?.[0]), ['Would delist it on Mercari.']);
 });
 
@@ -235,7 +235,7 @@ test('dry run does not hold back sold, delist or retry in a thread', async (t) =
   assert.equal(delists(failing).length, 1, 'no automatic retry in a dry run');
   failing.browser.onDelist = () => ({ status: 'delisted' });
   await failing.reply('retry');
-  assert.equal(failing.listing().platforms.mercari.status, 'delisted');
+  assert.equal(failing.listing().platforms.mercari!.status, 'delisted');
 });
 
 test('dry run holds back a delist that follows from an update finding a sale, until asked', async (t) => {
@@ -254,8 +254,8 @@ test('an item with a buyer on both sites is flagged, not delisted', async (t) =>
   h.browser.onDelist = () => ({ status: 'sold' });
   await h.app.tick();
   assert.equal(h.listing().soldOn, 'ebay');
-  assert.equal(h.listing().platforms.mercari.status, 'sold');
-  assert.equal(h.listing().platforms.mercari.delist, undefined);
+  assert.equal(h.listing().platforms.mercari!.status, 'sold');
+  assert.equal(h.listing().platforms.mercari!.delist, undefined);
   assert.equal(h.slack.said(/sold on BOTH sites/), 1);
 
   const both = await harness(t, {}, [makeListing()]);
@@ -263,7 +263,7 @@ test('an item with a buyer on both sites is flagged, not delisted', async (t) =>
   both.browser.onDelist = () => ({ status: 'error' });
   await both.app.tick();
   assert.equal(both.slack.said(/sold on BOTH sites/), 1);
-  assert.equal(both.listing().platforms.mercari.status, 'sold');
+  assert.equal(both.listing().platforms.mercari!.status, 'sold');
 });
 
 test('a platform already sold or delisted is never delisted again', async (t) => {
@@ -325,11 +325,11 @@ test('selling while the other platform is still being published ends in a delist
   h.send({ text: 'go live', thread_ts: '100.1' });
   while (h.listing().status !== 'sold' || !h.browser.calls.includes('publish mercari live')) {
     await new Promise((resolve) => setTimeout(resolve, 2));
-    if (h.listing().platforms.mercari.status === 'pending' && h.listing().status === 'sold') break;
+    if (h.listing().platforms.mercari!.status === 'pending' && h.listing().status === 'sold') break;
   }
   publish();
   await Promise.all([check, h.app.idle()]);
-  const { status } = h.listing().platforms.mercari;
+  const { status } = h.listing().platforms.mercari!;
   assert.ok(status === 'delisted' || status === 'pending', status);
   assert.equal(h.listing().status, 'sold');
 });
@@ -391,7 +391,7 @@ test('a delist a restart left pending is finished on start-up', async (t) => {
   h.app.start();
   await h.app.idle();
   assert.deepEqual(delists(h), ['delist mercari one']);
-  assert.equal(h.listing().platforms.mercari.status, 'delisted');
+  assert.equal(h.listing().platforms.mercari!.status, 'delisted');
   assert.equal(h.slack.said(/is delisted on Mercari/), 1);
 
   const waiting = await harness(t, { saleCheckIntervalMinutes: 0 }, [owing({ status: 'needs_human', attempts: 1 })]);
