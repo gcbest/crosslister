@@ -41,7 +41,10 @@ export function parseCondition(value: unknown): Condition | null {
 }
 
 export function parseShipping(value: unknown): ShippingTier | null {
-  const text = String(value ?? '').toLowerCase().trim();
+  const text = String(value ?? '')
+    .toLowerCase()
+    .replace(/\s*\([^)]*\)\s*$/, '')
+    .trim();
   if (/^(small|light|s)$/.test(text)) return 'small';
   if (/^(medium|med|m)$/.test(text)) return 'medium';
   if (/^(heavy|large|big|l|bulky)$/.test(text)) return 'heavy';
@@ -83,9 +86,10 @@ const SCHEMA = `Reply with one JSON object and nothing else:
   "condition": "New | Like New | Good | Fair | Poor",
   "brand": "brand name, or null if not visible",
   "categoryHint": "short category path, e.g. Men > Shoes > Sneakers",
-  "shippingTier": "small (under 1 lb) | medium (1-5 lb) | heavy (over 5 lb)",
+  "shippingTier": "small | medium | heavy",
   "flaws": "visible or stated flaws, or null"
-}`;
+}
+Use shippingTier "small" for under 1 lb, "medium" for 1-5 lb, or "heavy" for over 5 lb.`;
 
 export function createPrompt(note: string, platforms: readonly Platform[] = DEFAULT_PLATFORMS): string {
   return `Draft a resale listing for ${formatPlatformList(platforms)} from the attached photos of one item.

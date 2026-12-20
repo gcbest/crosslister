@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { cleanTitle, OpencodeDraftWriter, parseCondition, validateDraft } from '../src/draft.ts';
+import { cleanTitle, createPrompt, OpencodeDraftWriter, parseCondition, parseShipping, validateDraft } from '../src/draft.ts';
 import { findJsonObjects } from '../src/json.ts';
 import type { OpencodeRequest, OpencodeRunner } from '../src/opencode.ts';
 import { DRAFT } from './helpers.ts';
@@ -65,6 +65,11 @@ test('validation coerces close values', () => {
   assert.equal(draft.shippingTier, 'heavy');
   assert.equal('brand' in draft || 'flaws' in draft, false);
   assert.equal(parseCondition('brand new'), 'New');
+  assert.equal(parseShipping('small (under 1 lb)'), 'small');
+  assert.equal(parseShipping('medium (1-5 lb)'), 'medium');
+  assert.equal(parseShipping('heavy (over 5 lb)'), 'heavy');
+  assert.equal(validateDraft({ ...DRAFT, shippingTier: 'small (under 1 lb)' }).shippingTier, 'small');
+  assert.match(createPrompt(''), /"shippingTier": "small \| medium \| heavy"/);
 });
 
 test('validation rejects what it cannot fix', () => {
