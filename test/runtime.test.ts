@@ -46,6 +46,23 @@ test('without Gmail configured, nothing is started for it', async () => {
   assert.deepEqual(order, ['recover', 'socket.start', 'app.start', 'catchUp']);
 });
 
+test('Web-only and Slack+Web runtimes start in the expected order', async () => {
+  const webOnly = parts(null);
+  await startRuntime({
+    ...webOnly.runtime,
+    socket: null,
+    web: { start: async () => void webOnly.order.push('web.start') },
+  });
+  assert.deepEqual(webOnly.order, ['recover', 'web.start', 'app.start']);
+
+  const both = parts(() => new Promise(() => {}));
+  await startRuntime({
+    ...both.runtime,
+    web: { start: async () => void both.order.push('web.start') },
+  });
+  assert.deepEqual(both.order, ['recover', 'socket.start', 'web.start', 'app.start', 'catchUp', 'gmail.start']);
+});
+
 test('a Gmail watcher that starts clears the old warning', async () => {
   const { runtime, order, logs } = parts(async () => {});
   await startRuntime(runtime);

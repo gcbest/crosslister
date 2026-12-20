@@ -15,7 +15,7 @@ Runs on your Mac with Node 26 and **zero runtime dependencies**. No hosting, dat
 3. Run `opencode service restart`, so opencode's background server picks it up.
 4. Check with `browse status`, and sign in to the marketplaces you enable (e.g. eBay, Mercari, Etsy) in that Chrome profile.
 
-**2. Slack.**
+**2. Slack (optional if using the Web UI).**
 
 1. Create a private channel for this.
 2. At [api.slack.com/apps](https://api.slack.com/apps), choose *Create New App > From a manifest* and paste [slack-manifest.yaml](slack-manifest.yaml).
@@ -23,7 +23,30 @@ Runs on your Mac with Node 26 and **zero runtime dependencies**. No hosting, dat
 4. Under *OAuth & Permissions*, install the app and copy the bot token (`xoxb-...`).
 5. In the channel, run `/invite @crosslister`.
 
-**3. Configure and run.**
+You can run **Slack only**, **Web UI only** (no Slack app required), or **both together** sharing the same listings, browser queue, and sale checks.
+
+**3. Mobile Web UI (optional).**
+
+Enable the built-in mobile-first Web UI in `.env`:
+
+```sh
+WEB_ENABLED=true
+WEB_PORT=3000
+WEB_HOST=0.0.0.0
+WEB_PASSWORD=choose-a-strong-password
+```
+
+- On startup, the app prints clickable local (`http://localhost:3000`) and home Wi-Fi LAN (`http://192.168.x.x:3000`) URLs.
+- Open the LAN URL in Safari or Chrome on your phone (and tap **Add to Home Screen** for an app-like experience—zero apps to install).
+- **Remote access from anywhere via `cloudflared`**:
+  1. Set a strong `WEB_PASSWORD` in `.env` (protects all API, SSE, and photo routes with an HMAC-signed `HttpOnly` cookie and failed-login throttling). Optionally set `WEB_HOST=127.0.0.1` if you only want traffic to enter via the tunnel.
+  2. Install Cloudflare Tunnel on your Mac (`brew install cloudflared`) and run a quick tunnel:
+     ```sh
+     cloudflared tunnel --url http://127.0.0.1:3000
+     ```
+     Or configure a named Cloudflare Tunnel (`cloudflared tunnel create ...`) on your own domain for a permanent URL.
+
+**4. Configure and run.**
 
 ```sh
 cp .env.example .env    # fill in the two tokens and the channel ID
@@ -36,7 +59,7 @@ Run `npm run check` to verify the setup: configuration, opencode and its agents,
 
 For a first run, keep `PUBLISH_MODE=draft` and set `AUTO_DELIST_DRY_RUN=true`: sales that are detected are only reported, while `sold`, `delist` and `retry` in a thread still work for real.
 
-**4. Keep it running (optional).**
+**5. Keep it running (optional).**
 
 ```sh
 scripts/launchd.sh install      # start now, at login, and again after a crash

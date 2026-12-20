@@ -42,10 +42,12 @@ export function buildArgs(request: OpencodeRequest): string[] {
   return args;
 }
 
-/** Child processes never get Slack or Gmail secrets. */
+/** Child processes never get Slack, Gmail or Web UI secrets. */
 export function envWithoutSlack(): NodeJS.ProcessEnv {
   return Object.fromEntries(
-    Object.entries(process.env).filter(([key]) => !key.startsWith('SLACK_') && !key.startsWith('GMAIL_')),
+    Object.entries(process.env).filter(
+      ([key]) => !key.startsWith('SLACK_') && !key.startsWith('GMAIL_') && !key.startsWith('WEB_'),
+    ),
   );
 }
 

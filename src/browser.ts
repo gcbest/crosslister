@@ -1,4 +1,4 @@
-import { copyFile, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { chmod, copyFile, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { findJsonObjects, optionalString } from './json.ts';
@@ -64,13 +64,15 @@ export class OpencodeBrowser implements BrowserAgent {
 
   async #withStagedPhotos<T>(sourcePhotos: string[], work: (staged: string[]) => Promise<T>): Promise<T> {
     if (sourcePhotos.length === 0) return work([]);
-    // Browse may only read uploads from temp folders, so hand it copies there.
-    const staging = await realpath(await mkdtemp(path.join(tmpdir(), 'slack-crosslister-')));
+    // Browse only reads uploads from its relay's temp dir or canonical /tmp, so stage in /tmp
+    // (which works even when this app and the browse relay have different TMPDIR values).
+    const staging = await createStagingDir();
     try {
       const photos: string[] = [];
       for (const photo of sourcePhotos) {
         const copy = path.join(staging, path.basename(photo));
         await copyFile(photo, copy);
+        if (process.platform !== 'win32') await chmod(copy, 0o600);
         photos.push(copy);
       }
       return await work(photos);
@@ -126,6 +128,17 @@ export class OpencodeBrowser implements BrowserAgent {
     if (!usedBrowser(result.completedTools)) return { status: 'error', detail: NO_BROWSER };
     return { json };
   }
+}
+
+async function createStagingDir(): Promise<string> {
+  if (process.platform !== 'win32') {
+    try {
+      return await realpath(await mkdtemp(path.join('/tmp', 'slack-crosslister-')));
+    } catch {
+      // Fall back to os.tmpdir() if /tmp is unavailable.
+    }
+  }
+  return await realpath(await mkdtemp(path.join(tmpdir(), 'slack-crosslister-')));
 }
 
 function usedBrowser(tools: readonly string[]): boolean {

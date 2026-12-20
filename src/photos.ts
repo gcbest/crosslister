@@ -38,6 +38,36 @@ export function nextPhotoIndex(existingPaths: string[]): number {
   return next;
 }
 
+export interface UploadedPhoto {
+  name: string;
+  data: Buffer;
+  contentType: string;
+}
+
+/** Saves uploaded image buffers in order, converting HEIC/HEIF to JPEG when possible. */
+export async function savePhotoBuffers(
+  files: UploadedPhoto[],
+  directory: string,
+  log: Logger,
+  startIndex = 0,
+): Promise<{ photos: string[]; failures: string[] }> {
+  await mkdir(directory, { recursive: true });
+  const photos: string[] = [];
+  const failures: string[] = [];
+  for (const [index, file] of files.entries()) {
+    try {
+      const target = path.join(directory, photoFilename(startIndex + index, file.name, file.contentType));
+      await writeFile(target, file.data);
+      photos.push(await toJpegIfHeic(target, log));
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      log(`Photo ${file.name}: ${reason}`);
+      failures.push(`${file.name}: ${reason}`);
+    }
+  }
+  return { photos, failures };
+}
+
 /** Saves every image it can, in order, and reports the ones it could not. */
 export async function savePhotos(
   files: SlackFileRef[],

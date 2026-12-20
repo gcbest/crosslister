@@ -1,0 +1,17 @@
+{
+  "name": "Crosslister",
+  "short_name": "Crosslister",
+  "description": "Mobile-first marketplace crosslister",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#0891b2",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

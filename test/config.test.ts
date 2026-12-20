@@ -83,3 +83,46 @@ test('GMAIL_IMAP_PORT is only checked when Gmail is configured', () => {
   assert.equal(loadConfig({ ...VALID, ...gmail, GMAIL_IMAP_PORT: '1993' }).gmail?.port, 1993);
   assert.throws(() => loadConfig({ ...VALID, ...gmail, GMAIL_IMAP_PORT: 'not-a-port' }), /GMAIL_IMAP_PORT/);
 });
+
+test('Web UI config supports Web-only, Slack-only, and Slack + Web modes', () => {
+  // Slack-only
+  const slackOnly = loadConfig(VALID);
+  assert.ok(slackOnly.slack);
+  assert.equal(slackOnly.web, undefined);
+
+  // Web-only via WEB_ENABLED=true
+  const webEnabled = loadConfig({ WEB_ENABLED: 'true' });
+  assert.equal(webEnabled.slack, undefined);
+  assert.deepEqual(webEnabled.web, { port: 3000, host: '0.0.0.0' });
+
+  // Web-only via WEB_PORT alone
+  const webByPort = loadConfig({ WEB_PORT: '8080', WEB_HOST: '127.0.0.1', WEB_PASSWORD: 'secret-web-password' });
+  assert.equal(webByPort.slack, undefined);
+  assert.deepEqual(webByPort.web, { port: 8080, host: '127.0.0.1', password: 'secret-web-password' });
+
+  // Both Slack + Web
+  const both = loadConfig({ ...VALID, WEB_ENABLED: 'true', WEB_PORT: '3100', WEB_PASSWORD: 'pw' });
+  assert.ok(both.slack);
+  assert.deepEqual(both.web, { port: 3100, host: '0.0.0.0', password: 'pw' });
+
+  // Explicit WEB_ENABLED=false turns Web off even if WEB_PORT is set
+  const disabled = loadConfig({ ...VALID, WEB_ENABLED: 'false', WEB_PORT: '3000' });
+  assert.equal(disabled.web, undefined);
+  assert.ok(disabled.slack);
+
+  // Partial Slack config with Web UI still reports missing Slack keys
+  assert.throws(() => loadConfig({ WEB_ENABLED: 'true', SLACK_BOT_TOKEN: 'xoxb-1' }), /SLACK_APP_TOKEN[\s\S]*SLACK_CHANNEL_ID/);
+
+  // Invalid Web settings are reported without echoing WEB_PASSWORD
+  assert.throws(
+    () => loadConfig({ WEB_ENABLED: 'true', WEB_PORT: '99999', WEB_HOST: 'bad host', WEB_PASSWORD: 'my\nsecretwebpass' }),
+    (error: Error) => {
+      assert.match(error.message, /WEB_PORT/);
+      assert.match(error.message, /WEB_HOST/);
+      assert.match(error.message, /WEB_PASSWORD/);
+      assert.doesNotMatch(error.message, /secretwebpass/);
+      return true;
+    },
+  );
+  assert.throws(() => loadConfig({ ...VALID, WEB_ENABLED: 'maybe' }), /WEB_ENABLED/);
+});

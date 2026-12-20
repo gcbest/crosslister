@@ -187,3 +187,31 @@ test('preflight checks Gmail IMAP when configured, and redacts its password on f
   assert.match(failGmail!.detail, /\[redacted\]/);
   assert.doesNotMatch(failGmail!.detail, /appsecretpassword/);
 });
+
+test('preflight supports Web-only mode and checks Web UI password posture', async (t) => {
+  const { deps } = setUp(t, {
+    env: {
+      SLACK_BOT_TOKEN: undefined,
+      SLACK_APP_TOKEN: undefined,
+      SLACK_CHANNEL_ID: undefined,
+      WEB_ENABLED: 'true',
+      WEB_PORT: '3000',
+    },
+  });
+  const warnResults = await runPreflight({ ...deps, slack: () => assert.fail('Slack must not be called in Web-only mode') });
+  assert.equal(hasFailure(warnResults), false);
+  const webWarn = warnResults.find((result) => result.name === 'Web UI');
+  assert.equal(webWarn?.status, 'warn');
+  assert.match(webWarn!.detail, /no WEB_PASSWORD set/);
+
+  const secureResults = await runPreflight({
+    ...deps,
+    env: { ...deps.env, WEB_PASSWORD: 'super-secret-web-pass' },
+    slack: () => assert.fail('Slack must not be called in Web-only mode'),
+  });
+  assert.equal(hasFailure(secureResults), false);
+  const webPass = secureResults.find((result) => result.name === 'Web UI');
+  assert.equal(webPass?.status, 'pass');
+  assert.match(webPass!.detail, /password protected/);
+  assert.doesNotMatch(formatReport(secureResults), /super-secret-web-pass/);
+});

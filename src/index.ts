@@ -14,28 +14,32 @@ import { SlackApi } from './slack-api.ts';
 import { SlackSocket } from './slack-socket.ts';
 import { ListingStore } from './store.ts';
 import type { Logger } from './types.ts';
+import { ActivityLog, createMessageBridge } from './web/activity.ts';
+import { WebServer } from './web/server.ts';
 
 const log = (message: string) => console.log(`${new Date().toISOString()} ${message}`);
 
-/** What `startRuntime` needs, so the start-up order can be tested without Slack, Gmail or Chrome. */
+/** What `startRuntime` needs, so the start-up order can be tested without Slack, Gmail, Web or Chrome. */
 export interface Runtime {
   app: Pick<App, 'recover' | 'start' | 'catchUp' | 'gmailReady'>;
-  socket: { start(): Promise<void> };
+  socket?: { start(): Promise<void> } | null;
+  web?: { start(): Promise<void> } | null;
   gmail: { start(): Promise<void> } | null;
   log: Logger;
 }
 
 /**
- * Brings the app up. Slack comes first and catch-up is never held up by Gmail: Gmail starts in the
- * background, so a network outage at boot or a slow mailbox sync cannot delay Slack or sale checks.
+ * Brings the app up. Slack and Web UI come first and catch-up is never held up by Gmail: Gmail starts in the
+ * background, so a network outage at boot or a slow mailbox sync cannot delay Slack, Web UI, or sale checks.
  * A fatal Gmail error (bad password, missing label) reaches the app through the watcher's
  * `onFatalError`; it never crashes the process, which under launchd would take Slack down with it.
  */
-export async function startRuntime({ app, socket, gmail, log }: Runtime): Promise<void> {
+export async function startRuntime({ app, socket, web, gmail, log }: Runtime): Promise<void> {
   await app.recover();
-  await socket.start();
+  if (socket) await socket.start();
+  if (web) await web.start();
   app.start();
-  await app.catchUp();
+  if (socket) await app.catchUp();
   if (!gmail) return;
   gmail.start().then(
     () => {
@@ -97,15 +101,31 @@ async function main(): Promise<void> {
   const store = new ListingStore(path.join(config.dataDir, 'listings.json'));
   await store.load();
   const queue = new JobQueue();
-  const slack = new SlackApi(config.slackBotToken);
   const runner = new OpencodeCli(config.opencodeBin, PROJECT_ROOT, log);
-  const { userId } = await slack.authTest();
+  const activity = config.web
+    ? new ActivityLog({
+        file: path.join(config.dataDir, 'activity.json'),
+        resolveListingId: (threadTs) => store.findByThread(threadTs)?.id,
+        log,
+      })
+    : null;
+  if (activity) await activity.load();
+
+  let realSlack: SlackApi | undefined;
+  let botUserId = 'web-bot';
+  if (config.slack) {
+    realSlack = new SlackApi(config.slack.botToken);
+    const auth = await realSlack.authTest();
+    botUserId = auth.userId;
+  }
+
+  const slackClient = activity ? createMessageBridge({ slack: realSlack, activity, store }) : realSlack!;
 
   const app = new App(
     {
-      channelId: config.slackChannelId,
-      botUserId: userId,
-      allowedUserIds: config.allowedUserIds,
+      channelId: config.slack?.channelId ?? 'web',
+      botUserId,
+      allowedUserIds: config.slack?.allowedUserIds ?? [],
       platforms: config.platforms,
       publishMode: config.publishMode,
       saleCheckIntervalMinutes: config.saleCheckIntervalMinutes,
@@ -113,7 +133,7 @@ async function main(): Promise<void> {
       dataDir: config.dataDir,
     },
     {
-      slack,
+      slack: slackClient,
       store,
       queue,
       log,
@@ -121,14 +141,32 @@ async function main(): Promise<void> {
       browser: new OpencodeBrowser(runner, { model: config.browserModel, timeoutMs: config.browserTimeoutMs }),
       // Photos of listings posted as links: marketplace image hosts only, and never with the Slack token.
       images: (url) => fetchRemoteImage(url),
+      ...(activity ? { onUserMessage: (event) => void activity.record({ role: 'user', ...event }) } : {}),
     },
   );
-  const socket = new SlackSocket({
-    appToken: config.slackAppToken,
-    onEvent: (payload) => app.handleEvent(payload),
-    onReconnect: () => app.catchUp(),
-    log,
-  });
+  const socket = config.slack
+    ? new SlackSocket({
+        appToken: config.slack.appToken,
+        onEvent: (payload) => app.handleEvent(payload),
+        onReconnect: () => app.catchUp(),
+        log,
+      })
+    : null;
+  const web = config.web
+    ? new WebServer({
+        host: config.web.host,
+        port: config.web.port,
+        password: config.web.password,
+        dataDir: config.dataDir,
+        slackEnabled: Boolean(config.slack),
+        gmailEnabled: Boolean(config.gmail),
+        app,
+        store,
+        queue,
+        activity: activity!,
+        log,
+      })
+    : null;
   const gmail = config.gmail
     ? new GmailImapWatcher({
         ...config.gmail,
@@ -148,27 +186,35 @@ async function main(): Promise<void> {
     if (stopping) process.exit(1); // second Ctrl-C: leave now
     stopping = true;
     log(`${signal}: shutting down`);
-    socket.stop();
+    socket?.stop();
+    const stopWeb = web ? web.stop() : Promise.resolve();
     gmail?.stop();
     app.stop();
     queue.stop();
     runner.stop();
-    await Promise.race([app.idle(), new Promise((resolve) => setTimeout(resolve, 15_000))]);
+    await Promise.race([Promise.allSettled([app.idle(), stopWeb]), new Promise((resolve) => setTimeout(resolve, 15_000))]);
     process.exit(0);
   };
   process.on('SIGINT', () => void shutDown('SIGINT'));
   process.on('SIGTERM', () => void shutDown('SIGTERM'));
 
-  // Listing can wait for a fix, so problems here are reported without holding up Slack.
+  // Listing can wait for a fix, so problems here are reported without holding up Slack or Web UI.
   void localChecks().then((results) => {
     for (const { status, name, detail } of results) if (status !== 'pass') log(`${status.toUpperCase()} ${name}: ${detail}`);
   });
 
   const checks = config.saleCheckIntervalMinutes > 0 ? `every ${config.saleCheckIntervalMinutes} min` : 'off';
   const gmailNote = config.gmail ? ` Gmail watch: ${config.gmail.mailbox} (IMAP IDLE, starting in the background).` : '';
-  await startRuntime({ app, socket, gmail, log });
+  await startRuntime({ app, socket, web, gmail, log });
+  if (web) {
+    const urls = web.urls;
+    const lan = urls.lan.length > 0 ? ` | LAN: ${urls.lan.join(', ')}` : '';
+    const authNote = web.authEnabled ? 'password protected' : 'no WEB_PASSWORD set';
+    log(`Web UI ready: ${urls.local}${lan} (${authNote}).`);
+  }
+  const listeningNote = config.slack ? `Listening in ${config.slack.channelId}.` : 'Running in Web UI mode (Slack disabled).';
   log(
-    `Listening in ${config.slackChannelId}. Platforms: ${config.platforms.join(', ')}. Publish mode: ${config.publishMode}. Sale checks: ${checks}.${gmailNote}${config.autoDelistDryRun ? ' Automatic delisting is a dry run.' : ''}`,
+    `${listeningNote} Platforms: ${config.platforms.join(', ')}. Publish mode: ${config.publishMode}. Sale checks: ${checks}.${gmailNote}${config.autoDelistDryRun ? ' Automatic delisting is a dry run.' : ''}`,
   );
 }
 

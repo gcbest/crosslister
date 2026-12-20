@@ -1,0 +1,547 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import type { TestContext } from 'node:test';
+import { App } from '../src/app.ts';
+import type { AppOptions } from '../src/app.ts';
+import { JobQueue } from '../src/queue.ts';
+import { ListingStore } from '../src/store.ts';
+import type { Listing } from '../src/types.ts';
+import { ActivityLog, createMessageBridge } from '../src/web/activity.ts';
+import { AuthManager } from '../src/web/auth.ts';
+import { discoverUrls, WebServer } from '../src/web/server.ts';
+import type { WebListing } from '../src/web/server.ts';
+import { detectImageType } from '../src/web/uploads.ts';
+import type { MultipartLimits } from '../src/web/uploads.ts';
+import {
+  BOT,
+  CHANNEL,
+  DRAFT,
+  EBAY_LINK,
+  FakeBrowser,
+  FakeDrafts,
+  FakeImages,
+  FakeSlack,
+  makeListing,
+  tempDir,
+} from './helpers.ts';
+
+// Minimal valid image headers for upload tests
+const JPEG_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
+const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]);
+const WEBP_BYTES = Buffer.from('RIFF\x12\x00\x00\x00WEBPVP8 ', 'latin1');
+
+interface WebHarnessOptions {
+  password?: string;
+  withSlack?: boolean;
+  listings?: Listing[];
+  appOptions?: Partial<AppOptions>;
+  auth?: AuthManager;
+  uploadLimits?: MultipartLimits;
+}
+
+async function webHarness(t: TestContext, options: WebHarnessOptions = {}) {
+  const dataDir = tempDir(t);
+  const store = new ListingStore(path.join(dataDir, 'listings.json'));
+  for (const listing of options.listings ?? []) await store.insert(listing);
+  const queue = new JobQueue();
+  const drafts = new FakeDrafts();
+  const browser = new FakeBrowser();
+  const images = new FakeImages();
+  const realSlack = options.withSlack ? new FakeSlack() : undefined;
+  const activity = new ActivityLog({
+    file: path.join(dataDir, 'activity.json'),
+    resolveListingId: (threadTs) => store.findByThread(threadTs)?.id,
+  });
+  const slackBridge = createMessageBridge({ slack: realSlack, activity, store });
+
+  const app = new App(
+    {
+      channelId: options.withSlack ? CHANNEL : 'web',
+      botUserId: BOT,
+      allowedUserIds: [],
+      publishMode: 'draft',
+      saleCheckIntervalMinutes: 0,
+      dryRun: false,
+      dataDir,
+      ...options.appOptions,
+    },
+    {
+      slack: slackBridge,
+      store,
+      queue,
+      drafts,
+      browser,
+      log: () => {},
+      images: (url) => images.download(url),
+      onUserMessage: (event) => void activity.record({ role: 'user', ...event }),
+    },
+  );
+
+  const server = new WebServer({
+    host: '127.0.0.1',
+    port: 0,
+    password: options.password,
+    dataDir,
+    slackEnabled: Boolean(realSlack),
+    gmailEnabled: false,
+    app,
+    store,
+    queue,
+    activity,
+    auth: options.auth,
+    uploadLimits: options.uploadLimits,
+    heartbeatMs: 0,
+  });
+  await server.start();
+  t.after(async () => {
+    app.stop();
+    await server.stop();
+  });
+
+  const baseUrl = `http://127.0.0.1:${server.port}`;
+  return { server, baseUrl, app, store, queue, drafts, browser, images, slack: realSlack, activity, dataDir };
+}
+
+function extractCookie(res: Response): string {
+  const setCookie = res.headers.get('set-cookie') ?? '';
+  return setCookie.split(';')[0] ?? '';
+}
+
+test('serves mobile PWA shell, manifest, icon, and security headers', async (t) => {
+  const h = await webHarness(t);
+
+  const home = await fetch(`${h.baseUrl}/`);
+  assert.equal(home.status, 200);
+  assert.match(home.headers.get('content-type') ?? '', /text\/html/);
+  assert.equal(home.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(home.headers.get('x-frame-options'), 'DENY');
+  const html = await home.text();
+  assert.match(html, /name="viewport"/);
+  assert.match(html, /apple-mobile-web-app-capable/);
+  assert.match(html, /rel="manifest" href="\/manifest\.webmanifest"/);
+
+  const manifest = await fetch(`${h.baseUrl}/manifest.webmanifest`);
+  assert.equal(manifest.status, 200);
+  const manifestJson = (await manifest.json()) as { display?: string; name?: string };
+  assert.equal(manifestJson.display, 'standalone');
+  assert.equal(manifestJson.name, 'Crosslister');
+
+  const icon = await fetch(`${h.baseUrl}/icon.svg`);
+  assert.equal(icon.status, 200);
+  assert.match(icon.headers.get('content-type') ?? '', /image\/svg\+xml/);
+});
+
+test('authentication protects all API, SSE, and photo routes, signs HttpOnly cookies, and throttles failures', async (t) => {
+  let clock = 1_700_000_000_000;
+  const auth = new AuthManager({
+    password: 'my-strong-password',
+    maxFailedAttempts: 3,
+    lockWindowMs: 60_000,
+    sessionTtlMs: 3600_000,
+    now: () => clock,
+  });
+
+  const h = await webHarness(t, { auth });
+  const photoDir = path.join(h.dataDir, 'photos', 'item-1');
+  mkdirSync(photoDir, { recursive: true });
+  const photoPath = path.join(photoDir, '01-front.jpg');
+  writeFileSync(photoPath, JPEG_BYTES);
+  await h.store.insert(makeListing({ id: 'item-1', threadTs: 'web-item-1', photos: [photoPath] }));
+
+  // Unauthenticated checks
+  const status0 = (await (await fetch(`${h.baseUrl}/api/auth/status`)).json()) as { authRequired: boolean; authenticated: boolean };
+  assert.deepEqual(status0, { authRequired: true, authenticated: false });
+
+  for (const [method, url] of [
+    ['GET', '/api/state'],
+    ['GET', '/api/listings'],
+    ['GET', '/api/events'],
+    ['POST', '/api/sales/check'],
+    ['GET', '/api/listings/item-1/photos/01-front.jpg'],
+  ] as const) {
+    const res = await fetch(`${h.baseUrl}${url}`, { method });
+    assert.equal(res.status, 401, `${method} ${url} must require auth`);
+  }
+
+  // Wrong password triggers throttling after 3 failures (scoped by CF-Connecting-IP when behind loopback cloudflared)
+  for (let i = 0; i < 3; i += 1) {
+    const bad = await fetch(`${h.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.10' },
+      body: JSON.stringify({ password: 'wrong' }),
+    });
+    assert.equal(bad.status, 401);
+  }
+  const throttled = await fetch(`${h.baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.10' },
+    body: JSON.stringify({ password: 'my-strong-password' }),
+  });
+  assert.equal(throttled.status, 429);
+  assert.ok(Number(throttled.headers.get('retry-after')) > 0);
+
+  // Another IP is not blocked; proxy HTTPS header adds Secure cookie attribute
+  const loginHttps = await fetch(`${h.baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'cf-connecting-ip': '203.0.113.20',
+      'x-forwarded-proto': 'https',
+    },
+    body: JSON.stringify({ password: 'my-strong-password' }),
+  });
+  assert.equal(loginHttps.status, 200);
+  const rawSetCookie = loginHttps.headers.get('set-cookie') ?? '';
+  assert.match(rawSetCookie, /HttpOnly/);
+  assert.match(rawSetCookie, /SameSite=Lax/);
+  assert.match(rawSetCookie, /; Secure/);
+
+  const cookie = extractCookie(loginHttps);
+
+  // Plain LAN HTTP login omits Secure so Safari/Chrome on LAN stores it
+  clock += 61_000; // throttle window expired for 203.0.113.10
+  const loginLan = await fetch(`${h.baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.10' },
+    body: JSON.stringify({ password: 'my-strong-password' }),
+  });
+  assert.equal(loginLan.status, 200);
+  assert.doesNotMatch(loginLan.headers.get('set-cookie') ?? '', /; Secure/);
+
+  // Authenticated requests succeed
+  const stateRes = await fetch(`${h.baseUrl}/api/state`, { headers: { cookie } });
+  assert.equal(stateRes.status, 200);
+
+  const photoRes = await fetch(`${h.baseUrl}/api/listings/item-1/photos/01-front.jpg`, { headers: { cookie } });
+  assert.equal(photoRes.status, 200);
+  assert.deepEqual(Buffer.from(await photoRes.arrayBuffer()), JPEG_BYTES);
+
+  // Tampered cookie is rejected
+  const tampered = `${cookie.slice(0, -4)}XXXX`;
+  const badCookieRes = await fetch(`${h.baseUrl}/api/state`, { headers: { cookie: tampered } });
+  assert.equal(badCookieRes.status, 401);
+
+  // Cross-origin mutating request is rejected
+  const csrfRes = await fetch(`${h.baseUrl}/api/sales/check`, {
+    method: 'POST',
+    headers: { cookie, origin: 'https://evil.example' },
+  });
+  assert.equal(csrfRes.status, 403);
+
+  // Expired cookie is rejected
+  clock += 4000_000;
+  const expiredRes = await fetch(`${h.baseUrl}/api/state`, { headers: { cookie } });
+  assert.equal(expiredRes.status, 401);
+
+  // Logout clears cookie
+  const logoutRes = await fetch(`${h.baseUrl}/api/auth/logout`, { method: 'POST', headers: { cookie } });
+  assert.equal(logoutRes.status, 200);
+  assert.match(logoutRes.headers.get('set-cookie') ?? '', /Max-Age=0/);
+});
+
+test('image upload validation accepts genuine images and rejects spoofed, SVG, or oversized files', async (t) => {
+  assert.equal(detectImageType(JPEG_BYTES), 'image/jpeg');
+  assert.equal(detectImageType(PNG_BYTES), 'image/png');
+  assert.equal(detectImageType(WEBP_BYTES), 'image/webp');
+  assert.equal(detectImageType(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>')), null);
+  assert.equal(detectImageType(Buffer.from('<html><body>not an image</body></html>')), null);
+
+  const h = await webHarness(t, { uploadLimits: { maxPhotoBytes: 1024, maxTotalBytes: 2048 } });
+
+  // Spoofed HTML claiming image/jpeg is rejected
+  const badForm = new FormData();
+  badForm.append('photos', new Blob(['<html>evil</html>'], { type: 'image/jpeg' }), 'fake.jpg');
+  const badRes = await fetch(`${h.baseUrl}/api/listings`, { method: 'POST', body: badForm });
+  assert.equal(badRes.status, 400);
+
+  // SVG is rejected
+  const svgForm = new FormData();
+  svgForm.append('photos', new Blob(['<svg></svg>'], { type: 'image/svg+xml' }), 'pic.svg');
+  const svgRes = await fetch(`${h.baseUrl}/api/listings`, { method: 'POST', body: svgForm });
+  assert.equal(svgRes.status, 400);
+
+  // Oversized image is rejected with 413
+  const bigForm = new FormData();
+  const oversized = Buffer.concat([JPEG_BYTES, Buffer.alloc(1500)]);
+  bigForm.append('photos', new Blob([oversized], { type: 'image/jpeg' }), 'huge.jpg');
+  const bigRes = await fetch(`${h.baseUrl}/api/listings`, { method: 'POST', body: bigForm });
+  assert.equal(bigRes.status, 413);
+});
+
+test('photo upload creates a draft, serves photos safely, and blocks traversal or unlisted files', async (t) => {
+  const h = await webHarness(t);
+
+  const form = new FormData();
+  form.append('note', '$45, Patagonia Medium');
+  form.append('photos', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'Front Pic.jpg');
+  form.append('photos', new Blob([PNG_BYTES], { type: 'image/png' }), 'Tag.png');
+
+  const createRes = await fetch(`${h.baseUrl}/api/listings`, { method: 'POST', body: form });
+  assert.equal(createRes.status, 201);
+  const created = (await createRes.json()) as { listing: WebListing };
+  assert.equal(created.listing.status, 'drafting');
+  assert.equal(created.listing.photos.length, 2);
+  assert.equal(created.listing.photos[0]!.filename, '01-front-pic.jpg');
+  assert.equal(created.listing.photos[1]!.filename, '02-tag.png');
+  // Raw filesystem paths are never exposed in the API response
+  assert.doesNotMatch(JSON.stringify(created.listing), new RegExp(h.dataDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+
+  await h.app.idle();
+  assert.equal(h.drafts.created.length, 1);
+  assert.equal(h.drafts.created[0]!.note, '$45, Patagonia Medium');
+
+  const detailRes = await fetch(`${h.baseUrl}/api/listings/${created.listing.id}`);
+  assert.equal(detailRes.status, 200);
+  const detail = (await detailRes.json()) as { listing: WebListing };
+  assert.equal(detail.listing.status, 'review');
+  assert.equal(detail.listing.draft?.title, DRAFT.title);
+
+  // Valid photo serves with exact bytes and safe MIME type
+  const photoRes = await fetch(`${h.baseUrl}${detail.listing.photos[1]!.url}`);
+  assert.equal(photoRes.status, 200);
+  assert.equal(photoRes.headers.get('content-type'), 'image/png');
+  assert.deepEqual(Buffer.from(await photoRes.arrayBuffer()), PNG_BYTES);
+
+  // Extra unlisted file in the same directory or parent directory cannot be read
+  writeFileSync(path.join(h.dataDir, 'photos', created.listing.id, 'secret.txt'), 'nope');
+  const unlisted = await fetch(`${h.baseUrl}/api/listings/${created.listing.id}/photos/secret.txt`);
+  assert.equal(unlisted.status, 404);
+
+  const traversal = await fetch(`${h.baseUrl}/api/listings/${created.listing.id}/photos/..%2F..%2Flistings.json`);
+  assert.equal(traversal.status, 400);
+});
+
+test('structured draft editing, photo management, commands, AI edits, link import, and Check Sales work through App', async (t) => {
+  const h = await webHarness(t);
+
+  // 1. Create listing from photos
+  const form = new FormData();
+  form.append('photos', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'a.jpg');
+  form.append('photos', new Blob([PNG_BYTES], { type: 'image/png' }), 'b.png');
+  const created = ((await (await fetch(`${h.baseUrl}/api/listings`, { method: 'POST', body: form })).json()) as { listing: WebListing }).listing;
+  await h.app.idle();
+
+  // 2. Structured draft editor (including per-site prices)
+  const editRes = await fetch(`${h.baseUrl}/api/listings/${created.id}/draft`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      title: 'Patagonia Fleece Updated',
+      price: 50,
+      platformPrices: { ebay: 55, mercari: 50 },
+      condition: 'Like New',
+      shippingTier: 'heavy',
+      flaws: '',
+    }),
+  });
+  assert.equal(editRes.status, 200);
+  const edited = ((await editRes.json()) as { listing: WebListing }).listing;
+  assert.equal(edited.draft?.title, 'Patagonia Fleece Updated');
+  assert.equal(edited.draft?.price, 50);
+  assert.deepEqual(edited.draft?.platformPrices, { ebay: 55 }); // mercari equal to base price is pruned
+  assert.equal(edited.draft?.condition, 'Like New');
+  assert.equal(edited.draft?.shippingTier, 'heavy');
+  assert.equal(edited.draft?.flaws, undefined);
+
+  // Invalid draft patch returns 400
+  const badPatch = await fetch(`${h.baseUrl}/api/listings/${created.id}/draft`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ price: -5 }),
+  });
+  assert.equal(badPatch.status, 400);
+
+  // 3. Cover & add photos & remove photo
+  await fetch(`${h.baseUrl}/api/listings/${created.id}/command`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ text: 'cover 2' }),
+  });
+  assert.equal(h.store.get(created.id)!.photos.map((p) => path.basename(p))[0], '02-b.png');
+
+  const addForm = new FormData();
+  addForm.append('photos', new Blob([WEBP_BYTES], { type: 'image/webp' }), 'c.webp');
+  const addRes = await fetch(`${h.baseUrl}/api/listings/${created.id}/photos`, { method: 'POST', body: addForm });
+  assert.equal(addRes.status, 200);
+  assert.equal(h.store.get(created.id)!.photos.length, 3);
+
+  await fetch(`${h.baseUrl}/api/listings/${created.id}/command`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ text: 'remove photo 3' }),
+  });
+  assert.equal(h.store.get(created.id)!.photos.length, 2);
+
+  // 4. Go live via command
+  const goRes = await fetch(`${h.baseUrl}/api/listings/${created.id}/command`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ text: 'go live' }),
+  });
+  assert.equal(goRes.status, 200);
+  await h.app.idle();
+  assert.deepEqual(h.browser.calls, ['publish ebay live', 'publish mercari live']);
+  assert.equal(h.store.get(created.id)!.status, 'listed');
+
+  // 5. Free-text AI edit works on a listed item via Web UI command box
+  const aiRes = await fetch(`${h.baseUrl}/api/listings/${created.id}/command`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ text: 'mention smoke-free home' }),
+  });
+  assert.equal(aiRes.status, 200);
+  assert.equal(h.drafts.revised.at(-1), 'mention smoke-free home');
+  assert.equal(h.store.get(created.id)!.draft?.title, 'Revised by AI');
+
+  // 6. Global Check Sales detects a sale and delists the other platform
+  h.browser.onSales = (platform) =>
+    platform === 'ebay'
+      ? { status: 'ok', items: [{ title: 'Revised by AI', platformItemId: '111111111111' }] }
+      : { status: 'ok', items: [] };
+  const salesRes = await fetch(`${h.baseUrl}/api/sales/check`, { method: 'POST' });
+  assert.equal(salesRes.status, 202);
+  await h.app.idle();
+  assert.equal(h.store.get(created.id)!.status, 'sold');
+  assert.deepEqual(h.store.get(created.id)!.delistedFrom, ['mercari']);
+
+  // 7. Import from existing listing link + duplicate detection
+  const importRes = await fetch(`${h.baseUrl}/api/listings/import`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ text: `${EBAY_LINK} review` }),
+  });
+  assert.equal(importRes.status, 201);
+  const imported = ((await importRes.json()) as { listing: WebListing }).listing;
+  await h.app.idle();
+  assert.equal(h.store.get(imported.id)!.importFrom?.status, 'done');
+  assert.equal(h.store.get(imported.id)!.platforms.ebay?.status, 'published');
+  assert.equal(h.store.get(imported.id)!.platforms.mercari?.status, 'pending');
+
+  const dupRes = await fetch(`${h.baseUrl}/api/listings/import`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ text: EBAY_LINK }),
+  });
+  assert.equal(dupRes.status, 200);
+  const dup = (await dupRes.json()) as { listing: WebListing; duplicate?: boolean };
+  assert.equal(dup.duplicate, true);
+  assert.equal(dup.listing.id, imported.id);
+});
+
+test('SSE streams initial state, live listing updates, activity messages, and queue updates', async (t) => {
+  const h = await webHarness(t);
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+
+  const res = await fetch(`${h.baseUrl}/api/events`, { signal: controller.signal });
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type') ?? '', /text\/event-stream/);
+  assert.equal(res.headers.get('x-accel-buffering'), 'no');
+
+  const reader = res.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  const events: { event: string; data: unknown }[] = [];
+
+  const readUntil = async (predicate: () => boolean, timeoutMs = 4000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error(`Timed out waiting for SSE event. Got: ${events.map((e) => e.event).join(', ')}`);
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let sep: number;
+      while ((sep = buffer.indexOf('\n\n')) !== -1) {
+        const raw = buffer.slice(0, sep);
+        buffer = buffer.slice(sep + 2);
+        let event = 'message';
+        let data = '';
+        for (const line of raw.split('\n')) {
+          if (line.startsWith('event:')) event = line.slice(6).trim();
+          else if (line.startsWith('data:')) data += line.slice(5).trim();
+        }
+        if (data) events.push({ event, data: JSON.parse(data) });
+      }
+    }
+  };
+
+  await readUntil(() => events.some((e) => e.event === 'state'));
+
+  // Trigger a listing upload + go live while SSE is connected
+  const form = new FormData();
+  form.append('photos', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'pic.jpg');
+  const created = ((await (await fetch(`${h.baseUrl}/api/listings`, { method: 'POST', body: form })).json()) as { listing: WebListing }).listing;
+  await h.app.idle();
+
+  await fetch(`${h.baseUrl}/api/listings/${created.id}/command`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ text: 'go live' }),
+  });
+  await h.app.idle();
+
+  await readUntil(
+    () =>
+      events.some((e) => e.event === 'queue') &&
+      events.some((e) => e.event === 'activity' && /eBay: live/.test(String((e.data as { text?: string }).text ?? ''))) &&
+      events.some(
+        (e) =>
+          e.event === 'listings' &&
+          ((e.data as { listings: WebListing[] }).listings.find((l) => l.id === created.id)?.status ?? '') === 'listed',
+      ),
+  );
+
+  controller.abort();
+});
+
+test('Slack + Web UI coexistence routes Slack threads to Slack and Web threads only to Web', async (t) => {
+  const slackListing = makeListing({
+    id: 'from-slack',
+    channel: CHANNEL,
+    threadTs: '1700000000.000100',
+    status: 'review',
+    platforms: {
+      ebay: { status: 'pending', attempts: 0, updatedAt: '2026-11-01T00:00:00.000Z' },
+      mercari: { status: 'pending', attempts: 0, updatedAt: '2026-11-01T00:00:00.000Z' },
+    },
+  });
+  const h = await webHarness(t, { withSlack: true, listings: [slackListing] });
+
+  // Acting on a Slack-created listing from Web UI posts replies to Slack thread AND records in Web activity
+  await fetch(`${h.baseUrl}/api/listings/from-slack/command`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ text: 'price 42' }),
+  });
+  assert.ok(h.slack!.posts.some((p) => p.threadTs === '1700000000.000100' && /\$42/.test(p.text)));
+  assert.ok(h.activity.forListing('from-slack').some((entry) => entry.role === 'bot' && /\$42/.test(entry.text)));
+
+  // Creating a listing from Web UI does NOT send fake `web-...` threadTs to Slack
+  const beforeCount = h.slack!.posts.length;
+  const form = new FormData();
+  form.append('photos', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'local.jpg');
+  const created = ((await (await fetch(`${h.baseUrl}/api/listings`, { method: 'POST', body: form })).json()) as { listing: WebListing }).listing;
+  await h.app.idle();
+  assert.equal(h.slack!.posts.length, beforeCount, 'web-created threads stay out of Slack thread replies');
+  assert.ok(h.activity.forListing(created.id).some((entry) => entry.role === 'bot' && /Draft:/.test(entry.text)));
+
+  // Global channel commands (like Check Sales) still notify both Slack and Web UI
+  await fetch(`${h.baseUrl}/api/sales/check`, { method: 'POST' });
+  await h.app.idle();
+  assert.ok(h.slack!.posts.some((p) => p.threadTs === undefined && /No live listings/.test(p.text)));
+  assert.ok(h.activity.all().some((entry) => entry.role === 'bot' && /No live listings/.test(entry.text)));
+});
+
+test('discoverUrls returns localhost and LAN URLs appropriately', () => {
+  const loopback = discoverUrls('127.0.0.1', 3000);
+  assert.deepEqual(loopback, { local: 'http://localhost:3000', lan: [] });
+
+  const wildcard = discoverUrls('0.0.0.0', 3456);
+  assert.equal(wildcard.local, 'http://localhost:3456');
+  for (const url of wildcard.lan) assert.match(url, /^http:\/\/\d+\.\d+\.\d+\.\d+:3456$/);
+
+  const custom = discoverUrls('192.168.1.50', 8080);
+  assert.deepEqual(custom, { local: 'http://192.168.1.50:8080', lan: [] });
+});

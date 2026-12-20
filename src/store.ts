@@ -31,10 +31,19 @@ export function compareTs(a: string, b: string): number {
 export class ListingStore {
   readonly #file: string;
   readonly #writes = new JobQueue();
+  readonly #listeners = new Set<() => void>();
   #data: StoreData = { version: 1, listings: [], alerts: {} };
 
   constructor(file: string) {
     this.#file = file;
+  }
+
+  /** Called after every committed write. Returns an unsubscribe callback. */
+  subscribe(listener: () => void): () => void {
+    this.#listeners.add(listener);
+    return () => {
+      this.#listeners.delete(listener);
+    };
   }
 
   async load(): Promise<void> {
@@ -169,6 +178,13 @@ export class ListingStore {
         throw error;
       }
       this.#data = next; // only after it is safely on disk
+      for (const listener of [...this.#listeners]) {
+        try {
+          listener();
+        } catch {
+          // Never let a UI subscriber break persistence.
+        }
+      }
       return result;
     });
   }

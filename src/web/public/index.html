@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0891b2">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Crosslister">
+  <title>Crosslister</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <!-- Login screen (shown only when WEB_PASSWORD is set and session is unauthenticated) -->
+  <main id="login-view" class="login-view hidden">
+    <section class="login-card">
+      <img src="/icon.svg" alt="Crosslister" class="login-icon" width="56" height="56">
+      <h1>Crosslister</h1>
+      <p class="muted">Sign in to manage your listings.</p>
+      <form id="login-form" class="stack">
+        <label class="field">
+          <span>Password</span>
+          <input id="login-password" name="password" type="password" autocomplete="current-password" required autofocus placeholder="Enter password">
+        </label>
+        <p id="login-error" class="error-text hidden" role="alert"></p>
+        <button id="login-submit" type="submit" class="btn btn-primary btn-block">Sign In</button>
+      </form>
+    </section>
+  </main>
+
+  <!-- Main authenticated app -->
+  <div id="app-view" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <button id="nav-home" type="button" class="brand-btn" aria-label="Home">
+          <img src="/icon.svg" alt="" width="28" height="28">
+          <span class="brand-title">Crosslister</span>
+          <span id="sse-dot" class="sse-dot" title="Connecting..."></span>
+        </button>
+        <div class="topbar-actions">
+          <button id="btn-check-sales" type="button" class="btn btn-secondary btn-sm">Check Sales</button>
+          <button id="btn-new" type="button" class="btn btn-primary btn-sm">+ New</button>
+          <button id="btn-logout" type="button" class="btn btn-ghost btn-sm hidden" title="Sign out">Out</button>
+        </div>
+      </div>
+    </header>
+
+    <main id="main-content" class="main-content"></main>
+  </div>
+
+  <!-- Reusable bottom sheet modal -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h2 id="modal-title"></h2>
+        <button id="modal-close" type="button" class="btn btn-ghost btn-sm" aria-label="Close">Close</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Full-size photo lightbox -->
+  <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="Photo preview">
+    <button id="lightbox-close" type="button" class="lightbox-close" aria-label="Close">&times;</button>
+    <img id="lightbox-img" alt="Listing photo">
+    <p id="lightbox-caption" class="lightbox-caption"></p>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

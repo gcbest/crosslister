@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { BROWSER_AGENT } from './browser.ts';
 import { defaultOpencodeBin, loadConfig, PROJECT_ROOT } from './config.ts';
-import type { Config, Env, GmailConfig } from './config.ts';
+import type { Config, Env, GmailConfig, WebConfig } from './config.ts';
 import { DRAFT_AGENT } from './draft.ts';
 import { verifyGmailImap } from './gmail-imap.ts';
 import { envWithoutSlack } from './opencode.ts';
@@ -39,24 +39,35 @@ const AGENTS = [DRAFT_AGENT, BROWSER_AGENT];
 const NOT_CONNECTED =
   /(?:\b(?:not|never|isn't|no)|(?<![\w.])0)\s+(?:\w+\s+){0,2}(?:connected|connections?|paired|running|installed|browsers?|clients?)\b|\bdisconnected\b|\bconnected\b["']?\s*[:=]\s*["']?(?:false|no)\b/i;
 
-/** Everything `--check` reports: configuration, this Mac, then Slack. */
+/** Everything `--check` reports: configuration, this Mac, then Slack / Web / Gmail. */
 export async function runPreflight(deps: PreflightDeps = {}): Promise<CheckResult[]> {
   let config: Config | undefined;
   const results: CheckResult[] = [];
   try {
     config = loadConfig(deps.env);
+    const parts = [
+      ...(config.slack ? [`channel ${config.slack.channelId}`] : []),
+      ...(config.web ? [`web ${config.web.host}:${config.web.port}`] : []),
+      `platforms ${config.platforms.join(', ')}`,
+      `publish mode ${config.publishMode}`,
+    ];
     results.push({
       name: 'Config',
       status: 'pass',
-      detail: `channel ${config.slackChannelId}, platforms ${config.platforms.join(', ')}, publish mode ${config.publishMode}`,
+      detail: parts.join(', '),
     });
   } catch (error) {
     results.push({ name: 'Config', status: 'fail', detail: messageOf(error) });
   }
   results.push(...(await localChecks(deps)));
-  results.push(...(config ? await slackChecks(config, deps) : [{ name: 'Slack', status: 'warn' as const, detail: 'not checked until the config is fixed' }]));
-  if (config?.gmail) results.push(await gmailCheck(config.gmail, deps));
-  const secrets = [config?.gmail?.appPassword].filter((value): value is string => Boolean(value));
+  if (!config) {
+    results.push({ name: 'Slack', status: 'warn' as const, detail: 'not checked until the config is fixed' });
+  } else {
+    if (config.slack) results.push(...(await slackChecks(config, deps)));
+    if (config.web) results.push(webCheck(config.web));
+    if (config.gmail) results.push(await gmailCheck(config.gmail, deps));
+  }
+  const secrets = [config?.gmail?.appPassword, config?.web?.password].filter((value): value is string => Boolean(value));
   return results.map((result) => ({ ...result, detail: redact(result.detail, secrets) }));
 }
 
@@ -177,6 +188,22 @@ async function slackChecks(config: Config, deps: PreflightDeps): Promise<CheckRe
           : '';
     return [login, { name: 'Slack channel', status: 'fail', detail: `${messageOf(error)}.${advice}` }];
   }
+}
+
+function webCheck(web: WebConfig): CheckResult {
+  const localOnly = web.host === '127.0.0.1' || web.host === 'localhost' || web.host === '::1';
+  if (!web.password && !localOnly) {
+    return {
+      name: 'Web UI',
+      status: 'warn',
+      detail: `${web.host}:${web.port} with no WEB_PASSWORD set (set WEB_PASSWORD before exposing via cloudflared or untrusted Wi-Fi)`,
+    };
+  }
+  return {
+    name: 'Web UI',
+    status: 'pass',
+    detail: `${web.host}:${web.port} (${web.password ? 'password protected' : 'loopback only'})`,
+  };
 }
 
 async function gmailCheck(gmail: GmailConfig, deps: PreflightDeps): Promise<CheckResult> {

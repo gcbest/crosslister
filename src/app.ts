@@ -11,12 +11,15 @@ import {
   plainText,
 } from './commands.ts';
 import type { LinkRequest, PriceChange, ThreadCommand } from './commands.ts';
+import { cleanTitle, parseCondition, parsePrice, parseShipping } from './draft.ts';
 import { channelHelp, draftMessage, escapeSlack, isOpen, listingStage, photoList, platformLines, statusMessage } from './messages.ts';
-import { nextPhotoIndex, savePhotos } from './photos.ts';
+import { nextPhotoIndex, savePhotoBuffers, savePhotos } from './photos.ts';
+import type { UploadedPhoto } from './photos.ts';
 import {
   DEFAULT_PLATFORMS,
   formatPlatformList,
   getPlatform,
+  isPlatform,
   listingPlatforms,
   managedPlatforms,
   otherPlatforms,
@@ -69,6 +72,24 @@ export interface AppOptions {
   delistRetryMs?: number;
 }
 
+export interface UserMessageEvent {
+  text: string;
+  threadTs?: string;
+  listingId?: string;
+}
+
+export interface DraftPatch {
+  title?: unknown;
+  description?: unknown;
+  price?: unknown;
+  platformPrices?: Record<string, unknown>;
+  condition?: unknown;
+  brand?: unknown;
+  categoryHint?: unknown;
+  shippingTier?: unknown;
+  flaws?: unknown;
+}
+
 export interface AppDeps {
   slack: SlackClient;
   store: ListingStore;
@@ -81,6 +102,8 @@ export interface AppDeps {
    * marketplace image hosts and never sends the Slack token. Tests pass a fake.
    */
   images?: (url: string) => Promise<DownloadedImage>;
+  /** Optional hook notified when a user sends a command or upload (from Slack or Web UI). */
+  onUserMessage?: (event: UserMessageEvent) => void;
 }
 
 const MAX_REMEMBERED_EVENTS = 1000;
@@ -140,6 +163,353 @@ export class App {
   /** One background sale check, as the timer does it. */
   tick(): Promise<void> {
     return this.#sales.tick();
+  }
+
+  get platforms(): readonly Platform[] {
+    return this.#platforms;
+  }
+
+  get publishMode(): PublishMode {
+    return this.#options.publishMode;
+  }
+
+  get dryRun(): boolean {
+    return this.#options.dryRun;
+  }
+
+  get saleCheckIntervalMinutes(): number {
+    return this.#options.saleCheckIntervalMinutes;
+  }
+
+  /** Triggers an immediate sale check across live listings, as "check sales" does. */
+  checkSalesNow(): void {
+    this.#recordUserMessage('check sales');
+    this.#run('sale check', () => this.#sales.checkNow());
+  }
+
+  /** Creates a listing directly from uploaded photos (Web UI) and starts drafting in the background. */
+  async createListingFromPhotos(files: UploadedPhoto[], note = '', userId = 'web'): Promise<Listing> {
+    if (files.length === 0) throw new Error('At least one photo is required.');
+    const now = new Date().toISOString();
+    const id = `${now.slice(0, 10)}-${randomBytes(4).toString('hex')}`;
+    const threadTs = `web-${id}`;
+    const directory = path.join(this.#options.dataDir, 'photos', id);
+    const saved = await savePhotoBuffers(files, directory, this.#deps.log);
+    if (saved.photos.length === 0) {
+      throw new Error(`No photo could be saved. ${saved.failures[0] ?? ''}`.trim());
+    }
+    const cleanNote = note.trim();
+    const listing: Listing = {
+      id,
+      channel: 'web',
+      threadTs,
+      userId,
+      note: cleanNote,
+      files: [],
+      photos: saved.photos,
+      draft: null,
+      status: 'drafting',
+      mode: this.#options.publishMode,
+      platforms: initPlatforms(this.#platforms, now),
+      delistedFrom: [],
+      saleKeys: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    await this.#deps.store.insert(listing);
+    this.#recordUserMessage(
+      `Uploaded ${saved.photos.length} photo${saved.photos.length === 1 ? '' : 's'}${cleanNote ? `: ${cleanNote}` : ''}`,
+      threadTs,
+      id,
+    );
+    if (saved.failures.length > 0) {
+      await this.#say(`Skipped ${saved.failures.length} photo(s):\n${escapeSlack(saved.failures.join('\n'))}`, threadTs);
+    }
+    await this.#say(`Got ${saved.photos.length} photo${saved.photos.length === 1 ? '' : 's'}. Drafting...`, threadTs);
+    this.#run('draft', () => this.#draft(listing));
+    return listing;
+  }
+
+  /** Creates a cross-listing from a marketplace link (Web UI) and queues the browser import. */
+  async createListingFromLink(
+    text: string,
+    extraPhotos: UploadedPhoto[] = [],
+    userId = 'web',
+  ): Promise<{ listing?: Listing; duplicate?: boolean; error?: string }> {
+    const trimmed = text.trim();
+    const request = parseLinkMessage(trimmed);
+    if (!request) return { error: 'Paste a supported eBay, Mercari, or Etsy listing link.' };
+    if (request.otherLinks > 0) {
+      return { error: 'That message has more than one listing link. Paste one link at a time.' };
+    }
+    const { platform: source, url, platformItemId } = request.link;
+    const targets = request.targets?.length
+      ? request.targets.filter((platform) => platform !== source)
+      : otherPlatforms(source, this.#platforms);
+    if (targets.length === 0) {
+      return {
+        error: `No other platform is enabled to cross-list from ${PLATFORM_NAMES[source]} (enabled: ${formatPlatformList(this.#platforms)}).`,
+      };
+    }
+    const now = new Date().toISOString();
+    const id = `${now.slice(0, 10)}-${randomBytes(4).toString('hex')}`;
+    const threadTs = `web-${id}`;
+    const importFrom: ImportState = { platform: source, url, platformItemId, status: 'queued', attempts: 0 };
+    if (request.review) importFrom.review = true;
+    const listing: Listing = {
+      id,
+      channel: 'web',
+      threadTs,
+      userId,
+      note: trimmed,
+      files: [],
+      photos: [],
+      draft: null,
+      status: 'drafting',
+      mode: request.mode ?? this.#options.publishMode,
+      importFrom,
+      platforms: initPlatforms([source, ...targets], now),
+      delistedFrom: [],
+      saleKeys: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    const outcome = await this.#deps.store.insertUnless(
+      listing,
+      threadTs,
+      (known) => isOpen(known) && tracksItem(known, source, url, platformItemId),
+    );
+    if (!outcome.inserted) {
+      return { listing: outcome.existing, duplicate: true };
+    }
+    this.#recordUserMessage(
+      `${trimmed}${extraPhotos.length > 0 ? ` (+${extraPhotos.length} photo${extraPhotos.length === 1 ? '' : 's'})` : ''}`,
+      threadTs,
+      id,
+    );
+    const targetNames = formatPlatformList(targets);
+    const how = request.review
+      ? `then show it to you before cross-listing to ${targetNames}`
+      : `then ${modePhrase(listing.mode)} on ${targetNames}`;
+    const extra =
+      extraPhotos.length > 0
+        ? ` Your ${extraPhotos.length} attached photo${extraPhotos.length === 1 ? '' : 's'} will be added after its photos.`
+        : '';
+    await this.#say(`Reading your ${PLATFORM_NAMES[source]} listing, ${how}.${extra}`, threadTs);
+    this.#run('link import', () => this.#import(listing.id, extraPhotos));
+    return { listing };
+  }
+
+  /** Appends uploaded photos to an existing listing (and optionally runs a thread command such as "update"). */
+  async addListingPhotos(
+    listingId: string,
+    photos: UploadedPhoto[],
+    text = '',
+  ): Promise<{ listing?: Listing; error?: string; statusCode?: number }> {
+    const initial = this.#deps.store.get(listingId);
+    if (!initial) return { error: 'Listing not found.', statusCode: 404 };
+    if (photos.length === 0) return { error: 'At least one photo is required.', statusCode: 400 };
+    let result: { listing?: Listing; error?: string; statusCode?: number } = {};
+    await this.#inThread(initial.threadTs, async () => {
+      const current = this.#deps.store.get(listingId);
+      if (!current) {
+        result = { error: 'Listing not found.', statusCode: 404 };
+        return;
+      }
+      if (current.status === 'drafting') {
+        result = { error: current.importFrom ? 'Still importing. One moment.' : 'Still drafting. One moment.', statusCode: 409 };
+        return;
+      }
+      if (current.status === 'publishing') {
+        result = { error: 'Already publishing.', statusCode: 409 };
+        return;
+      }
+      if (isUpdating(current)) {
+        result = { error: 'Already updating.', statusCode: 409 };
+        return;
+      }
+      if (['sold', 'delisted', 'cancelled'].includes(current.status)) {
+        result = { error: `This listing is ${current.status}.`, statusCode: 409 };
+        return;
+      }
+      const directory = path.join(this.#options.dataDir, 'photos', current.id);
+      const saved = await savePhotoBuffers(photos, directory, this.#deps.log, nextPhotoIndex(current.photos));
+      if (saved.failures.length > 0) {
+        await this.#say(`Skipped ${saved.failures.length} photo(s):\n${escapeSlack(saved.failures.join('\n'))}`, current.threadTs);
+      }
+      if (saved.photos.length === 0) {
+        result = { error: `No photo could be saved. ${saved.failures[0] ?? ''}`.trim(), statusCode: 400 };
+        return;
+      }
+      const updated = await this.#deps.store.update(current.id, (entry) => {
+        entry.photos.push(...saved.photos);
+      });
+      const note = text.trim();
+      this.#recordUserMessage(
+        `Added ${saved.photos.length} photo${saved.photos.length === 1 ? '' : 's'}${note ? `: ${note}` : ''}`,
+        updated.threadTs,
+        updated.id,
+      );
+      if (!updated.draft || updated.status === 'error') {
+        await this.#say(
+          `Added ${saved.photos.length} photo${saved.photos.length === 1 ? '' : 's'} (total ${updated.photos.length}). Reply "retry" to ${updated.importFrom ? 'import' : 'draft'}.`,
+          updated.threadTs,
+        );
+        result = { listing: this.#deps.store.get(listingId) };
+        return;
+      }
+      const parsed = parseThreadCommand(note);
+      if (parsed.kind === 'edit') {
+        await this.#edit(updated, parsed, [], saved.photos);
+      } else {
+        await this.#say(`Added ${saved.photos.length} photo${saved.photos.length === 1 ? '' : 's'} (total ${updated.photos.length}).`, updated.threadTs);
+        await this.#handleThread(updated.threadTs, note);
+      }
+      result = { listing: this.#deps.store.get(listingId) };
+    });
+    return result;
+  }
+
+  /** Applies structured draft edits directly from the Web UI form. */
+  async updateDraft(
+    listingId: string,
+    patch: DraftPatch,
+  ): Promise<{ listing?: Listing; error?: string; statusCode?: number }> {
+    const initial = this.#deps.store.get(listingId);
+    if (!initial) return { error: 'Listing not found.', statusCode: 404 };
+    let result: { listing?: Listing; error?: string; statusCode?: number } = {};
+    await this.#inThread(initial.threadTs, async () => {
+      const current = this.#deps.store.get(listingId);
+      if (!current) {
+        result = { error: 'Listing not found.', statusCode: 404 };
+        return;
+      }
+      if (current.status === 'drafting') {
+        result = { error: current.importFrom ? 'Still importing. One moment.' : 'Still drafting. One moment.', statusCode: 409 };
+        return;
+      }
+      if (current.status === 'publishing') {
+        result = { error: 'Already publishing.', statusCode: 409 };
+        return;
+      }
+      if (isUpdating(current)) {
+        result = { error: 'Already updating.', statusCode: 409 };
+        return;
+      }
+      if (['sold', 'delisted', 'cancelled'].includes(current.status)) {
+        result = { error: `This listing is ${current.status}.`, statusCode: 409 };
+        return;
+      }
+      if (!current.draft || current.status === 'error') {
+        result = { error: 'There is no draft yet.', statusCode: 409 };
+        return;
+      }
+
+      const next: Draft = structuredClone(current.draft);
+      const errors: string[] = [];
+
+      if (patch.title !== undefined) {
+        const title = cleanTitle(String(patch.title ?? ''));
+        if (!title) errors.push('Title cannot be empty');
+        else next.title = title;
+      }
+      if (patch.description !== undefined) {
+        const description = String(patch.description ?? '').trim();
+        if (!description) errors.push('Description cannot be empty');
+        else next.description = description;
+      }
+      if (patch.price !== undefined) {
+        const price = parsePrice(patch.price);
+        if (price === null) errors.push('Price must be a number above $0');
+        else next.price = price;
+      }
+      if (patch.condition !== undefined) {
+        const condition = parseCondition(patch.condition);
+        if (!condition) errors.push('Condition must be New, Like New, Good, Fair, or Poor');
+        else next.condition = condition;
+      }
+      if (patch.shippingTier !== undefined) {
+        const tier = parseShipping(patch.shippingTier);
+        if (!tier) errors.push('Shipping tier must be small, medium, or heavy');
+        else next.shippingTier = tier;
+      }
+      if (patch.categoryHint !== undefined) {
+        const category = String(patch.categoryHint ?? '').trim();
+        if (!category) errors.push('Category cannot be empty');
+        else next.categoryHint = category;
+      }
+      if (patch.brand !== undefined) {
+        const brand = String(patch.brand ?? '').trim();
+        if (!brand) delete next.brand;
+        else next.brand = brand;
+      }
+      if (patch.flaws !== undefined) {
+        const flaws = String(patch.flaws ?? '').trim();
+        if (!flaws) delete next.flaws;
+        else next.flaws = flaws;
+      }
+      if (patch.platformPrices !== undefined) {
+        const prices: Partial<Record<Platform, number>> = { ...next.platformPrices };
+        for (const [site, raw] of Object.entries(patch.platformPrices)) {
+          if (!isPlatform(site)) {
+            errors.push(`Unknown platform "${site}"`);
+            continue;
+          }
+          if (raw === null || raw === '' || raw === undefined) {
+            delete prices[site];
+            continue;
+          }
+          const parsed = parsePrice(raw);
+          if (parsed === null) errors.push(`Price for ${PLATFORM_NAMES[site]} must be above $0`);
+          else if (parsed === next.price) delete prices[site];
+          else prices[site] = parsed;
+        }
+        if (Object.keys(prices).length > 0) next.platformPrices = prices;
+        else delete next.platformPrices;
+      } else if (next.platformPrices) {
+        for (const site of Object.keys(next.platformPrices) as Platform[]) {
+          if (next.platformPrices[site] === next.price) delete next.platformPrices[site];
+        }
+        if (Object.keys(next.platformPrices).length === 0) delete next.platformPrices;
+      }
+
+      if (errors.length > 0) {
+        result = { error: errors.join('; '), statusCode: 400 };
+        return;
+      }
+
+      const updated = await this.#deps.store.update(current.id, (entry) => {
+        if (entry.status === 'review' || entry.status === 'listed') entry.draft = next;
+      });
+      this.#recordUserMessage('Saved draft edits', updated.threadTs, updated.id);
+      const tracked = listingPlatforms(updated, this.#platforms);
+      const onSite = tracked.filter((platform) => ['published', 'draft'].includes(updated.platforms[platform]!.status));
+      const unfinished = tracked.some((platform) => ['pending', 'needs_human', 'error'].includes(updated.platforms[platform]!.status));
+      const onSiteNames = formatPlatformList(onSite);
+      const footer =
+        onSite.length === 0
+          ? undefined
+          : unfinished
+            ? `Reply "update" to push changes to ${onSiteNames}, or "go" / "retry" for the rest.`
+            : `Reply "update" to push these changes to ${onSiteNames}.`;
+      await this.#say(draftMessage(next, this.#options.publishMode, 'Updated draft', footer, this.#platforms), updated.threadTs);
+      result = { listing: updated };
+    });
+    return result;
+  }
+
+  /** Feeds a Web UI action or free-text command through the exact same thread command handler as Slack. */
+  async runListingCommand(
+    listingId: string,
+    text: string,
+  ): Promise<{ listing?: Listing; error?: string; statusCode?: number }> {
+    const listing = this.#deps.store.get(listingId);
+    if (!listing) return { error: 'Listing not found.', statusCode: 404 };
+    const trimmed = text.trim();
+    if (!trimmed) return { error: 'Command cannot be empty.', statusCode: 400 };
+    this.#recordUserMessage(trimmed, listing.threadTs, listing.id);
+    await this.#inThread(listing.threadTs, () => this.#handleThread(listing.threadTs, trimmed, [], true));
+    return { listing: this.#deps.store.get(listingId) };
   }
 
   /**
@@ -358,6 +728,15 @@ export class App {
     const threadTs = event['thread_ts'];
     if (typeof threadTs === 'string' && threadTs !== ts) {
       this.#sawMessage(ts);
+      const existing = this.#deps.store.findByThread(threadTs);
+      const note = plainText(text);
+      if (existing && (note || files.length > 0)) {
+        this.#recordUserMessage(
+          note || `Attached ${files.length} photo${files.length === 1 ? '' : 's'}`,
+          threadTs,
+          existing.id,
+        );
+      }
       this.#run('thread command', () => this.#inThread(threadTs, () => this.#handleThread(threadTs, text, files)));
       return;
     }
@@ -501,7 +880,7 @@ export class App {
   }
 
   /** Reads the source listing in the browser queue, then saves it and cross-lists it. */
-  async #import(listingId: string): Promise<void> {
+  async #import(listingId: string, extraPhotos: UploadedPhoto[] = []): Promise<void> {
     const { store, queue, browser, log } = this.#deps;
     let result: ImportResult | undefined;
     let cancelled = false;
@@ -536,13 +915,13 @@ export class App {
     if (!result) return;
     log(`import ${listing.importFrom?.platform} ${listingId}: ${result.status}${result.detail ? ` (${result.detail})` : ''}`);
     try {
-      await this.#finishImport(listingId, result);
+      await this.#finishImport(listingId, result, extraPhotos);
     } catch (error) {
       await this.#importFailed(listingId, { status: 'error', detail: error instanceof Error ? error.message : String(error) });
     }
   }
 
-  async #finishImport(listingId: string, result: ImportResult): Promise<void> {
+  async #finishImport(listingId: string, result: ImportResult, extraPhotos: UploadedPhoto[] = []): Promise<void> {
     const { store, slack, log } = this.#deps;
     const listing = store.get(listingId);
     if (!listing?.importFrom) return;
@@ -616,6 +995,18 @@ export class App {
         );
       }
       const attached = await savePhotos(files, directory, (url) => slack.downloadImage(url), log, nextPhotoIndex(photos));
+      failures.push(...attached.failures);
+      photos = [...photos, ...attached.photos];
+    } else if (extraPhotos.length > 0) {
+      const files = extraPhotos.slice(0, Math.max(0, room));
+      if (files.length < extraPhotos.length) {
+        notes.push(
+          singleTarget
+            ? `Left out ${extraPhotos.length - files.length} attached photo(s): ${PLATFORM_NAMES[singleTarget]} takes at most ${max}.`
+            : `Left out ${extraPhotos.length - files.length} attached photo(s): target sites take at most ${max}.`,
+        );
+      }
+      const attached = await savePhotoBuffers(files, directory, log, nextPhotoIndex(photos));
       failures.push(...attached.failures);
       photos = [...photos, ...attached.photos];
     }
@@ -744,7 +1135,7 @@ export class App {
     }
   }
 
-  async #handleThread(threadTs: string, text: string, files: SlackFileRef[] = []): Promise<void> {
+  async #handleThread(threadTs: string, text: string, files: SlackFileRef[] = [], forceAiEdit = false): Promise<void> {
     const listing = this.#deps.store.findByThread(threadTs);
     if (!listing) return;
     const say = (message: string) => this.#say(message, threadTs);
@@ -777,7 +1168,7 @@ export class App {
         );
         return;
       case 'edit':
-        return this.#edit(listing, command, files);
+        return this.#edit(listing, command, files, [], forceAiEdit);
     }
   }
 
@@ -894,11 +1285,18 @@ export class App {
     await this.#say(`Watching ${formatPlatformList(changed)} for a sale.\n${platformLines(updated, this.#platforms)}`, listing.threadTs);
   }
 
-  async #edit(listing: Listing, command: Extract<ThreadCommand, { kind: 'edit' }>, files: SlackFileRef[] = []): Promise<void> {
+  async #edit(
+    listing: Listing,
+    command: Extract<ThreadCommand, { kind: 'edit' }>,
+    files: SlackFileRef[] = [],
+    preAddedPhotos: string[] = [],
+    forceAiEdit = false,
+  ): Promise<void> {
     const say = (message: string) => this.#say(message, listing.threadTs);
     const hasEdits =
       Object.keys(command.edits).length > 0 || command.clear.length > 0 || command.errors.length > 0 || Boolean(command.prices);
-    const explicit = hasEdits || Boolean(command.photos) || Boolean(command.go) || Boolean(command.update) || files.length > 0;
+    const explicit =
+      hasEdits || Boolean(command.photos) || Boolean(command.go) || Boolean(command.update) || files.length > 0 || preAddedPhotos.length > 0;
 
     if (listing.status === 'drafting') return say(listing.importFrom ? 'Still importing. One moment.' : 'Still drafting. One moment.');
     if (listing.status === 'publishing') return explicit ? say('Already publishing.') : undefined;
@@ -908,7 +1306,7 @@ export class App {
     }
 
     let currentListing = listing;
-    let addedPhotos: string[] = [];
+    let addedPhotos: string[] = [...preAddedPhotos];
     if (files.length > 0) {
       const directory = path.join(this.#options.dataDir, 'photos', listing.id);
       const saved = await savePhotos(
@@ -943,8 +1341,9 @@ export class App {
     const unfinished = tracked.some((platform) =>
       ['pending', 'needs_human', 'error'].includes(currentListing.platforms[platform]!.status),
     );
-    // Plain chat under a finished listing is ignored; AI edits there need photos or "update ...".
-    const wantsAiEdit = command.freeform !== '' && (unfinished || addedPhotos.length > 0 || Boolean(command.update));
+    // Plain chat under a finished Slack listing is ignored; AI edits there need photos or "update ...".
+    // Direct commands submitted from the Web UI explicitly opt in via `forceAiEdit`.
+    const wantsAiEdit = command.freeform !== '' && (unfinished || addedPhotos.length > 0 || Boolean(command.update) || forceAiEdit);
     const editing = hasEdits || wantsAiEdit;
     if (!editing && addedPhotos.length === 0 && !command.photos && !command.go && !command.update) return;
 
@@ -1080,6 +1479,14 @@ export class App {
   }
 
   // ---- Plumbing --------------------------------------------------------------------------------
+
+  #recordUserMessage(text: string, threadTs?: string, listingId?: string): void {
+    try {
+      this.#deps.onUserMessage?.({ text, ...(threadTs ? { threadTs } : {}), ...(listingId ? { listingId } : {}) });
+    } catch {
+      // Never let activity observers interfere with commands.
+    }
+  }
 
   async #say(text: string, threadTs?: string): Promise<void> {
     try {

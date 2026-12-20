@@ -46,7 +46,7 @@ Photos to upload with the upload tool, in this order (local file paths):
 ${photos.map((photo) => `- ${photo}`).join('\n')}
 
 Steps:
-1. Start a new listing${spec.prompts.publishStartNote ?? ''} and upload every photo.
+1. Start a new listing${spec.prompts.publishStartNote ?? ''} and upload every photo. If any photo cannot be uploaded, do NOT return "published" or "draft"; return "error" (still include "url" and "platformItemId" if a draft was saved) and explain why the upload failed.
 2. Fill in the title exactly, then the description. Mention the flaws in the description if there are any.
 3. Pick the closest category to the hint, the closest condition, and the brand (or "no brand" / unbranded). Fill other required fields only with facts from the item above. If a required field cannot be answered from it, choose the neutral option such as "Does not apply"; if there is none, return "error" and name the field.${extraStep}
 4. Fixed price (no auction) of ${draft.price} USD, quantity 1. No automatic price drops.
@@ -117,9 +117,9 @@ export function updatePrompt(listing: Listing, platform: Platform, photos: strin
       ? `\nAdditional photos to upload (append to existing photos without duplicating them):\n${photoList}\n`
       : '\nDo not remove or re-upload existing photos.\n';
   const photoStep = replacePhotos
-    ? ' Replace the photos: remove the ones there now and upload the ones listed above, so the listing shows exactly those, in that order, with the first as the cover. If the site insists on keeping at least one photo, remove the last old one after uploading.'
+    ? ' Replace the photos: remove the ones there now and upload the ones listed above, so the listing shows exactly those, in that order, with the first as the cover. If the site insists on keeping at least one photo, remove the last old one after uploading. If any photo cannot be uploaded, do NOT return "updated"; return "error" and explain why the upload failed.'
     : photos.length > 0
-      ? ' Upload the additional photos listed above.'
+      ? ' Upload the additional photos listed above. If any photo cannot be uploaded, do NOT return "updated"; return "error" and explain why the upload failed.'
       : '';
   const saveRule = isDraft
     ? 'Save the updated draft. Do NOT publish it live.'

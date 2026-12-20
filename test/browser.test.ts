@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { OpencodeBrowser } from '../src/browser.ts';
@@ -25,13 +25,23 @@ const fresh = (extra = {}) => makeListing({ platforms: { ebay: platform('pending
 test('publish stages photos in a temp folder, in order, and cleans up', async (t) => {
   const directory = tempDir(t);
   const photos = ['01-a.jpg', '02-b.jpg'].map((name) => path.join(directory, name));
-  for (const photo of photos) writeFileSync(photo, photo);
+  for (const photo of photos) {
+    writeFileSync(photo, photo);
+    if (process.platform !== 'win32') chmodSync(photo, 0o666);
+  }
   let staged: string[] = [];
   const { agent, requests } = browser(json({ status: 'published', url: 'https://www.ebay.com/itm/cool-mug/123456789012?x=1', platformItemId: 'wrong' }), ['browse_upload'], (request) => {
     staged = [...request.prompt.matchAll(/^- (\/.*\.jpg)$/gm)].map((match) => match[1]!);
     assert.deepEqual(staged.map((file) => path.basename(file)), ['01-a.jpg', '02-b.jpg']);
     assert.equal(readFileSync(staged[0]!, 'utf8'), photos[0]);
     assert.notEqual(path.dirname(staged[0]!), directory);
+    if (process.platform !== 'win32') {
+      const canonicalTmp = realpathSync('/tmp');
+      for (const file of staged) {
+        assert.ok(file.startsWith(`${canonicalTmp}${path.sep}`), `expected ${file} under ${canonicalTmp}`);
+        assert.equal(statSync(file).mode & 0o022, 0, 'staged file must not be group/world-writable');
+      }
+    }
   });
   const result = await agent.publish(fresh({ photos }), 'ebay', 'live');
   assert.equal(result.status, 'published');
