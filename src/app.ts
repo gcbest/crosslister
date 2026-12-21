@@ -346,8 +346,8 @@ export class App {
         result = { error: 'Listing not found.', statusCode: 404 };
         return;
       }
-      if (current.status === 'drafting') {
-        result = { error: current.importFrom ? 'Still importing. One moment.' : 'Still drafting. One moment.', statusCode: 409 };
+      if (current.status === 'drafting' && current.importFrom) {
+        result = { error: 'Still importing. One moment.', statusCode: 409 };
         return;
       }
       if (current.status === 'publishing') {
@@ -371,14 +371,53 @@ export class App {
         result = { error: `No photo could be saved. ${saved.failures[0] ?? ''}`.trim(), statusCode: 400 };
         return;
       }
-      const updated = await this.#deps.store.update(current.id, (entry) => {
-        entry.photos.push(...saved.photos);
-      });
+      let appended = false;
+      let rejectedReason = '';
+      let updated: Listing;
+      try {
+        updated = await this.#deps.store.update(current.id, (entry) => {
+          if (entry.status === 'publishing') {
+            rejectedReason = 'Already publishing.';
+            return;
+          }
+          if (isUpdating(entry)) {
+            rejectedReason = 'Already updating.';
+            return;
+          }
+          if (['sold', 'delisted', 'cancelled'].includes(entry.status)) {
+            rejectedReason = `This listing is ${entry.status}.`;
+            return;
+          }
+          if (entry.status === 'drafting' && entry.importFrom) {
+            rejectedReason = 'Still importing. One moment.';
+            return;
+          }
+          entry.photos.push(...saved.photos);
+          appended = true;
+        });
+      } catch {
+        for (const file of saved.photos) await rm(file, { force: true }).catch(() => {});
+        result = { error: 'Listing not found.', statusCode: 404 };
+        return;
+      }
+      if (!appended) {
+        for (const file of saved.photos) await rm(file, { force: true }).catch(() => {});
+        result = { error: rejectedReason || 'Could not add photos right now.', statusCode: 409 };
+        return;
+      }
       const note = text.trim();
       this.#recordUserMessage(
         `Added ${saved.photos.length} photo${saved.photos.length === 1 ? '' : 's'}${note ? `: ${note}` : ''}`,
         updated.id,
       );
+      if (updated.status === 'drafting') {
+        await this.#say(
+          `Added ${saved.photos.length} photo${saved.photos.length === 1 ? '' : 's'} (total ${updated.photos.length}). They will be included with this listing once the draft finishes.`,
+          updated.id,
+        );
+        result = { listing: this.#deps.store.get(listingId) };
+        return;
+      }
       if (!updated.draft || updated.status === 'error') {
         await this.#say(
           `Added ${saved.photos.length} photo${saved.photos.length === 1 ? '' : 's'} (total ${updated.photos.length}). Reply "retry" to ${updated.importFrom ? 'import' : 'draft'}.`,
@@ -395,6 +434,48 @@ export class App {
         await this.#handleCommand(updated.id, note);
       }
       result = { listing: this.#deps.store.get(listingId) };
+    });
+    return result;
+  }
+
+  /** Permanently removes a listing and its saved local photos from the app. Does not delist on marketplaces. */
+  async deleteListing(listingId: string): Promise<{ deleted?: true; listing?: Listing; error?: string; statusCode?: number }> {
+    const initial = this.#deps.store.get(listingId);
+    if (!initial) return { error: 'Listing not found.', statusCode: 404 };
+    let result: { deleted?: true; listing?: Listing; error?: string; statusCode?: number } = {};
+    await this.#inListing(listingId, async () => {
+      const current = this.#deps.store.get(listingId);
+      if (!current) {
+        result = { error: 'Listing not found.', statusCode: 404 };
+        return;
+      }
+      if (current.status === 'drafting') {
+        result = {
+          error: current.importFrom
+            ? 'Still importing. Wait for it to finish or cancel first.'
+            : 'Still drafting. Wait for it to finish before deleting.',
+          statusCode: 409,
+        };
+        return;
+      }
+      if (current.status === 'publishing') {
+        result = { error: 'Still publishing. Wait for it to finish before deleting.', statusCode: 409 };
+        return;
+      }
+      if (isUpdating(current)) {
+        result = { error: 'Still updating. Wait for it to finish before deleting.', statusCode: 409 };
+        return;
+      }
+      const removed = await this.#deps.store.delete(listingId);
+      if (!removed) {
+        result = { error: 'Listing not found.', statusCode: 404 };
+        return;
+      }
+      const directory = path.join(this.#options.dataDir, 'photos', listingId);
+      await rm(directory, { recursive: true, force: true }).catch((error: unknown) => {
+        this.#deps.log(`Could not delete photo folder ${directory}: ${error instanceof Error ? error.message : String(error)}`);
+      });
+      result = { deleted: true, listing: removed };
     });
     return result;
   }
@@ -729,15 +810,16 @@ export class App {
 
       if (compResult.status === 'found' && (compResult.comp || (compResult.candidates && compResult.candidates.length > 0))) {
         try {
+          const latestPhotos = store.get(listing.id)?.photos ?? photos;
           if (compResult.candidates && compResult.candidates.length > 0 && drafts.createFromCandidates) {
-            const picked = await drafts.createFromCandidates(photos, listing.note, compResult.candidates, targets);
+            const picked = await drafts.createFromCandidates(latestPhotos, listing.note, compResult.candidates, targets);
             draft = picked.draft;
             comp = picked.comp;
             if (!comp) {
               compNote = 'No close recently sold eBay comp matched the photos; drafted from your photos and note.';
             }
           } else if (compResult.comp) {
-            draft = await drafts.create(photos, listing.note, compResult.comp, targets);
+            draft = await drafts.create(latestPhotos, listing.note, compResult.comp, targets);
             comp = compResult.comp;
           }
         } catch (error) {
@@ -758,6 +840,7 @@ export class App {
         compNote = `Could not look up an eBay sold comp (${detail}); drafted from your photos and note.`;
       }
 
+      if (!store.get(listing.id)) return;
       const updated = await store.update(listing.id, (current) => {
         if (current.status !== 'drafting') return; // closed meanwhile
         current.draft = draft;
@@ -778,6 +861,7 @@ export class App {
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       log(`draft ${listing.id}: ${reason}`);
+      if (!store.get(listing.id)) return;
       const updated = await store.update(listing.id, (current) => {
         if (current.status === 'drafting') current.status = 'error';
       });

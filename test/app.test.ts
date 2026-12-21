@@ -432,3 +432,72 @@ test('sold and delist wait while drafting, and a cancelled listing has nothing t
   assert.equal(cancelled.listing().status, 'cancelled');
   assert.deepEqual(cancelled.browser.calls, []);
 });
+
+test('adding photos while a draft is being created saves them and includes them in comp refinement', async (t) => {
+  const h = await harness(t);
+  let releaseInitialDraft!: () => void;
+  const initialDraftStarted = new Promise<void>((resolve) => {
+    const initialDraftWait = new Promise<void>((done) => {
+      releaseInitialDraft = done;
+    });
+    h.drafts.onCreate = async (comp) => {
+      if (!comp) {
+        resolve();
+        await initialDraftWait;
+      }
+      return { ...DRAFT };
+    };
+  });
+  h.browser.onFindSoldComp = () => ({ status: 'found', comp: SOLD_COMP });
+
+  const created = await h.app.createListingFromPhotos([photoUpload('first.jpg')]);
+  await initialDraftStarted;
+  assert.equal(h.listing(created.id).status, 'drafting');
+
+  const added = await h.app.addListingPhotos(created.id, [photoUpload('second.jpg'), photoUpload('third.jpg')]);
+  assert.equal(added.error, undefined);
+  assert.equal(added.listing?.status, 'drafting');
+  assert.equal(added.listing?.photos.length, 3);
+
+  releaseInitialDraft();
+  await h.app.idle();
+
+  const final = h.listing(created.id);
+  assert.equal(final.status, 'review');
+  assert.equal(final.photos.length, 3);
+  for (const file of final.photos) assert.ok(existsSync(file));
+  // Initial draft saw 1 photo, comp refinement saw all 3 photos.
+  assert.equal(h.drafts.created.length, 2);
+  assert.equal(h.drafts.created[0]!.photos.length, 1);
+  assert.equal(h.drafts.created[1]!.photos.length, 3);
+});
+
+test('deleteListing removes a listing and its photos, and refuses while busy', async (t) => {
+  const h = await harness(t);
+  const created = await h.app.createListingFromPhotos([photoUpload('a.jpg')]);
+  await h.app.idle();
+  const photoPath = h.listing(created.id).photos[0]!;
+  assert.ok(existsSync(photoPath));
+
+  // Refuse while drafting, publishing, or updating
+  const busyDraft = unlisted({ id: 'busy-draft', status: 'drafting', draft: null });
+  const busyPub = unlisted({ id: 'busy-pub', status: 'publishing' });
+  const busyUpd = makeListing({
+    id: 'busy-upd',
+    platforms: { ebay: platform('published', { update: { status: 'updating', attempts: 1 } }) },
+  });
+  await h.store.insert(busyDraft);
+  await h.store.insert(busyPub);
+  await h.store.insert(busyUpd);
+
+  assert.equal((await h.app.deleteListing('busy-draft')).statusCode, 409);
+  assert.equal((await h.app.deleteListing('busy-pub')).statusCode, 409);
+  assert.equal((await h.app.deleteListing('busy-upd')).statusCode, 409);
+  assert.equal((await h.app.deleteListing('does-not-exist')).statusCode, 404);
+
+  // Delete completed listing
+  const deleted = await h.app.deleteListing(created.id);
+  assert.equal(deleted.deleted, true);
+  assert.equal(h.store.get(created.id), undefined);
+  assert.equal(existsSync(photoPath), false);
+});

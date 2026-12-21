@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
@@ -673,4 +673,77 @@ test('Web UI ships multi-shot camera overlay and accepts multi-photo camera uplo
   assert.equal(appendRes.status, 200);
   const updated = ((await appendRes.json()) as { listing: WebListing }).listing;
   assert.equal(updated.photos.length, 5);
+});
+
+test('Web API supports adding photos while drafting and deleting listings from the list', async (t) => {
+  const h = await webHarness(t);
+
+  let releaseDraft!: () => void;
+  const draftStarted = new Promise<void>((resolve) => {
+    const draftWait = new Promise<void>((done) => {
+      releaseDraft = done;
+    });
+    h.drafts.onCreate = async () => {
+      resolve();
+      await draftWait;
+      return { ...DRAFT };
+    };
+  });
+
+  // Upload 1 photo -> starts drafting
+  const createForm = new FormData();
+  createForm.append('photos', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'first.jpg');
+  const createRes = await fetch(`${h.baseUrl}/api/listings`, { method: 'POST', body: createForm });
+  assert.equal(createRes.status, 201);
+  const created = ((await createRes.json()) as { listing: WebListing }).listing;
+  await draftStarted;
+
+  // Add another photo while drafting is still in progress
+  const extraForm = new FormData();
+  extraForm.append('photos', new Blob([PNG_BYTES], { type: 'image/png' }), 'second.png');
+  const addWhileDrafting = await fetch(`${h.baseUrl}/api/listings/${created.id}/photos`, { method: 'POST', body: extraForm });
+  assert.equal(addWhileDrafting.status, 200);
+  const draftingUpdated = ((await addWhileDrafting.json()) as { listing: WebListing }).listing;
+  assert.equal(draftingUpdated.status, 'drafting');
+  assert.equal(draftingUpdated.photos.length, 2);
+
+  // Deleting while drafting is rejected with 409
+  const deleteWhileDrafting = await fetch(`${h.baseUrl}/api/listings/${created.id}`, { method: 'DELETE' });
+  assert.equal(deleteWhileDrafting.status, 409);
+
+  // Finish drafting -> both photos stay attached
+  releaseDraft();
+  await h.app.idle();
+  const stored = h.store.get(created.id)!;
+  assert.equal(stored.status, 'review');
+  assert.equal(stored.photos.length, 2);
+  const photoDir = path.join(h.dataDir, 'photos', created.id);
+  assert.ok(existsSync(photoDir));
+
+  // Delete listing after drafting finishes
+  const deleteRes = await fetch(`${h.baseUrl}/api/listings/${created.id}`, { method: 'DELETE' });
+  assert.equal(deleteRes.status, 200);
+  const deleteBody = (await deleteRes.json()) as { deleted: boolean; id: string };
+  assert.equal(deleteBody.deleted, true);
+  assert.equal(deleteBody.id, created.id);
+
+  // Listing, photos on disk, and per-listing activity are gone
+  assert.equal(h.store.get(created.id), undefined);
+  assert.equal(existsSync(photoDir), false);
+  assert.equal(h.activity.forListing(created.id).length, 0);
+  const listRes = await fetch(`${h.baseUrl}/api/listings`);
+  const listBody = (await listRes.json()) as { listings: WebListing[] };
+  assert.equal(listBody.listings.some((l) => l.id === created.id), false);
+
+  // Repeating DELETE returns 404
+  const deleteAgain = await fetch(`${h.baseUrl}/api/listings/${created.id}`, { method: 'DELETE' });
+  assert.equal(deleteAgain.status, 404);
+
+  // Web UI bundle exposes list delete controls and drafting photo hint
+  const css = await (await fetch(`${h.baseUrl}/styles.css`)).text();
+  assert.match(css, /\.listing-card-delete/);
+  const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
+  assert.match(js, /function openDeleteListingModal/);
+  assert.match(js, /Delete from List/);
+  assert.match(js, /Drafting in progress — you can still add more photos now\./);
 });

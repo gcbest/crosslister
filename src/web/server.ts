@@ -516,6 +516,15 @@ export class WebServer {
         activity: this.#options.activity.forListing(listing.id),
       });
     }
+    if (detailMatch && method === 'DELETE') {
+      const listingId = safeDecode(detailMatch[1]!);
+      const outcome = await this.#options.app.deleteListing(listingId);
+      if (outcome.error) throw new HttpError(outcome.statusCode ?? 400, outcome.error);
+      if (this.#options.activity.removeListing(listingId)) {
+        this.#broadcast('activity_sync', { activity: this.#options.activity.all() });
+      }
+      return this.#sendJson(res, 200, { deleted: true, id: listingId });
+    }
 
     this.#sendJson(res, 404, { error: 'Not found.' });
   }

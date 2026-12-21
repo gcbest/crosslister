@@ -106,6 +106,19 @@ export class ActivityLog {
     return entry;
   }
 
+  removeListing(listingId: string): boolean {
+    const before = this.#entries.length;
+    this.#entries = this.#entries.filter((entry) => entry.listingId !== listingId);
+    if (this.#entries.length === before) return false;
+    if (this.#file) {
+      const snapshot = this.all();
+      void this.#persist(snapshot).catch((error: unknown) => {
+        this.#log(`Could not save activity log: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
+    return true;
+  }
+
   async flush(): Promise<void> {
     await this.#writes.run(async () => {});
   }

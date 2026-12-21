@@ -370,6 +370,17 @@ function connectSse() {
     }
   });
 
+  es.addEventListener('activity_sync', (event) => {
+    const payload = JSON.parse(event.data);
+    state.activity = Array.isArray(payload.activity) ? payload.activity : [];
+    const r = route();
+    if (r.name === 'home' && state.homeTab === 'activity') {
+      updateActivityDom(null);
+    } else if (r.name === 'detail') {
+      updateActivityDom(r.id);
+    }
+  });
+
   es.addEventListener('queue', (event) => {
     const payload = JSON.parse(event.data);
     state.queueSize = Number(payload.queueSize) || 0;
@@ -414,6 +425,11 @@ function applyListings(nextListings) {
   const prev = r.name === 'detail' ? state.listings.find((l) => l.id === r.id) : null;
   state.listings = nextListings;
   const next = r.name === 'detail' ? state.listings.find((l) => l.id === r.id) : null;
+
+  if (r.name === 'detail' && !next) {
+    state.draftDirty = false;
+    state.draftListingId = null;
+  }
 
   if (r.name === 'detail' && state.draftDirty && state.draftListingId === r.id) {
     // Do not clobber the draft form while user is typing
@@ -495,6 +511,12 @@ function svgIcon(kind, className = '') {
     add('path', { d: 'M16 16h5v5' });
   } else if (kind === 'flash') {
     add('polygon', { points: '13 2 3 14 12 14 11 22 21 10 12 10 13 2' });
+  } else if (kind === 'trash') {
+    add('polyline', { points: '3 6 5 6 21 6' });
+    add('path', { d: 'M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6' });
+    add('path', { d: 'M10 11v6' });
+    add('path', { d: 'M14 11v6' });
+    add('path', { d: 'M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2' });
   }
   return svg;
 }
@@ -1117,6 +1139,10 @@ function renderHomeView() {
   mainContent.replaceChildren(...nodes);
 }
 
+function isListingDeletable(listing) {
+  return listing.status !== 'drafting' && listing.status !== 'publishing' && !isListingUpdating(listing);
+}
+
 function renderListingCard(listing) {
   const cover = listing.photos[0];
   const thumb = cover
@@ -1138,28 +1164,49 @@ function renderListingCard(listing) {
     }),
   ]);
 
-  return el(
-    'button',
-    {
-      type: 'button',
-      className: 'listing-card',
-      onClick: () => navigate(`#/listing/${encodeURIComponent(listing.id)}`),
-    },
-    [
-      thumb,
-      el('div', { className: 'listing-body' }, [
-        el('div', { className: 'listing-title', text: title }),
-        el('div', { className: 'listing-meta' }, [
-          priceText ? el('span', { className: 'price-text', text: priceText }) : null,
-          el('span', {
-            className: 'muted',
-            text: `${listing.photos.length} photo${listing.photos.length === 1 ? '' : 's'} · ${formatTime(listing.updatedAt)}`,
-          }),
+  const deletable = isListingDeletable(listing);
+  const deleteBtn = deletable
+    ? el(
+        'button',
+        {
+          type: 'button',
+          className: 'listing-card-delete',
+          'aria-label': `Delete ${title}`,
+          title: 'Delete from list',
+          onClick: (event) => {
+            event.stopPropagation();
+            openDeleteListingModal(listing);
+          },
+        },
+        [svgIcon('trash', 'listing-delete-icon')],
+      )
+    : null;
+
+  return el('div', { className: 'listing-card' }, [
+    el(
+      'button',
+      {
+        type: 'button',
+        className: 'listing-card-main',
+        onClick: () => navigate(`#/listing/${encodeURIComponent(listing.id)}`),
+      },
+      [
+        thumb,
+        el('div', { className: 'listing-body' }, [
+          el('div', { className: 'listing-title', text: title }),
+          el('div', { className: 'listing-meta' }, [
+            priceText ? el('span', { className: 'price-text', text: priceText }) : null,
+            el('span', {
+              className: 'muted',
+              text: `${listing.photos.length} photo${listing.photos.length === 1 ? '' : 's'} · ${formatTime(listing.updatedAt)}`,
+            }),
+          ]),
+          badges,
         ]),
-        badges,
-      ]),
-    ],
-  );
+      ],
+    ),
+    deleteBtn,
+  ]);
 }
 
 // ---- Create Listing View ------------------------------------------------------------------------
@@ -2135,8 +2182,20 @@ function renderActionsCard(listing) {
       );
     }
   }
+  if (isListingDeletable(listing)) {
+    closeButtons.push(
+      makeActionButton({
+        title: 'Delete from List',
+        description: hasOnSite
+          ? 'Remove from Crosslister only (does not delist on marketplaces)'
+          : 'Permanently remove this listing and its saved photos from Crosslister',
+        variant: 'danger',
+        onClick: () => openDeleteListingModal(listing),
+      }),
+    );
+  }
   if (closeButtons.length > 0) {
-    groups.push({ label: 'Close Listing', buttons: closeButtons });
+    groups.push({ label: isClosed ? 'Remove Listing' : 'Close Listing', buttons: closeButtons });
   }
 
   const content = [];
@@ -2188,6 +2247,12 @@ async function uploadListingPhotos(listingId, files) {
 }
 
 function renderPhotosCard(listing) {
+  const isClosed = ['sold', 'delisted', 'cancelled'].includes(listing.status);
+  const busy = listing.status === 'publishing' || isListingUpdating(listing);
+  const isPhotoDrafting = listing.status === 'drafting' && !listing.importFrom;
+  const canAddPhotos = !isClosed && !busy && !(listing.status === 'drafting' && listing.importFrom);
+  const canManageExisting = !isClosed && !busy && listing.status !== 'drafting';
+
   const addInput = el('input', {
     type: 'file',
     accept: 'image/*',
@@ -2216,24 +2281,26 @@ function renderPhotosCard(listing) {
             text: photo.index === 1 ? '1 Cover' : String(photo.index),
           }),
         ]),
-        el('div', { className: 'photo-tile-actions' }, [
-          photo.index > 1
-            ? el('button', {
-                type: 'button',
-                className: 'btn btn-secondary btn-xs',
-                text: 'Cover',
-                onClick: () => sendCommand(listing.id, `cover ${photo.index}`),
-              })
-            : null,
-          listing.photos.length > 1
-            ? el('button', {
-                type: 'button',
-                className: 'btn btn-danger btn-xs',
-                text: 'Remove',
-                onClick: () => sendCommand(listing.id, `remove photo ${photo.index}`),
-              })
-            : null,
-        ]),
+        canManageExisting
+          ? el('div', { className: 'photo-tile-actions' }, [
+              photo.index > 1
+                ? el('button', {
+                    type: 'button',
+                    className: 'btn btn-secondary btn-xs',
+                    text: 'Cover',
+                    onClick: () => sendCommand(listing.id, `cover ${photo.index}`),
+                  })
+                : null,
+              listing.photos.length > 1
+                ? el('button', {
+                    type: 'button',
+                    className: 'btn btn-danger btn-xs',
+                    text: 'Remove',
+                    onClick: () => sendCommand(listing.id, `remove photo ${photo.index}`),
+                  })
+                : null,
+            ])
+          : null,
       ]),
     );
   }
@@ -2241,26 +2308,35 @@ function renderPhotosCard(listing) {
   return el('section', { className: 'card stack-sm' }, [
     el('div', { className: 'card-header' }, [
       el('h3', { text: `Photos (${listing.photos.length})` }),
-      el('div', { className: 'row' }, [
-        el('button', {
-          type: 'button',
-          className: 'btn btn-primary btn-sm',
-          text: 'Take Photos',
-          onClick: () =>
-            openMultiShotCamera({
-              existingCount: listing.photos.length,
-              maxPhotos: maxPhotosLimit(),
-              onDone: (files) => void uploadListingPhotos(listing.id, files),
+      canAddPhotos
+        ? el('div', { className: 'row' }, [
+            el('button', {
+              type: 'button',
+              className: 'btn btn-primary btn-sm',
+              text: 'Take Photos',
+              onClick: () =>
+                openMultiShotCamera({
+                  existingCount: listing.photos.length,
+                  maxPhotos: maxPhotosLimit(),
+                  onDone: (files) => void uploadListingPhotos(listing.id, files),
+                }),
             }),
-        }),
-        el('button', {
-          type: 'button',
-          className: 'btn btn-secondary btn-sm',
-          text: '+ Library',
-          onClick: () => addInput.click(),
-        }),
-      ]),
+            el('button', {
+              type: 'button',
+              className: 'btn btn-secondary btn-sm',
+              text: '+ Library',
+              onClick: () => addInput.click(),
+            }),
+          ])
+        : null,
     ]),
+    isPhotoDrafting
+      ? el('p', {
+          className: 'muted',
+          style: 'margin:0;font-size:13px',
+          text: 'Drafting in progress — you can still add more photos now.',
+        })
+      : null,
     addInput,
     listing.photos.length > 0 ? grid : el('p', { className: 'muted', text: 'No photos saved yet.' }),
   ]);
@@ -2758,6 +2834,64 @@ function openDiscardConfirmModal(listing) {
     ]),
   ]);
   openModal('Discard Draft?', stack);
+}
+
+async function deleteListing(listingId) {
+  try {
+    await api(`/api/listings/${encodeURIComponent(listingId)}`, { method: 'DELETE' });
+    state.selectedSitesByListing.delete(listingId);
+    state.listings = state.listings.filter((l) => l.id !== listingId);
+    state.activity = state.activity.filter((entry) => entry.listingId !== listingId);
+    showToast('Listing deleted.', 'ok');
+    const r = route();
+    if (r.name === 'detail' && r.id === listingId) {
+      state.draftDirty = false;
+      state.draftListingId = null;
+      navigate('#/');
+    } else {
+      render();
+    }
+  } catch (error) {
+    showToast(error.message, 'error');
+  }
+}
+
+function openDeleteListingModal(listing) {
+  const title = listing.draft?.title || listing.importFrom?.url || listing.note || 'Untitled item';
+  const onSitePlatforms = listing.trackedPlatforms.filter((p) =>
+    ['published', 'draft'].includes(listing.platforms[p]?.status),
+  );
+  const onSiteNames = onSitePlatforms.map((p) => platformName(p)).join(' and ');
+  const warningText = onSitePlatforms.length > 0
+    ? `This removes "${title}" and its saved photos from Crosslister only. It will NOT delist or delete it on ${onSiteNames}, and Crosslister will stop watching it for sales.`
+    : `This permanently removes "${title}" and its saved photos from Crosslister. This cannot be undone.`;
+
+  const confirmBtn = el('button', {
+    type: 'button',
+    className: 'btn btn-danger',
+    style: 'flex:1',
+    text: 'Delete Listing',
+    onClick: async () => {
+      confirmBtn.disabled = true;
+      closeModal();
+      await deleteListing(listing.id);
+    },
+  });
+
+  const stack = el('div', { className: 'stack' }, [
+    el('p', { className: 'muted', text: warningText }),
+    el('div', { className: 'row' }, [
+      el('button', {
+        type: 'button',
+        className: 'btn btn-secondary',
+        style: 'flex:1',
+        text: 'Keep',
+        onClick: closeModal,
+      }),
+      confirmBtn,
+    ]),
+  ]);
+  openModal('Delete from List?', stack);
 }
 
 function openMarkLiveModal(listingId, platform) {

@@ -117,6 +117,19 @@ export class ListingStore {
     });
   }
 
+  /** Removes a listing and its per-listing alerts. Returns the removed listing, or undefined if missing. */
+  async delete(id: string): Promise<Listing | undefined> {
+    return this.#write((data) => {
+      const index = data.listings.findIndex((candidate) => candidate.id === id);
+      if (index === -1) return undefined;
+      const [removed] = data.listings.splice(index, 1);
+      for (const key of Object.keys(data.alerts)) {
+        if (key.split(':').includes(id)) delete data.alerts[key];
+      }
+      return structuredClone(removed);
+    });
+  }
+
   /** Records an alert. False if it was already recorded. */
   addAlert(key: string): Promise<boolean> {
     return this.#write((data) => {

@@ -97,3 +97,28 @@ test('a stopped queue rejects jobs that have not started', async () => {
   await assert.rejects(waiting, /Shutting down/);
   assert.equal(ran, false);
 });
+
+test('delete removes a listing and its per-listing alerts across reload', async (t) => {
+  const file = path.join(tempDir(t), 'l.json');
+  const store = new ListingStore(file);
+  await store.insert(makeListing({ id: 'one' }));
+  await store.insert(makeListing({ id: 'two' }));
+  await store.addAlert('dryrun:one:ebay');
+  await store.addAlert('check:ebay');
+  await store.addAlert('dryrun:two:mercari');
+
+  assert.equal(await store.delete('missing'), undefined);
+  const removed = await store.delete('one');
+  assert.equal(removed?.id, 'one');
+  assert.equal(store.get('one'), undefined);
+  assert.equal(store.get('two')?.id, 'two');
+
+  // Re-adding the deleted listing's alert succeeds (it was cleaned up), while global and other listing alerts stay.
+  assert.equal(await store.addAlert('dryrun:one:ebay'), true);
+  assert.equal(await store.addAlert('check:ebay'), false);
+  assert.equal(await store.addAlert('dryrun:two:mercari'), false);
+
+  const reloaded = new ListingStore(file);
+  await reloaded.load();
+  assert.deepEqual(reloaded.all().map((l) => l.id), ['two']);
+});

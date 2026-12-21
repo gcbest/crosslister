@@ -459,16 +459,55 @@ textarea {
 /* Listing list cards */
 .listing-card {
   display: flex;
-  gap: 12px;
-  align-items: flex-start;
+  align-items: stretch;
   width: 100%;
-  text-align: left;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 12px;
   box-shadow: var(--shadow);
+  overflow: hidden;
+}
+
+.listing-card-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  padding: 12px;
+  color: inherit;
   cursor: pointer;
+}
+
+.listing-card-delete {
+  flex-shrink: 0;
+  align-self: flex-start;
+  width: 40px;
+  height: 40px;
+  margin: 8px 8px 0 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.listing-card-delete:hover,
+.listing-card-delete:focus-visible {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 28%, transparent);
+}
+
+.listing-delete-icon {
+  width: 18px;
+  height: 18px;
 }
 
 .listing-thumb {
