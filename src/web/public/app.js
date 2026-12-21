@@ -48,7 +48,10 @@ const lightbox = document.getElementById('lightbox');
 const lightboxImg = document.getElementById('lightbox-img');
 const lightboxCaption = document.getElementById('lightbox-caption');
 const lightboxClose = document.getElementById('lightbox-close');
+const cameraOverlay = document.getElementById('camera-overlay');
 const toastContainer = document.getElementById('toast-container');
+
+let activeCameraClose = null;
 
 // ---- Utilities ----------------------------------------------------------------------------------
 
@@ -316,6 +319,7 @@ async function api(path, options = {}) {
 }
 
 function handleUnauthorized() {
+  if (activeCameraClose) activeCameraClose(false, true);
   closeSse();
   state.authenticated = false;
   state.authRequired = true;
@@ -456,6 +460,566 @@ lightboxClose.addEventListener('click', closeLightbox);
 lightbox.addEventListener('click', (event) => {
   if (event.target === lightbox) closeLightbox();
 });
+
+// ---- Multi-Shot In-App Camera -------------------------------------------------------------------
+
+function svgIcon(kind, className = '') {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  if (className) svg.setAttribute('class', className);
+
+  const add = (tag, attrs) => {
+    const node = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    svg.append(node);
+  };
+
+  if (kind === 'camera') {
+    add('path', { d: 'M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z' });
+    add('circle', { cx: '12', cy: '13', r: '3' });
+  } else if (kind === 'library') {
+    add('rect', { x: '3', y: '3', width: '18', height: '18', rx: '2', ry: '2' });
+    add('circle', { cx: '8.5', cy: '8.5', r: '1.5' });
+    add('polyline', { points: '21 15 16 10 5 21' });
+  } else if (kind === 'flip') {
+    add('path', { d: 'M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8' });
+    add('path', { d: 'M3 3v5h5' });
+    add('path', { d: 'M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16' });
+    add('path', { d: 'M16 16h5v5' });
+  } else if (kind === 'flash') {
+    add('polygon', { points: '13 2 3 14 12 14 11 22 21 10 12 10 13 2' });
+  }
+  return svg;
+}
+
+function maxPhotosLimit() {
+  return Math.max(...(state.config?.allPlatforms?.map((p) => p.maxPhotos) || [24]));
+}
+
+function canUseLiveCamera() {
+  return Boolean(navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function');
+}
+
+function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), onDone }) {
+  if (existingCount >= maxPhotos) {
+    showToast(`Maximum ${maxPhotos} photos already reached.`, 'error');
+    return;
+  }
+  if (activeCameraClose) activeCameraClose(false, true);
+
+  const session = {
+    stream: null,
+    streamAttemptId: 0,
+    facingMode: 'environment',
+    torchOn: false,
+    torchSupported: false,
+    hasMultipleCameras: false,
+    liveActive: false,
+    liveReady: false,
+    wasLiveBeforeHide: false,
+    capturing: false,
+    pendingCapture: null,
+    closed: false,
+    shotCounter: 0,
+    shots: [], // { file, previewUrl }
+  };
+  let fallbackCamLabel = null;
+
+  const video = el('video', { className: 'camera-video' });
+  video.autoplay = true;
+  video.muted = true;
+  video.playsInline = true;
+  video.setAttribute('playsinline', '');
+  video.setAttribute('muted', '');
+
+  const flashEl = el('div', { className: 'camera-flash' });
+  const statusEl = el('div', { className: 'camera-status' });
+  const shotPreviewEl = el('div', { className: 'camera-shot-preview hidden' });
+
+  const counterEl = el('span', { className: 'camera-counter' });
+  const torchBtn = el('button', {
+    type: 'button',
+    className: 'camera-pill-btn hidden',
+    'aria-label': 'Toggle flash',
+    onClick: () => void toggleTorch(),
+  }, [svgIcon('flash', 'picker-icon'), el('span', { text: 'Flash' })]);
+  torchBtn.querySelector('svg').style.width = '16px';
+  torchBtn.querySelector('svg').style.height = '16px';
+
+  const flipBtn = el('button', {
+    type: 'button',
+    className: 'camera-pill-btn hidden',
+    'aria-label': 'Switch camera',
+    onClick: () => {
+      session.facingMode = session.facingMode === 'environment' ? 'user' : 'environment';
+      void startStream();
+    },
+  }, [svgIcon('flip', 'picker-icon'), el('span', { text: 'Flip' })]);
+  flipBtn.querySelector('svg').style.width = '16px';
+  flipBtn.querySelector('svg').style.height = '16px';
+
+  const topbar = el('div', { className: 'camera-topbar' }, [
+    counterEl,
+    el('div', { className: 'camera-topbar-group' }, [torchBtn, flipBtn]),
+  ]);
+
+  const stage = el('div', { className: 'camera-stage' }, [video, flashEl, statusEl, topbar, shotPreviewEl]);
+
+  const tray = el('div', { className: 'camera-tray' });
+
+  const cancelBtn = el('button', {
+    type: 'button',
+    className: 'camera-cancel-btn',
+    text: 'Cancel',
+    onClick: () => void close(false, false),
+  });
+
+  const shutterBtn = el('button', {
+    type: 'button',
+    className: 'camera-shutter',
+    'aria-label': 'Take photo',
+    disabled: true,
+    onClick: () => void captureShot(),
+  }, [el('span', { className: 'camera-shutter-inner' })]);
+
+  const doneBtn = el('button', {
+    type: 'button',
+    className: 'camera-done-btn',
+    text: 'Done',
+    disabled: true,
+    onClick: () => void close(true, true),
+  });
+
+  const controls = el('div', { className: 'camera-controls' }, [
+    el('div', { className: 'camera-controls-left' }, [cancelBtn]),
+    shutterBtn,
+    el('div', { className: 'camera-controls-right' }, [doneBtn]),
+  ]);
+
+  const bottom = el('div', { className: 'camera-bottom' }, [tray, controls]);
+
+  cameraOverlay.replaceChildren(stage, bottom);
+  cameraOverlay.classList.remove('hidden');
+  document.body.classList.add('camera-open');
+
+  const remainingSlots = () => Math.max(0, maxPhotos - existingCount - session.shots.length);
+
+  function addCapturedFiles(fileList) {
+    const files = Array.from(fileList || []);
+    let added = 0;
+    for (const file of files) {
+      if (remainingSlots() <= 0) {
+        showToast(`Maximum ${maxPhotos} photos reached.`, 'error');
+        break;
+      }
+      session.shots.push({ file, previewUrl: URL.createObjectURL(file) });
+      added += 1;
+    }
+    if (added > 0) {
+      refreshUi();
+      requestAnimationFrame(() => {
+        tray.scrollLeft = tray.scrollWidth;
+      });
+    }
+  }
+
+  function removeShot(index) {
+    const [removed] = session.shots.splice(index, 1);
+    if (removed) URL.revokeObjectURL(removed.previewUrl);
+    shotPreviewEl.classList.add('hidden');
+    shotPreviewEl.replaceChildren();
+    refreshUi();
+  }
+
+  function openShotPreview(index) {
+    const shot = session.shots[index];
+    if (!shot) return;
+    shotPreviewEl.replaceChildren(
+      el('img', { src: shot.previewUrl, alt: `Photo ${index + 1}` }),
+      el('div', { className: 'camera-shot-preview-bar' }, [
+        el('button', {
+          type: 'button',
+          className: 'btn btn-danger',
+          style: 'flex:1',
+          text: 'Delete Photo',
+          onClick: () => removeShot(index),
+        }),
+        el('button', {
+          type: 'button',
+          className: 'btn btn-primary',
+          style: 'flex:1',
+          text: 'Keep',
+          onClick: () => {
+            shotPreviewEl.classList.add('hidden');
+            shotPreviewEl.replaceChildren();
+          },
+        }),
+      ]),
+    );
+    shotPreviewEl.classList.remove('hidden');
+  }
+
+  function refreshUi() {
+    const totalNow = existingCount + session.shots.length;
+    const count = session.shots.length;
+    counterEl.textContent = count > 0 ? `${count} taken · ${totalNow}/${maxPhotos}` : `${totalNow}/${maxPhotos} photos`;
+
+    doneBtn.disabled = count === 0;
+    doneBtn.textContent = count > 0 ? `Done (${count})` : 'Done';
+
+    shutterBtn.classList.toggle('hidden', !session.liveActive);
+    shutterBtn.disabled = !session.liveReady || remainingSlots() <= 0;
+
+    torchBtn.classList.toggle('hidden', !session.liveActive || !session.torchSupported);
+    torchBtn.classList.toggle('active', session.torchOn);
+    flipBtn.classList.toggle('hidden', !session.liveActive || !session.hasMultipleCameras);
+    if (fallbackCamLabel) {
+      fallbackCamLabel.textContent = count > 0 ? 'Take Another Photo' : 'Open Device Camera';
+    }
+
+    if (count === 0) {
+      tray.replaceChildren(
+        el('div', {
+          className: 'camera-tray-hint',
+          text: session.liveActive
+            ? 'Tap the shutter to snap multiple photos in a row'
+            : 'Captured photos will appear here',
+        }),
+      );
+      return;
+    }
+
+    const tiles = session.shots.map((shot, index) =>
+      el('div', { className: 'camera-thumb' }, [
+        el('img', {
+          src: shot.previewUrl,
+          alt: `Shot ${index + 1}`,
+          onClick: () => openShotPreview(index),
+        }),
+        el('span', { className: 'camera-thumb-num', text: String(index + 1) }),
+        el('button', {
+          type: 'button',
+          className: 'camera-thumb-del',
+          'aria-label': `Remove photo ${index + 1}`,
+          text: '×',
+          onClick: (event) => {
+            event.stopPropagation();
+            removeShot(index);
+          },
+        }),
+      ]),
+    );
+    tray.replaceChildren(...tiles);
+  }
+
+  function showStatus({ title, message, showFallbacks = false, showRetry = false }) {
+    const actions = [];
+    fallbackCamLabel = null;
+    if (showFallbacks) {
+      fallbackCamLabel = el('span', {
+        text: session.shots.length > 0 ? 'Take Another Photo' : 'Open Device Camera',
+      });
+      const nativeCamInput = el('input', {
+        type: 'file',
+        accept: 'image/*',
+        capture: 'environment',
+        onChange: (event) => {
+          addCapturedFiles(event.target.files);
+          event.target.value = '';
+        },
+      });
+      const nativeLibInput = el('input', {
+        type: 'file',
+        accept: 'image/*',
+        multiple: true,
+        onChange: (event) => {
+          addCapturedFiles(event.target.files);
+          event.target.value = '';
+        },
+      });
+      actions.push(
+        el('label', { className: 'btn btn-primary btn-block file-btn' }, [nativeCamInput, fallbackCamLabel]),
+        el('label', { className: 'btn btn-secondary btn-block file-btn' }, [
+          nativeLibInput,
+          el('span', { text: 'Choose from Photo Library' }),
+        ]),
+      );
+    }
+    if (showRetry) {
+      actions.push(
+        el('button', {
+          type: 'button',
+          className: 'btn btn-ghost btn-block',
+          style: 'color:#e2e8f0',
+          text: 'Retry Live Camera',
+          onClick: () => void startStream(),
+        }),
+      );
+    }
+    statusEl.replaceChildren(
+      el('h3', { text: title }),
+      el('p', { text: message }),
+      actions.length > 0 ? el('div', { className: 'camera-status-actions' }, actions) : null,
+    );
+    statusEl.classList.remove('hidden');
+  }
+
+  function stopStream() {
+    if (session.stream) {
+      for (const track of session.stream.getTracks()) track.stop();
+      session.stream = null;
+    }
+    video.srcObject = null;
+    session.liveReady = false;
+    session.torchOn = false;
+    session.torchSupported = false;
+  }
+
+  async function toggleTorch() {
+    const track = session.stream?.getVideoTracks?.()[0];
+    if (!track || !session.torchSupported) return;
+    const next = !session.torchOn;
+    try {
+      await track.applyConstraints({ advanced: [{ torch: next }] });
+      session.torchOn = next;
+      refreshUi();
+    } catch {
+      session.torchSupported = false;
+      refreshUi();
+    }
+  }
+
+  async function requestStreamWithFallback() {
+    const attempts = [
+      {
+        video: {
+          facingMode: { ideal: session.facingMode },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+        },
+        audio: false,
+      },
+      { video: { facingMode: session.facingMode }, audio: false },
+      { video: true, audio: false },
+    ];
+    let lastError = null;
+    for (const constraints of attempts) {
+      try {
+        return await navigator.mediaDevices.getUserMedia(constraints);
+      } catch (error) {
+        lastError = error;
+        if (error && (error.name === 'NotAllowedError' || error.name === 'SecurityError' || error.name === 'NotFoundError')) {
+          throw error;
+        }
+      }
+    }
+    throw lastError || new Error('Could not access camera.');
+  }
+
+  async function startStream() {
+    const attemptId = ++session.streamAttemptId;
+    stopStream();
+    session.liveActive = false;
+    refreshUi();
+
+    if (!canUseLiveCamera()) {
+      showStatus({
+        title: 'Live Camera Needs HTTPS',
+        message:
+          'Browsers only allow the continuous multi-shot camera over HTTPS (such as a Cloudflare Tunnel or Tailscale HTTPS) or localhost. You can still snap photos below or pick multiple from your library.',
+        showFallbacks: true,
+        showRetry: false,
+      });
+      return;
+    }
+
+    showStatus({ title: 'Starting camera…', message: 'Point at your item and tap the shutter as many times as you need.' });
+
+    try {
+      const stream = await requestStreamWithFallback();
+      if (session.closed || attemptId !== session.streamAttemptId) {
+        for (const track of stream.getTracks()) track.stop();
+        return;
+      }
+      session.stream = stream;
+      session.liveActive = true;
+      video.srcObject = stream;
+
+      const track = stream.getVideoTracks()[0];
+      const caps = typeof track?.getCapabilities === 'function' ? track.getCapabilities() : null;
+      session.torchSupported = Boolean(caps && caps.torch);
+
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        if (session.closed || attemptId !== session.streamAttemptId) return;
+        session.hasMultipleCameras = devices.filter((d) => d.kind === 'videoinput').length > 1;
+      } catch {
+        // ignore
+      }
+
+      const markReady = () => {
+        if (session.closed || attemptId !== session.streamAttemptId || !session.stream) return;
+        if (video.videoWidth > 0 && video.videoHeight > 0) {
+          session.liveReady = true;
+          statusEl.classList.add('hidden');
+          video.removeEventListener('loadedmetadata', markReady);
+          video.removeEventListener('playing', markReady);
+          video.removeEventListener('resize', markReady);
+          refreshUi();
+        }
+      };
+      video.addEventListener('loadedmetadata', markReady);
+      video.addEventListener('playing', markReady);
+      video.addEventListener('resize', markReady);
+      await video.play().catch(() => {});
+      markReady();
+      refreshUi();
+    } catch (error) {
+      if (session.closed || attemptId !== session.streamAttemptId) return;
+      stopStream();
+      session.liveActive = false;
+      const name = error?.name || '';
+      let title = 'Camera Unavailable';
+      let message = error?.message || 'Could not open the live camera.';
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        title = 'Camera Permission Needed';
+        message = 'Allow camera access in your browser settings to take multiple photos in a row, or use your device camera below.';
+      } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+        title = 'No Camera Found';
+        message = 'No camera was detected on this device. Choose photos from your library instead.';
+      }
+      showStatus({ title, message, showFallbacks: true, showRetry: true });
+      refreshUi();
+    }
+  }
+
+  async function captureShot() {
+    if (session.closed || !session.liveReady || session.capturing) return;
+    if (remainingSlots() <= 0) {
+      showToast(`Maximum ${maxPhotos} photos reached.`, 'error');
+      return;
+    }
+    const width = video.videoWidth;
+    const height = video.videoHeight;
+    if (!width || !height) return;
+
+    session.capturing = true;
+    flashEl.classList.add('active');
+    requestAnimationFrame(() => {
+      setTimeout(() => flashEl.classList.remove('active'), 40);
+    });
+    try {
+      navigator.vibrate?.(15);
+    } catch {
+      // ignore
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(video, 0, 0, width, height);
+
+    const captureWork = new Promise((resolve) => {
+      canvas.toBlob(
+        (blob) => {
+          resolve(blob);
+        },
+        'image/jpeg',
+        0.92,
+      );
+    });
+    session.pendingCapture = captureWork;
+
+    try {
+      const blob = await captureWork;
+      if (session.closed) return;
+      if (!blob) {
+        showToast('Could not capture photo. Try again.', 'error');
+        return;
+      }
+      session.shotCounter += 1;
+      const stamp = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14);
+      const filename = `camera-${stamp}-${String(session.shotCounter).padStart(2, '0')}.jpg`;
+      const file = new File([blob], filename, { type: 'image/jpeg', lastModified: Date.now() });
+      addCapturedFiles([file]);
+    } finally {
+      session.pendingCapture = null;
+      session.capturing = false;
+    }
+  }
+
+  const onKeyDown = (event) => {
+    if (session.closed) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      if (!shotPreviewEl.classList.contains('hidden')) {
+        shotPreviewEl.classList.add('hidden');
+        shotPreviewEl.replaceChildren();
+      } else {
+        void close(false, false);
+      }
+    } else if (event.code === 'Space' && shotPreviewEl.classList.contains('hidden') && session.liveReady) {
+      event.preventDefault();
+      void captureShot();
+    }
+  };
+
+  const onVisibilityChange = () => {
+    if (session.closed) return;
+    if (document.visibilityState === 'hidden') {
+      session.wasLiveBeforeHide = session.liveActive;
+      stopStream();
+    } else if (document.visibilityState === 'visible' && session.wasLiveBeforeHide) {
+      session.wasLiveBeforeHide = false;
+      void startStream();
+    }
+  };
+
+  let closing = false;
+  async function close(commit, force = false) {
+    if (session.closed || closing) return;
+    if (!commit && !force && session.shots.length > 0) {
+      const n = session.shots.length;
+      if (!window.confirm(`Discard ${n} photo${n === 1 ? '' : 's'} taken?`)) return;
+    }
+    closing = true;
+    doneBtn.disabled = true;
+    if (commit && session.pendingCapture) {
+      await session.pendingCapture;
+    }
+    session.closed = true;
+    activeCameraClose = null;
+    document.removeEventListener('keydown', onKeyDown);
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    stopStream();
+    cameraOverlay.classList.add('hidden');
+    cameraOverlay.replaceChildren();
+    document.body.classList.remove('camera-open');
+
+    const files = commit ? session.shots.map((s) => s.file) : [];
+    for (const shot of session.shots) URL.revokeObjectURL(shot.previewUrl);
+    session.shots.length = 0;
+
+    if (commit && files.length > 0 && typeof onDone === 'function') {
+      onDone(files);
+    }
+  }
+
+  activeCameraClose = (commit, force) => void close(commit, force);
+  document.addEventListener('keydown', onKeyDown);
+  document.addEventListener('visibilitychange', onVisibilityChange);
+
+  refreshUi();
+  void startStream();
+}
 
 // ---- Rendering ----------------------------------------------------------------------------------
 
@@ -606,7 +1170,7 @@ function clearCreateFiles(list) {
 }
 
 function addFilesToSelection(fileList, targetArray) {
-  const max = Math.max(...(state.config?.allPlatforms?.map((p) => p.maxPhotos) || [24]));
+  const max = maxPhotosLimit();
   for (const file of Array.from(fileList || [])) {
     if (targetArray.length >= max) {
       showToast(`Maximum ${max} photos per upload.`, 'error');
@@ -670,10 +1234,43 @@ function renderCreatePhotosForm() {
     },
   });
 
-  const drop = el('label', { className: 'upload-drop' }, [
+  const takePhotosBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'picker-tile primary',
+      onClick: () =>
+        openMultiShotCamera({
+          existingCount: state.createFiles.length,
+          maxPhotos: maxPhotosLimit(),
+          onDone: (files) => {
+            addFilesToSelection(files, state.createFiles);
+            renderCreateView();
+          },
+        }),
+    },
+    [
+      svgIcon('camera', 'picker-icon'),
+      el('strong', { text: state.createFiles.length ? 'Take More Photos' : 'Take Photos' }),
+      el('span', { className: 'muted', text: 'Snap multiple in a row' }),
+    ],
+  );
+
+  const libraryPicker = el('label', { className: 'picker-tile' }, [
     fileInput,
-    el('strong', { text: state.createFiles.length ? `Add more photos (${state.createFiles.length} selected)` : 'Tap to take or pick photos' }),
-    el('span', { className: 'muted', text: 'Camera or photo library · HEIC auto-converted' }),
+    svgIcon('library', 'picker-icon'),
+    el('strong', { text: state.createFiles.length ? 'Add from Library' : 'Photo Library' }),
+    el('span', { className: 'muted', text: 'Pick multiple · HEIC ok' }),
+  ]);
+
+  const pickerBlock = el('div', { className: 'stack-sm' }, [
+    el('div', { className: 'photo-picker-grid' }, [takePhotosBtn, libraryPicker]),
+    state.createFiles.length > 0
+      ? el('span', {
+          className: 'muted',
+          text: `${state.createFiles.length} of ${maxPhotosLimit()} photo${state.createFiles.length === 1 ? '' : 's'} selected`,
+        })
+      : null,
   ]);
 
   const previews = el('div', { className: 'photo-grid' });
@@ -681,7 +1278,11 @@ function renderCreatePhotosForm() {
     previews.append(
       el('div', { className: 'photo-tile' }, [
         el('div', { className: 'photo-tile-img-wrap' }, [
-          el('img', { src: item.previewUrl, alt: item.file.name }),
+          el('img', {
+            src: item.previewUrl,
+            alt: item.file.name,
+            onClick: () => openLightbox(item.previewUrl, `${index + 1}. ${item.file.name}`),
+          }),
           el('span', { className: `photo-badge${index === 0 ? ' cover' : ''}`, text: index === 0 ? '1 Cover' : String(index + 1) }),
         ]),
         el('div', { className: 'photo-tile-actions' }, [
@@ -776,7 +1377,7 @@ function renderCreatePhotosForm() {
       },
     },
     [
-      drop,
+      pickerBlock,
       state.createFiles.length > 0 ? previews : null,
       el('div', { className: 'stack-sm' }, [
         el('span', { className: 'muted', text: 'Sites to list on (you can change these before publishing)' }),
@@ -918,14 +1519,71 @@ function renderCreateLinkForm() {
     },
   });
 
-  const extraDrop = el('label', { className: 'upload-drop', style: 'min-height:64px' }, [
-    extraFileInput,
-    el('strong', {
+  const extraPreviews = el('div', { className: 'photo-grid' });
+  state.createLinkFiles.forEach((item, index) => {
+    extraPreviews.append(
+      el('div', { className: 'photo-tile' }, [
+        el('div', { className: 'photo-tile-img-wrap' }, [
+          el('img', {
+            src: item.previewUrl,
+            alt: item.file.name,
+            onClick: () => openLightbox(item.previewUrl, `Extra photo ${index + 1}`),
+          }),
+          el('span', { className: 'photo-badge', text: String(index + 1) }),
+        ]),
+        el('div', { className: 'photo-tile-actions' }, [
+          el('button', {
+            type: 'button',
+            className: 'btn btn-danger btn-xs',
+            text: 'Remove',
+            onClick: () => {
+              const [removed] = state.createLinkFiles.splice(index, 1);
+              URL.revokeObjectURL(removed.previewUrl);
+              renderCreateView();
+            },
+          }),
+        ]),
+      ]),
+    );
+  });
+
+  const extraPhotosBlock = el('div', { className: 'stack-sm' }, [
+    el('span', {
+      className: 'muted',
       text: state.createLinkFiles.length
-        ? `${state.createLinkFiles.length} extra photo${state.createLinkFiles.length === 1 ? '' : 's'} attached`
+        ? `Extra photos (${state.createLinkFiles.length} attached)`
         : 'Optional: attach extra photos',
     }),
+    el('div', { className: 'photo-picker-row' }, [
+      el(
+        'button',
+        {
+          type: 'button',
+          className: 'btn btn-secondary',
+          onClick: () =>
+            openMultiShotCamera({
+              existingCount: state.createLinkFiles.length,
+              maxPhotos: maxPhotosLimit(),
+              onDone: (files) => {
+                addFilesToSelection(files, state.createLinkFiles);
+                renderCreateView();
+              },
+            }),
+        },
+        [svgIcon('camera', 'picker-icon'), el('span', { text: 'Take Photos' })],
+      ),
+      el('label', { className: 'btn btn-secondary file-btn' }, [
+        extraFileInput,
+        svgIcon('library', 'picker-icon'),
+        el('span', { text: 'Photo Library' }),
+      ]),
+    ]),
+    state.createLinkFiles.length > 0 ? extraPreviews : null,
   ]);
+  for (const icon of extraPhotosBlock.querySelectorAll('.picker-icon')) {
+    icon.style.width = '18px';
+    icon.style.height = '18px';
+  }
 
   refreshLinkTargetsUi();
 
@@ -987,7 +1645,7 @@ function renderCreateLinkForm() {
         modeChips,
         reviewCheck,
       ]),
-      extraDrop,
+      extraPhotosBlock,
       submitBtn,
     ],
   );
@@ -1515,6 +2173,20 @@ function renderActionsCard(listing) {
   ]);
 }
 
+async function uploadListingPhotos(listingId, files) {
+  const list = Array.from(files || []);
+  if (list.length === 0) return;
+  const fd = new FormData();
+  for (const file of list) fd.append('photos', file, file.name);
+  try {
+    showToast(`Uploading ${list.length} photo${list.length === 1 ? '' : 's'}…`);
+    await api(`/api/listings/${encodeURIComponent(listingId)}/photos`, { method: 'POST', body: fd });
+    showToast(`${list.length} photo${list.length === 1 ? '' : 's'} added.`, 'ok');
+  } catch (error) {
+    showToast(error.message, 'error');
+  }
+}
+
 function renderPhotosCard(listing) {
   const addInput = el('input', {
     type: 'file',
@@ -1524,16 +2196,7 @@ function renderPhotosCard(listing) {
     onChange: async (event) => {
       const files = Array.from(event.target.files || []);
       event.target.value = '';
-      if (files.length === 0) return;
-      const fd = new FormData();
-      for (const file of files) fd.append('photos', file, file.name);
-      try {
-        showToast(`Uploading ${files.length} photo${files.length === 1 ? '' : 's'}…`);
-        await api(`/api/listings/${encodeURIComponent(listing.id)}/photos`, { method: 'POST', body: fd });
-        showToast('Photos added.', 'ok');
-      } catch (error) {
-        showToast(error.message, 'error');
-      }
+      await uploadListingPhotos(listing.id, files);
     },
   });
 
@@ -1578,12 +2241,25 @@ function renderPhotosCard(listing) {
   return el('section', { className: 'card stack-sm' }, [
     el('div', { className: 'card-header' }, [
       el('h3', { text: `Photos (${listing.photos.length})` }),
-      el('button', {
-        type: 'button',
-        className: 'btn btn-secondary btn-sm',
-        text: '+ Add Photos',
-        onClick: () => addInput.click(),
-      }),
+      el('div', { className: 'row' }, [
+        el('button', {
+          type: 'button',
+          className: 'btn btn-primary btn-sm',
+          text: 'Take Photos',
+          onClick: () =>
+            openMultiShotCamera({
+              existingCount: listing.photos.length,
+              maxPhotos: maxPhotosLimit(),
+              onDone: (files) => void uploadListingPhotos(listing.id, files),
+            }),
+        }),
+        el('button', {
+          type: 'button',
+          className: 'btn btn-secondary btn-sm',
+          text: '+ Library',
+          onClick: () => addInput.click(),
+        }),
+      ]),
     ]),
     addInput,
     listing.photos.length > 0 ? grid : el('p', { className: 'muted', text: 'No photos saved yet.' }),
@@ -2160,7 +2836,10 @@ loginForm.addEventListener('submit', async (event) => {
   }
 });
 
-window.addEventListener('hashchange', () => render());
+window.addEventListener('hashchange', () => {
+  if (activeCameraClose) activeCameraClose(false, true);
+  render();
+});
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && state.authenticated) {

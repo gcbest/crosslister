@@ -637,3 +637,40 @@ test('Web API exposes the eBay sold comp link on listings and preserves it acros
   assert.match(js, /eBay Sold Comp/);
   assert.match(js, /View comp/);
 });
+
+test('Web UI ships multi-shot camera overlay and accepts multi-photo camera uploads', async (t) => {
+  const h = await webHarness(t);
+
+  const html = await (await fetch(`${h.baseUrl}/`)).text();
+  assert.match(html, /id="camera-overlay"/);
+
+  const css = await (await fetch(`${h.baseUrl}/styles.css`)).text();
+  assert.match(css, /\.camera-overlay/);
+  assert.match(css, /\.camera-shutter/);
+  assert.match(css, /\.camera-tray/);
+
+  const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
+  assert.match(js, /function openMultiShotCamera/);
+  assert.match(js, /navigator\.mediaDevices\.getUserMedia/);
+  assert.match(js, /Take Photos/);
+  assert.match(js, /Snap multiple in a row/);
+
+  // Batch upload of multiple camera-captured JPEGs on create + append
+  const createForm = new FormData();
+  createForm.append('photos', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'camera-20261221130000-01.jpg');
+  createForm.append('photos', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'camera-20261221130000-02.jpg');
+  createForm.append('photos', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'camera-20261221130000-03.jpg');
+  const createRes = await fetch(`${h.baseUrl}/api/listings`, { method: 'POST', body: createForm });
+  assert.equal(createRes.status, 201);
+  const created = ((await createRes.json()) as { listing: WebListing }).listing;
+  assert.equal(created.photos.length, 3);
+  await h.app.idle();
+
+  const appendForm = new FormData();
+  appendForm.append('photos', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'camera-20261221130100-01.jpg');
+  appendForm.append('photos', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'camera-20261221130100-02.jpg');
+  const appendRes = await fetch(`${h.baseUrl}/api/listings/${created.id}/photos`, { method: 'POST', body: appendForm });
+  assert.equal(appendRes.status, 200);
+  const updated = ((await appendRes.json()) as { listing: WebListing }).listing;
+  assert.equal(updated.photos.length, 5);
+});
