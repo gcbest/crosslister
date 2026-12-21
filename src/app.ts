@@ -188,8 +188,14 @@ export class App {
   }
 
   /** Creates a listing directly from uploaded photos (Web UI) and starts drafting in the background. */
-  async createListingFromPhotos(files: UploadedPhoto[], note = '', userId = 'web'): Promise<Listing> {
+  async createListingFromPhotos(
+    files: UploadedPhoto[],
+    note = '',
+    userId = 'web',
+    platforms?: readonly Platform[],
+  ): Promise<Listing> {
     if (files.length === 0) throw new Error('At least one photo is required.');
+    const chosen = platforms && platforms.length > 0 ? [...new Set(platforms)] : [...this.#platforms];
     const now = new Date().toISOString();
     const id = `${now.slice(0, 10)}-${randomBytes(4).toString('hex')}`;
     const threadTs = `web-${id}`;
@@ -210,7 +216,7 @@ export class App {
       draft: null,
       status: 'drafting',
       mode: this.#options.publishMode,
-      platforms: initPlatforms(this.#platforms, now),
+      platforms: initPlatforms(chosen, now),
       delistedFrom: [],
       saleKeys: [],
       createdAt: now,
@@ -235,6 +241,7 @@ export class App {
     text: string,
     extraPhotos: UploadedPhoto[] = [],
     userId = 'web',
+    options?: { targets?: readonly Platform[]; mode?: PublishMode; review?: boolean },
   ): Promise<{ listing?: Listing; duplicate?: boolean; error?: string }> {
     const trimmed = text.trim();
     const request = parseLinkMessage(trimmed);
@@ -243,19 +250,26 @@ export class App {
       return { error: 'That message has more than one listing link. Paste one link at a time.' };
     }
     const { platform: source, url, platformItemId } = request.link;
-    const targets = request.targets?.length
-      ? request.targets.filter((platform) => platform !== source)
-      : otherPlatforms(source, this.#platforms);
+    const rawTargets = options?.targets?.length
+      ? [...new Set(options.targets)]
+      : request.targets?.length
+        ? request.targets
+        : otherPlatforms(source, this.#platforms);
+    const targets = rawTargets.filter((platform) => platform !== source);
     if (targets.length === 0) {
       return {
-        error: `No other platform is enabled to cross-list from ${PLATFORM_NAMES[source]} (enabled: ${formatPlatformList(this.#platforms)}).`,
+        error: options?.targets?.length
+          ? `Select at least one site other than ${PLATFORM_NAMES[source]}.`
+          : `No other platform is enabled to cross-list from ${PLATFORM_NAMES[source]} (enabled: ${formatPlatformList(this.#platforms)}).`,
       };
     }
+    const review = options?.review ?? request.review;
+    const mode = options?.mode ?? request.mode ?? this.#options.publishMode;
     const now = new Date().toISOString();
     const id = `${now.slice(0, 10)}-${randomBytes(4).toString('hex')}`;
     const threadTs = `web-${id}`;
     const importFrom: ImportState = { platform: source, url, platformItemId, status: 'queued', attempts: 0 };
-    if (request.review) importFrom.review = true;
+    if (review) importFrom.review = true;
     const listing: Listing = {
       id,
       channel: 'web',
@@ -266,7 +280,7 @@ export class App {
       photos: [],
       draft: null,
       status: 'drafting',
-      mode: request.mode ?? this.#options.publishMode,
+      mode,
       importFrom,
       platforms: initPlatforms([source, ...targets], now),
       delistedFrom: [],
@@ -288,7 +302,7 @@ export class App {
       id,
     );
     const targetNames = formatPlatformList(targets);
-    const how = request.review
+    const how = review
       ? `then show it to you before cross-listing to ${targetNames}`
       : `then ${modePhrase(listing.mode)} on ${targetNames}`;
     const extra =
@@ -494,6 +508,62 @@ export class App {
             : `Reply "update" to push these changes to ${onSiteNames}.`;
       await this.#say(draftMessage(next, this.#options.publishMode, 'Updated draft', footer, this.#platforms), updated.threadTs);
       result = { listing: updated };
+    });
+    return result;
+  }
+
+  /** Publishes a listing to one or more chosen platforms (Web UI multi-site selection). */
+  async publishListing(
+    listingId: string,
+    options: { platforms?: readonly Platform[]; mode?: PublishMode } = {},
+  ): Promise<{ listing?: Listing; error?: string; statusCode?: number }> {
+    const initial = this.#deps.store.get(listingId);
+    if (!initial) return { error: 'Listing not found.', statusCode: 404 };
+    if (options.platforms !== undefined && options.platforms.length === 0) {
+      return { error: 'Select at least one site to list on.', statusCode: 400 };
+    }
+    let result: { listing?: Listing; error?: string; statusCode?: number } = {};
+    await this.#inThread(initial.threadTs, async () => {
+      const current = this.#deps.store.get(listingId);
+      if (!current) {
+        result = { error: 'Listing not found.', statusCode: 404 };
+        return;
+      }
+      if (current.status === 'drafting') {
+        result = { error: current.importFrom ? 'Still importing. One moment.' : 'Still drafting. One moment.', statusCode: 409 };
+        return;
+      }
+      if (current.status === 'publishing') {
+        result = { error: 'Already publishing.', statusCode: 409 };
+        return;
+      }
+      if (isUpdating(current)) {
+        result = { error: 'Already updating.', statusCode: 409 };
+        return;
+      }
+      if (['sold', 'delisted', 'cancelled'].includes(current.status)) {
+        result = { error: `This listing is ${current.status}.`, statusCode: 409 };
+        return;
+      }
+      if (!current.draft || current.status === 'error') {
+        result = { error: 'There is no draft yet.', statusCode: 409 };
+        return;
+      }
+      const mode = options.mode ?? (current.importFrom ? current.mode : this.#options.publishMode);
+      const only = options.platforms
+        ? [...new Set(options.platforms)]
+        : current.importFrom
+          ? managedPlatforms(current, this.#platforms)
+          : undefined;
+      const labelPlatforms = only ?? listingPlatforms(current, this.#platforms);
+      const actionLabel = mode === 'live' ? 'Publish live' : 'Save drafts';
+      this.#recordUserMessage(
+        `${actionLabel} on ${formatPlatformList(labelPlatforms)}`,
+        current.threadTs,
+        current.id,
+      );
+      await this.#publish(current, mode, false, only);
+      result = { listing: this.#deps.store.get(listingId) };
     });
     return result;
   }
@@ -808,7 +878,10 @@ export class App {
         current.status = 'review';
       });
       if (updated.status !== 'review') return;
-      await this.#say(draftMessage(draft, this.#options.publishMode, 'Draft', undefined, this.#platforms), listing.threadTs);
+      await this.#say(
+        draftMessage(draft, this.#options.publishMode, 'Draft', undefined, listingPlatforms(updated, this.#platforms)),
+        listing.threadTs,
+      );
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       log(`draft ${listing.id}: ${reason}`);
@@ -1434,11 +1507,13 @@ export class App {
     if (command.go && !wantsAiEdit) {
       if (photoPrefix) await say(photoPrefix);
       const mode = command.go.mode ?? (currentListing.importFrom ? currentListing.mode : this.#options.publishMode);
-      const only = command.go.platform
-        ? [command.go.platform]
-        : currentListing.importFrom
-          ? managedPlatforms(currentListing, this.#platforms)
-          : undefined;
+      const only = command.go.platforms
+        ? command.go.platforms
+        : command.go.platform
+          ? [command.go.platform]
+          : currentListing.importFrom
+            ? managedPlatforms(currentListing, this.#platforms)
+            : undefined;
       return this.#publish(currentListing, mode, false, only);
     }
     // An AI-made change is always shown before anything is published or pushed.

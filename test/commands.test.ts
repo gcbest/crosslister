@@ -15,6 +15,9 @@ test('go variants', () => {
   for (const text of ['go', 'Go!', 'yes', 'Y', ' yes. ']) assert.deepEqual(edit(text).go, {}, text);
   assert.deepEqual(edit('go live').go, { mode: 'live' });
   assert.deepEqual(edit('Go Draft').go, { mode: 'draft' });
+  assert.deepEqual(edit('go ebay etsy').go, { platforms: ['ebay', 'etsy'] });
+  assert.deepEqual(edit('go live ebay and mercari').go, { mode: 'live', platforms: ['ebay', 'mercari'] });
+  assert.deepEqual(edit('go to ebay & etsy draft').go, { mode: 'draft', platforms: ['ebay', 'etsy'] });
   assert.equal(edit('go ahead and make it blue').go, undefined);
 });
 

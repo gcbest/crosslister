@@ -534,6 +534,104 @@ test('Slack + Web UI coexistence routes Slack threads to Slack and Web threads o
   assert.ok(h.activity.all().some((entry) => entry.role === 'bot' && /No live listings/.test(entry.text)));
 });
 
+test('multi-site selection works for photo upload, link import, and publishing to chosen sites', async (t) => {
+  const h = await webHarness(t); // default enabled platforms: ['ebay', 'mercari']
+
+  // 1. Upload photos targeting a custom multi-site subset including Etsy
+  const form = new FormData();
+  form.append('note', 'Vintage mug');
+  form.append('platforms', 'ebay,etsy');
+  form.append('photos', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'mug.jpg');
+  const createRes = await fetch(`${h.baseUrl}/api/listings`, { method: 'POST', body: form });
+  assert.equal(createRes.status, 201);
+  const created = ((await createRes.json()) as { listing: WebListing }).listing;
+  assert.deepEqual(created.trackedPlatforms, ['ebay', 'etsy']);
+  await h.app.idle();
+
+  // Rejects unknown site names on upload
+  const badForm = new FormData();
+  badForm.append('platforms', 'ebay,notamarket');
+  badForm.append('photos', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'mug.jpg');
+  const badUpload = await fetch(`${h.baseUrl}/api/listings`, { method: 'POST', body: badForm });
+  assert.equal(badUpload.status, 400);
+
+  // 2. Publish via /api/listings/:id/publish to selected sites (draft mode)
+  const emptyPublish = await fetch(`${h.baseUrl}/api/listings/${created.id}/publish`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ platforms: [], mode: 'draft' }),
+  });
+  assert.equal(emptyPublish.status, 400);
+
+  const badPublish = await fetch(`${h.baseUrl}/api/listings/${created.id}/publish`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ platforms: ['ebay', 'unknown'], mode: 'live' }),
+  });
+  assert.equal(badPublish.status, 400);
+
+  const pubDraftRes = await fetch(`${h.baseUrl}/api/listings/${created.id}/publish`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ platforms: ['ebay', 'etsy'], mode: 'draft' }),
+  });
+  assert.equal(pubDraftRes.status, 200);
+  await h.app.idle();
+  assert.deepEqual(h.browser.calls, ['publish ebay draft', 'publish etsy draft']);
+  assert.equal(h.store.get(created.id)!.platforms.ebay?.status, 'draft');
+  assert.equal(h.store.get(created.id)!.platforms.etsy?.status, 'draft');
+  assert.equal(h.store.get(created.id)!.platforms.mercari, undefined);
+
+  // 3. Publish Live across previously-untracked Mercari + promote eBay draft in one request
+  h.browser.calls = [];
+  const pubLiveRes = await fetch(`${h.baseUrl}/api/listings/${created.id}/publish`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ platforms: ['ebay', 'mercari'], mode: 'live' }),
+  });
+  assert.equal(pubLiveRes.status, 200);
+  await h.app.idle();
+  assert.deepEqual(h.browser.calls, ['publish ebay live', 'publish mercari live']);
+  assert.equal(h.store.get(created.id)!.platforms.ebay?.status, 'published');
+  assert.equal(h.store.get(created.id)!.platforms.mercari?.status, 'published');
+  assert.equal(h.store.get(created.id)!.platforms.etsy?.status, 'draft');
+
+  // 4. Structured link import targets + mode + review work alongside inline edits
+  h.browser.calls = [];
+  const importRes = await fetch(`${h.baseUrl}/api/listings/import`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      text: `${EBAY_LINK} price 40`,
+      targets: ['mercari', 'etsy'],
+      mode: 'live',
+      review: false,
+    }),
+  });
+  assert.equal(importRes.status, 201);
+  const imported = ((await importRes.json()) as { listing: WebListing }).listing;
+  await h.app.idle();
+  assert.deepEqual(h.browser.calls, [`import ebay ${EBAY_LINK}`, 'publish mercari live', 'publish etsy live']);
+  assert.equal(h.store.get(imported.id)!.draft?.price, 40);
+  assert.equal(h.store.get(imported.id)!.platforms.mercari?.status, 'published');
+  assert.equal(h.store.get(imported.id)!.platforms.etsy?.status, 'published');
+
+  // 5. Multi-platform "go" command works through /api/listings/:id/command too
+  const form2 = new FormData();
+  form2.append('photos', new Blob([PNG_BYTES], { type: 'image/png' }), 'hat.png');
+  const created2 = ((await (await fetch(`${h.baseUrl}/api/listings`, { method: 'POST', body: form2 })).json()) as { listing: WebListing }).listing;
+  await h.app.idle();
+  h.browser.calls = [];
+  const cmdRes = await fetch(`${h.baseUrl}/api/listings/${created2.id}/command`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ text: 'go live ebay and etsy' }),
+  });
+  assert.equal(cmdRes.status, 200);
+  await h.app.idle();
+  assert.deepEqual(h.browser.calls, ['publish ebay live', 'publish etsy live']);
+});
+
 test('discoverUrls returns localhost and LAN URLs appropriately', () => {
   const loopback = discoverUrls('127.0.0.1', 3000);
   assert.deepEqual(loopback, { local: 'http://localhost:3000', lan: [] });

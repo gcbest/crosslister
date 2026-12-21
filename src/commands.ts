@@ -34,7 +34,7 @@ export type ThreadCommand =
       errors: string[];
       /** Text that is not a known command, for the AI to apply as an edit. */
       freeform: string;
-      go?: { mode?: PublishMode; platform?: Platform };
+      go?: { mode?: PublishMode; platform?: Platform; platforms?: Platform[] };
       update?: { platform?: Platform };
     }
   | { kind: 'cancel' }
@@ -242,6 +242,9 @@ export function parseLinkMessage(text: string): LinkRequest | null {
   const edits = parseEdits(kept.join('')) as EditCommand;
   if (edits.go?.mode) mode = edits.go.mode;
   if (edits.go?.platform) addTarget(edits.go.platform);
+  if (edits.go?.platforms) {
+    for (const platform of edits.go.platforms) addTarget(platform);
+  }
   delete edits.go;
   delete edits.update; // nothing is on the target site(s) yet
   const bare =
@@ -274,16 +277,34 @@ export function applyDraftEdits(draft: Draft, command: EditCommand): { draft: Dr
 
 const FREE_TEXT = new Set(['title', 'description', 'brand', 'category', 'flaws']);
 
-function parseGo(segment: string): { mode?: PublishMode; platform?: Platform } | null {
+function parseGo(segment: string): { mode?: PublishMode; platform?: Platform; platforms?: Platform[] } | null {
   const head = /^(?:go|yes|y)(?: (.*))?$/.exec(simplify(segment));
   if (!head) return null;
   const rest = head[1];
   if (!rest) return {};
   const match = GO_MODE_THEN_TARGET.exec(rest) ?? GO_TARGET_THEN_MODE.exec(rest);
-  if (!match) return null;
-  const mode = match.groups?.['mode'] as PublishMode | undefined;
-  const platform = parseTarget(match.groups?.['target']);
-  return { ...(mode ? { mode } : {}), ...(platform ? { platform } : {}) };
+  if (match) {
+    const mode = match.groups?.['mode'] as PublishMode | undefined;
+    const platform = parseTarget(match.groups?.['target']);
+    return { ...(mode ? { mode } : {}), ...(platform ? { platform } : {}) };
+  }
+  const tokens = rest.split(/\s+/).filter(Boolean);
+  let mode: PublishMode | undefined;
+  const platforms: Platform[] = [];
+  for (const token of tokens) {
+    if (token === 'live' || token === 'draft') {
+      if (mode) return null;
+      mode = token;
+      continue;
+    }
+    if (token === 'on' || token === 'to' || token === 'and' || token === '&' || token === '+') continue;
+    const resolved = resolvePlatformToken(token);
+    if (!resolved) return null;
+    if (!platforms.includes(resolved)) platforms.push(resolved);
+  }
+  if (platforms.length === 0) return null;
+  if (platforms.length === 1) return { ...(mode ? { mode } : {}), platform: platforms[0] };
+  return { ...(mode ? { mode } : {}), platforms };
 }
 
 function parseEdits(text: string): ThreadCommand {

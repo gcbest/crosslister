@@ -10,10 +10,15 @@ const state = {
   homeTab: 'open', // 'open' | 'all' | 'activity'
   createTab: 'photos', // 'photos' | 'link'
   createFiles: [], // { file, previewUrl }
+  createPhotoNote: '',
+  createPhotoPlatforms: null, // Set<string> | null
   createLinkFiles: [], // { file, previewUrl }
+  createLinkText: '',
   createLinkMode: 'default',
   createLinkReview: false,
-  createLinkTargets: new Set(),
+  createLinkTargets: null, // Set<string> | null
+  createLinkTargetsTouched: false,
+  selectedSitesByListing: new Map(), // Map<string, Set<string>>
   draftDirty: false,
   draftListingId: null,
   draftUpdatedAt: null,
@@ -50,6 +55,10 @@ const toastContainer = document.getElementById('toast-container');
 function el(tag, attrs = {}, children = []) {
   const node = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) {
+    if (key === 'checked' || key === 'indeterminate' || key === 'disabled') {
+      node[key] = Boolean(value);
+      continue;
+    }
     if (value === undefined || value === null || value === false) continue;
     if (key === 'className') node.className = value;
     else if (key === 'text') node.textContent = value;
@@ -106,6 +115,105 @@ function formatDraftPrices(draft, platforms) {
 function platformName(id) {
   const found = state.config?.allPlatforms?.find((p) => p.id === id);
   return found ? found.name : id;
+}
+
+function platformSpec(id) {
+  return state.config?.allPlatforms?.find((p) => p.id === id) || null;
+}
+
+function orderedAllPlatforms(preferred = []) {
+  const out = [];
+  const push = (id) => {
+    if (id && !out.includes(id)) out.push(id);
+  };
+  for (const id of preferred) push(id);
+  for (const id of state.config?.platforms || []) push(id);
+  for (const p of state.config?.allPlatforms || []) push(p.id);
+  return out;
+}
+
+function formatSiteList(ids) {
+  const names = ids.map((id) => platformName(id));
+  if (names.length <= 1) return names[0] || '';
+  if (names.length === 2) return `${names[0]} and ${names[1]}`;
+  return `${names.slice(0, -1).join(', ')}, and ${names[names.length - 1]}`;
+}
+
+function detectSourcePlatformFromText(text) {
+  const lower = String(text || '').toLowerCase();
+  if (/https?:\/\/[^\s]*ebay\.[a-z.]+\/[^\s]*\/itm\//.test(lower)) return 'ebay';
+  if (/https?:\/\/[^\s]*mercari\.com\/[^\s]*\/item\/m\d+/.test(lower)) return 'mercari';
+  if (/https?:\/\/[^\s]*etsy\.com\/[^\s]*\/listing\/\d+/.test(lower)) return 'etsy';
+  return null;
+}
+
+function isListingUpdating(listing) {
+  return listing.trackedPlatforms.some((p) => ['queued', 'updating'].includes(listing.platforms[p]?.update?.status));
+}
+
+function renderSiteChecklist({ platforms, selected, disabledIds = new Set(), disabledLabel = 'Unavailable', onChange, metaForPlatform }) {
+  const selectable = platforms.filter((id) => !disabledIds.has(id));
+  const selectedCount = selectable.filter((id) => selected.has(id)).length;
+  const allChecked = selectable.length > 0 && selectedCount === selectable.length;
+  const someChecked = selectedCount > 0 && selectedCount < selectable.length;
+
+  const selectAllCheckbox = el('input', {
+    type: 'checkbox',
+    className: 'site-checkbox',
+    checked: allChecked,
+    indeterminate: someChecked,
+    disabled: selectable.length === 0,
+    onChange: (event) => {
+      if (event.target.checked) {
+        for (const id of selectable) selected.add(id);
+      } else {
+        for (const id of selectable) selected.delete(id);
+      }
+      onChange();
+    },
+  });
+
+  const selectAllRow = el('div', { className: 'select-all-row' }, [
+    el('label', { className: `check-label${selectable.length === 0 ? ' disabled' : ''}` }, [
+      selectAllCheckbox,
+      el('span', { text: 'Select all' }),
+    ]),
+    el('span', {
+      className: 'muted',
+      text: `${selectedCount} of ${selectable.length} selected`,
+    }),
+  ]);
+
+  const rows = platforms.map((id) => {
+    const isDisabled = disabledIds.has(id);
+    const isChecked = !isDisabled && selected.has(id);
+    const meta = metaForPlatform ? metaForPlatform(id, isDisabled) : null;
+    const checkbox = el('input', {
+      type: 'checkbox',
+      className: 'site-checkbox',
+      checked: isChecked,
+      disabled: isDisabled,
+      onChange: (event) => {
+        if (event.target.checked) selected.add(id);
+        else selected.delete(id);
+        onChange();
+      },
+    });
+    return el(
+      'label',
+      { className: `site-check-item${isChecked ? ' selected' : ''}${isDisabled ? ' disabled-site' : ''}` },
+      [
+        el('span', { className: 'site-check-main' }, [
+          checkbox,
+          el('strong', { text: platformName(id) }),
+          isDisabled ? el('span', { className: 'pill pill-muted', text: disabledLabel }) : null,
+        ]),
+        meta ? el('span', { className: 'muted', text: meta }) : null,
+      ],
+    );
+  });
+
+  return el('div', { className: 'site-checklist' }, [selectAllRow, ...rows]);
 }
 
 function formatTime(iso) {
@@ -541,7 +649,17 @@ function renderCreateView() {
   mainContent.replaceChildren(header, switcher, formCard);
 }
 
+function ensureCreatePhotoPlatforms() {
+  if (!state.createPhotoPlatforms) {
+    state.createPhotoPlatforms = new Set(state.config?.platforms || orderedAllPlatforms());
+  }
+  return state.createPhotoPlatforms;
+}
+
 function renderCreatePhotosForm() {
+  const allSites = orderedAllPlatforms();
+  const selectedSites = ensureCreatePhotoPlatforms();
+
   const fileInput = el('input', {
     type: 'file',
     accept: 'image/*',
@@ -598,13 +716,35 @@ function renderCreatePhotosForm() {
   const noteInput = el('textarea', {
     id: 'create-note',
     placeholder: 'Optional note: e.g. $45, Patagonia Medium, slight scuff on back, heavy',
+    onInput: () => {
+      state.createPhotoNote = noteInput.value;
+    },
   });
+  noteInput.value = state.createPhotoNote;
+
+  const chosenList = allSites.filter((id) => selectedSites.has(id));
+  const submitLabel = () => {
+    const photosPart = `${state.createFiles.length} photo${state.createFiles.length === 1 ? '' : 's'}`;
+    if (chosenList.length === 0) return 'Select at least one site';
+    const sitesPart = chosenList.length === 1 ? platformName(chosenList[0]) : `${chosenList.length} sites`;
+    return `Create Draft (${photosPart} · ${sitesPart})`;
+  };
 
   const submitBtn = el('button', {
     type: 'submit',
     className: 'btn btn-primary btn-block',
-    text: `Create Draft (${state.createFiles.length} photo${state.createFiles.length === 1 ? '' : 's'})`,
-    disabled: state.createFiles.length === 0,
+    text: submitLabel(),
+    disabled: state.createFiles.length === 0 || chosenList.length === 0,
+  });
+
+  const checklist = renderSiteChecklist({
+    platforms: allSites,
+    selected: selectedSites,
+    onChange: () => renderCreateView(),
+    metaForPlatform: (id) => {
+      const spec = platformSpec(id);
+      return spec ? `Up to ${spec.maxPhotos} photos` : null;
+    },
   });
 
   const form = el(
@@ -614,26 +754,35 @@ function renderCreatePhotosForm() {
       onSubmit: async (event) => {
         event.preventDefault();
         if (state.createFiles.length === 0) return showToast('Pick at least one photo.', 'error');
+        const platformsToUse = allSites.filter((id) => selectedSites.has(id));
+        if (platformsToUse.length === 0) return showToast('Select at least one site to list on.', 'error');
         submitBtn.disabled = true;
         submitBtn.textContent = 'Uploading…';
         try {
           const fd = new FormData();
           fd.append('note', noteInput.value.trim());
+          fd.append('platforms', platformsToUse.join(','));
           for (const item of state.createFiles) fd.append('photos', item.file, item.file.name);
           const res = await api('/api/listings', { method: 'POST', body: fd });
           clearCreateFiles(state.createFiles);
+          state.createPhotoNote = '';
+          state.createPhotoPlatforms = null;
           showToast('Photos uploaded. Drafting started!', 'ok');
           navigate(`#/listing/${encodeURIComponent(res.listing.id)}`);
         } catch (error) {
           showToast(error.message, 'error');
           submitBtn.disabled = false;
-          submitBtn.textContent = `Create Draft (${state.createFiles.length} photo${state.createFiles.length === 1 ? '' : 's'})`;
+          submitBtn.textContent = submitLabel();
         }
       },
     },
     [
       drop,
       state.createFiles.length > 0 ? previews : null,
+      el('div', { className: 'stack-sm' }, [
+        el('span', { className: 'muted', text: 'Sites to list on (you can change these before publishing)' }),
+        checklist,
+      ]),
       el('label', { className: 'field' }, [el('span', { text: 'Optional note' }), noteInput]),
       submitBtn,
     ],
@@ -642,52 +791,122 @@ function renderCreatePhotosForm() {
   return form;
 }
 
+function ensureCreateLinkTargets(detectedSource) {
+  if (!state.createLinkTargets) {
+    const defaults = (state.config?.platforms || orderedAllPlatforms()).filter((id) => id !== detectedSource);
+    state.createLinkTargets = new Set(defaults);
+  } else if (detectedSource) {
+    state.createLinkTargets.delete(detectedSource);
+  }
+  return state.createLinkTargets;
+}
+
 function renderCreateLinkForm() {
+  const allSites = orderedAllPlatforms();
+  let detectedSource = detectSourcePlatformFromText(state.createLinkText);
+  const selectedTargets = ensureCreateLinkTargets(detectedSource);
+
+  const checklistSlot = el('div', { className: 'stack-sm' });
+  const submitBtn = el('button', {
+    type: 'submit',
+    className: 'btn btn-primary btn-block',
+  });
+
+  const refreshLinkTargetsUi = () => {
+    const disabledIds = detectedSource ? new Set([detectedSource]) : new Set();
+    if (detectedSource) selectedTargets.delete(detectedSource);
+    const chosen = allSites.filter((id) => !disabledIds.has(id) && selectedTargets.has(id));
+    const checklist = renderSiteChecklist({
+      platforms: allSites,
+      selected: selectedTargets,
+      disabledIds,
+      disabledLabel: 'Source site',
+      onChange: () => {
+        state.createLinkTargetsTouched = true;
+        refreshLinkTargetsUi();
+      },
+      metaForPlatform: (id, isDisabled) => {
+        if (isDisabled) return 'Imported from here';
+        const spec = platformSpec(id);
+        return spec ? `Up to ${spec.maxPhotos} photos` : null;
+      },
+    });
+    checklistSlot.replaceChildren(
+      el('span', {
+        className: 'muted',
+        text: detectedSource
+          ? `Sites to copy this ${platformName(detectedSource)} listing to`
+          : 'Sites to cross-list to',
+      }),
+      checklist,
+    );
+    const sitesText =
+      chosen.length === 0
+        ? 'Select at least one site'
+        : chosen.length === 1
+          ? platformName(chosen[0])
+          : `${chosen.length} sites`;
+    submitBtn.disabled = chosen.length === 0;
+    submitBtn.textContent =
+      chosen.length === 0
+        ? 'Select at least one target site'
+        : state.createLinkReview
+          ? `Import & Review (${sitesText})`
+          : `Import & Cross-list to ${sitesText}`;
+  };
+
   const linkInput = el('textarea', {
     id: 'import-text',
     required: true,
     placeholder: 'Paste an eBay, Mercari, or Etsy listing URL (you can also add edits like "price 40, shipping heavy")',
+    onInput: () => {
+      state.createLinkText = linkInput.value;
+      const nextSource = detectSourcePlatformFromText(state.createLinkText);
+      if (nextSource !== detectedSource) {
+        detectedSource = nextSource;
+        if (!state.createLinkTargetsTouched) {
+          selectedTargets.clear();
+          for (const id of state.config?.platforms || allSites) {
+            if (id !== detectedSource) selectedTargets.add(id);
+          }
+        }
+        refreshLinkTargetsUi();
+      }
+    },
   });
+  linkInput.value = state.createLinkText;
 
+  const effectiveMode = state.createLinkMode === 'default' ? state.config.publishMode : state.createLinkMode;
   const modeChips = el('div', { className: 'chip-row' }, [
-    ...['default', 'draft', 'live'].map((mode) =>
-      el('button', {
+    ...['draft', 'live'].map((mode) => {
+      const isDefault = state.config.publishMode === mode;
+      return el('button', {
         type: 'button',
-        className: `chip${state.createLinkMode === mode ? ' selected' : ''}`,
-        text: mode === 'default' ? `Default (${state.config.publishMode})` : mode === 'live' ? 'Publish Live' : 'Save Draft',
+        className: `chip${effectiveMode === mode ? ' selected' : ''}`,
+        text: `${mode === 'live' ? 'Publish Live' : 'Save as Draft'}${isDefault ? ' (Default)' : ''}`,
         onClick: () => {
           state.createLinkMode = mode;
           renderCreateView();
         },
-      }),
-    ),
-    el('button', {
-      type: 'button',
-      className: `chip${state.createLinkReview ? ' selected' : ''}`,
-      text: 'Review First',
-      onClick: () => {
-        state.createLinkReview = !state.createLinkReview;
-        renderCreateView();
-      },
+      });
     }),
   ]);
 
-  const targetChips = el(
-    'div',
-    { className: 'chip-row' },
-    state.config.allPlatforms.map((platform) =>
-      el('button', {
-        type: 'button',
-        className: `chip${state.createLinkTargets.has(platform.id) ? ' selected' : ''}`,
-        text: `To ${platform.name}`,
-        onClick: () => {
-          if (state.createLinkTargets.has(platform.id)) state.createLinkTargets.delete(platform.id);
-          else state.createLinkTargets.add(platform.id);
-          renderCreateView();
-        },
-      }),
-    ),
-  );
+  const reviewCheck = el('label', { className: 'inline-check' }, [
+    el('input', {
+      type: 'checkbox',
+      className: 'site-checkbox',
+      checked: state.createLinkReview,
+      onChange: (event) => {
+        state.createLinkReview = event.target.checked;
+        refreshLinkTargetsUi();
+      },
+    }),
+    el('span', { className: 'inline-check-text' }, [
+      el('strong', { text: 'Review details before listing' }),
+      el('span', { className: 'muted', text: 'Import the title, price, and photos first without publishing right away.' }),
+    ]),
+  ]);
 
   const extraFileInput = el('input', {
     type: 'file',
@@ -709,11 +928,7 @@ function renderCreateLinkForm() {
     }),
   ]);
 
-  const submitBtn = el('button', {
-    type: 'submit',
-    className: 'btn btn-primary btn-block',
-    text: 'Import & Cross-list',
-  });
+  refreshLinkTargetsUi();
 
   return el(
     'form',
@@ -723,11 +938,9 @@ function renderCreateLinkForm() {
         event.preventDefault();
         const raw = linkInput.value.trim();
         if (!raw) return showToast('Paste a listing URL first.', 'error');
-        const parts = [raw];
-        if (state.createLinkMode !== 'default') parts.push(state.createLinkMode);
-        if (state.createLinkReview) parts.push('review');
-        for (const target of state.createLinkTargets) parts.push(`to ${target}`);
-        const text = parts.join(' ');
+        const disabledIds = detectedSource ? new Set([detectedSource]) : new Set();
+        const targets = allSites.filter((id) => !disabledIds.has(id) && selectedTargets.has(id));
+        if (targets.length === 0) return showToast('Select at least one target site.', 'error');
 
         submitBtn.disabled = true;
         submitBtn.textContent = 'Starting import…';
@@ -735,35 +948,45 @@ function renderCreateLinkForm() {
           let res;
           if (state.createLinkFiles.length > 0) {
             const fd = new FormData();
-            fd.append('text', text);
+            fd.append('text', raw);
+            fd.append('targets', targets.join(','));
+            fd.append('mode', effectiveMode);
+            fd.append('review', String(state.createLinkReview));
             for (const item of state.createLinkFiles) fd.append('photos', item.file, item.file.name);
             res = await api('/api/listings/import', { method: 'POST', body: fd });
           } else {
             res = await api('/api/listings/import', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ text }),
+              body: JSON.stringify({
+                text: raw,
+                targets,
+                mode: effectiveMode,
+                review: state.createLinkReview,
+              }),
             });
           }
           clearCreateFiles(state.createLinkFiles);
-          state.createLinkTargets.clear();
+          state.createLinkText = '';
+          state.createLinkTargets = null;
+          state.createLinkTargetsTouched = false;
           state.createLinkMode = 'default';
           state.createLinkReview = false;
           showToast(res.duplicate ? 'Already tracking this item — opened existing listing.' : 'Import queued!', 'ok');
           navigate(`#/listing/${encodeURIComponent(res.listing.id)}`);
         } catch (error) {
           showToast(error.message, 'error');
-          submitBtn.disabled = false;
-          submitBtn.textContent = 'Import & Cross-list';
+          refreshLinkTargetsUi();
         }
       },
     },
     [
       el('label', { className: 'field' }, [el('span', { text: 'Listing link & optional edits' }), linkInput]),
-      el('div', { className: 'stack-sm' }, [el('span', { className: 'muted', text: 'Options' }), modeChips]),
+      checklistSlot,
       el('div', { className: 'stack-sm' }, [
-        el('span', { className: 'muted', text: 'Target sites (leave unselected for all other enabled sites)' }),
-        targetChips,
+        el('span', { className: 'muted', text: 'How to list on target sites' }),
+        modeChips,
+        reviewCheck,
       ]),
       extraDrop,
       submitBtn,
@@ -824,7 +1047,40 @@ function renderDetailView(listingId) {
   );
 }
 
+function isPlatformSelectableForPublish(pState) {
+  if (!pState) return true; // not yet tracked on this listing
+  return ['pending', 'error', 'needs_human', 'draft'].includes(pState.status);
+}
+
+function getSelectedSitesForListing(listing, selectable) {
+  let selected = state.selectedSitesByListing.get(listing.id);
+  if (!selected) {
+    selected = new Set(
+      selectable.filter((p) => listing.trackedPlatforms.includes(p) && listing.importFrom?.platform !== p),
+    );
+    state.selectedSitesByListing.set(listing.id, selected);
+  }
+  const selectableSet = new Set(selectable);
+  for (const p of [...selected]) {
+    if (!selectableSet.has(p)) selected.delete(p);
+  }
+  return selected;
+}
+
 function renderPlatformsCard(listing) {
+  const canPublish = Boolean(listing.draft && listing.open);
+  const busy = listing.status === 'publishing' || isListingUpdating(listing);
+  const displayPlatforms = canPublish ? orderedAllPlatforms(listing.trackedPlatforms) : listing.trackedPlatforms;
+  const selectable = canPublish
+    ? displayPlatforms.filter((p) => isPlatformSelectableForPublish(listing.platforms[p]))
+    : [];
+  const selected = canPublish ? getSelectedSitesForListing(listing, selectable) : new Set();
+
+  const refreshCardInPlace = () => {
+    const existing = document.getElementById('platforms-card');
+    if (existing) existing.replaceWith(renderPlatformsCard(listing));
+  };
+
   const list = el('div', { className: 'stack-sm' });
 
   if (listing.importFrom && listing.importFrom.status !== 'done') {
@@ -840,88 +1096,131 @@ function renderPlatformsCard(listing) {
     );
   }
 
-  for (const platform of listing.trackedPlatforms) {
+  if (canPublish && selectable.length > 0) {
+    const selectedCount = selectable.filter((p) => selected.has(p)).length;
+    const allChecked = selectedCount === selectable.length;
+    const someChecked = selectedCount > 0 && selectedCount < selectable.length;
+    const selectAllCheckbox = el('input', {
+      type: 'checkbox',
+      className: 'site-checkbox',
+      checked: allChecked,
+      indeterminate: someChecked,
+      disabled: busy,
+      onChange: (event) => {
+        if (event.target.checked) {
+          for (const p of selectable) selected.add(p);
+        } else {
+          for (const p of selectable) selected.delete(p);
+        }
+        refreshCardInPlace();
+      },
+    });
+    list.append(
+      el('div', { className: 'select-all-row' }, [
+        el('label', { className: `check-label${busy ? ' disabled' : ''}` }, [
+          selectAllCheckbox,
+          el('span', { text: 'Select all sites' }),
+        ]),
+        el('span', { className: 'muted', text: `${selectedCount} of ${selectable.length} selected` }),
+      ]),
+    );
+  }
+
+  for (const platform of displayPlatforms) {
     const pState = listing.platforms[platform];
-    if (!pState) continue;
+    const status = pState?.status || 'pending';
+    const isSelectable = canPublish && isPlatformSelectableForPublish(pState);
+    const isChecked = isSelectable && selected.has(platform);
     const sitePrice = listing.draft ? listing.draft.platformPrices?.[platform] ?? listing.draft.price : null;
     const isSource = listing.importFrom?.platform === platform;
     const quickBtns = el('div', { className: 'row' });
 
-    if (['pending', 'error', 'needs_human'].includes(pState.status) && listing.draft) {
-      quickBtns.append(
-        el('button', {
-          type: 'button',
-          className: 'btn btn-primary btn-xs',
-          text: `Go ${platformName(platform)}`,
-          onClick: () => sendCommand(listing.id, `go ${platform}`),
-        }),
-      );
-    }
-    if (pState.status === 'draft') {
+    if (pState?.status === 'draft' && !busy && listing.open) {
       quickBtns.append(
         el('button', {
           type: 'button',
           className: 'btn btn-ok btn-xs',
-          text: `Publish Live`,
-          onClick: () => sendCommand(listing.id, `go live ${platform}`),
+          text: 'Publish Live',
+          onClick: () => publishToSites(listing.id, [platform], 'live'),
         }),
         el('button', {
           type: 'button',
           className: 'btn btn-secondary btn-xs',
-          text: 'Mark Live',
+          text: 'Mark Already Live…',
           onClick: () => openMarkLiveModal(listing.id, platform),
         }),
       );
     }
-    if (['published', 'draft'].includes(pState.status)) {
+    if (pState && ['published', 'draft'].includes(pState.status) && !busy && listing.open) {
       quickBtns.append(
         el('button', {
           type: 'button',
           className: 'btn btn-secondary btn-xs',
-          text: `Update`,
+          text: 'Sync Edits',
           onClick: () => sendCommand(listing.id, `update ${platform}`),
         }),
         el('button', {
           type: 'button',
           className: 'btn btn-secondary btn-xs',
-          text: `Sold`,
+          text: 'Mark Sold',
           onClick: () => sendCommand(listing.id, `sold ${platform}`),
         }),
         el('button', {
           type: 'button',
           className: 'btn btn-danger btn-xs',
-          text: `Delist`,
+          text: 'Delist',
           onClick: () => sendCommand(listing.id, `delist ${platform}`),
         }),
       );
     }
 
+    const leftInfo = el('div', { className: 'row' }, [
+      isSelectable
+        ? el('input', {
+            type: 'checkbox',
+            className: 'site-checkbox',
+            checked: isChecked,
+            disabled: busy,
+            onChange: (event) => {
+              if (event.target.checked) selected.add(platform);
+              else selected.delete(platform);
+              refreshCardInPlace();
+            },
+          })
+        : null,
+      el('strong', { text: platformName(platform) }),
+      isSource ? el('span', { className: 'pill pill-muted', text: 'Source' }) : null,
+      sitePrice !== null ? el('span', { className: 'muted', text: formatPrice(sitePrice) }) : null,
+    ]);
+
+    const statusPill = el('span', {
+      className: `pill ${statusPillClass(status)}`,
+      text: platformStatusLabel(status),
+    });
+
+    const headerRow = isSelectable
+      ? el('label', { className: `platform-header-label${busy ? ' disabled' : ''}` }, [leftInfo, statusPill])
+      : el('div', { className: 'row-between' }, [leftInfo, statusPill]);
+
     list.append(
-      el('div', { className: 'platform-card' }, [
-        el('div', { className: 'row-between' }, [
-          el('div', { className: 'row' }, [
-            el('strong', { text: platformName(platform) }),
-            isSource ? el('span', { className: 'pill pill-muted', text: 'Source' }) : null,
-            sitePrice !== null ? el('span', { className: 'muted', text: formatPrice(sitePrice) }) : null,
-          ]),
-          el('span', { className: `pill ${statusPillClass(pState.status)}`, text: platformStatusLabel(pState.status) }),
-        ]),
-        pState.url
+      el('div', { className: `platform-card${isChecked ? ' selected' : ''}` }, [
+        headerRow,
+        pState?.url
           ? el('div', { className: 'platform-detail' }, [
               el('a', { href: pState.url, target: '_blank', rel: 'noopener noreferrer', text: pState.url }),
             ])
           : null,
-        pState.detail ? el('div', { className: 'platform-detail', text: pState.detail }) : null,
-        pState.update
+        pState?.detail ? el('div', { className: 'platform-detail', text: pState.detail }) : null,
+        pState?.update
           ? el('div', {
               className: 'platform-detail',
-              text: `Update: ${pState.update.status}${pState.update.detail ? ` (${pState.update.detail})` : ''}`,
+              text: `Sync status: ${pState.update.status}${pState.update.detail ? ` (${pState.update.detail})` : ''}`,
             })
           : null,
-        pState.delist
+        pState?.delist
           ? el('div', {
               className: 'platform-detail',
-              text: `Delist owed: ${pState.delist.status}${pState.delist.detail ? ` (${pState.delist.detail})` : ''}`,
+              text: `Delist pending: ${pState.delist.status}${pState.delist.detail ? ` (${pState.delist.detail})` : ''}`,
             })
           : null,
         quickBtns.childElementCount > 0 ? quickBtns : null,
@@ -929,50 +1228,275 @@ function renderPlatformsCard(listing) {
     );
   }
 
-  // Option to add an enabled platform not yet tracked on this listing
-  const untracked = state.config.platforms.filter((p) => !listing.trackedPlatforms.includes(p));
-  if (untracked.length > 0 && listing.draft && listing.open) {
-    list.append(
-      el('div', { className: 'row' }, [
-        el('span', { className: 'muted', text: 'Also list on:' }),
-        ...untracked.map((p) =>
-          el('button', {
+  let publishBar = null;
+  if (canPublish && selectable.length > 0) {
+    const selectedList = selectable.filter((p) => selected.has(p));
+    const draftTargets = selectedList.filter((p) => listing.platforms[p]?.status !== 'draft');
+    const liveTargets = selectedList;
+    const defaultMode = listing.importFrom ? listing.mode : state.config.publishMode;
+
+    const draftBtnTitle =
+      draftTargets.length === 0
+        ? 'Save as Draft'
+        : draftTargets.length === 1
+          ? `Save Draft on ${platformName(draftTargets[0])}`
+          : `Save Drafts (${draftTargets.length} sites)`;
+    const draftBtnSub =
+      selectedList.length > 0 && draftTargets.length === 0
+        ? 'Already saved as drafts'
+        : `Private drafts, not public${defaultMode === 'draft' ? ' · Default' : ''}`;
+
+    const liveBtnTitle =
+      liveTargets.length === 0
+        ? 'Publish Live'
+        : liveTargets.length === 1
+          ? `Publish Live on ${platformName(liveTargets[0])}`
+          : `Publish Live (${liveTargets.length} sites)`;
+    const liveBtnSub = `Public listings right away${defaultMode === 'live' ? ' · Default' : ''}`;
+
+    const summaryText = busy
+      ? listing.status === 'publishing'
+        ? 'Publishing in progress…'
+        : 'Syncing edits to sites…'
+      : selectedList.length > 0
+        ? `Selected: ${formatSiteList(selectedList)}`
+        : 'Check one or more sites above to list this item.';
+
+    publishBar = el('div', { className: 'publish-bar' }, [
+      el('div', { className: 'muted', text: summaryText }),
+      el('div', { className: 'publish-btn-row' }, [
+        el(
+          'button',
+          {
             type: 'button',
-            className: 'btn btn-secondary btn-xs',
-            text: `+ Go ${platformName(p)}`,
-            onClick: () => sendCommand(listing.id, `go ${p}`),
-          }),
+            className: `btn publish-btn ${defaultMode === 'draft' ? 'btn-primary' : 'btn-secondary'}`,
+            disabled: busy || draftTargets.length === 0,
+            onClick: () => publishToSites(listing.id, draftTargets, 'draft'),
+          },
+          [
+            el('span', { text: draftBtnTitle }),
+            el('span', { className: 'publish-btn-sub', text: draftBtnSub }),
+          ],
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-ok publish-btn',
+            disabled: busy || liveTargets.length === 0,
+            onClick: () => publishToSites(listing.id, liveTargets, 'live'),
+          },
+          [
+            el('span', { text: liveBtnTitle }),
+            el('span', { className: 'publish-btn-sub', text: liveBtnSub }),
+          ],
         ),
       ]),
-    );
+    ]);
   }
 
-  return el('section', { className: 'card stack-sm' }, [
-    el('div', { className: 'card-header' }, [el('h3', { text: 'Platforms' })]),
+  return el('section', { id: 'platforms-card', className: 'card stack-sm' }, [
+    el('div', { className: 'card-header' }, [
+      el('h3', { text: 'Marketplaces' }),
+      canPublish && selectable.length > 0 ? el('span', { className: 'muted', text: 'Check sites to list' }) : null,
+    ]),
     list,
+    publishBar,
   ]);
 }
 
+function makeActionButton({ title, description, variant = 'default', disabled = false, onClick }) {
+  const variantClass =
+    variant === 'warn' ? ' action-btn-warn' : variant === 'danger' ? ' action-btn-danger' : '';
+  return el(
+    'button',
+    {
+      type: 'button',
+      className: `action-btn${variantClass}`,
+      disabled,
+      onClick,
+    },
+    [
+      el('span', { className: 'action-btn-title', text: title }),
+      el('span', { className: 'action-btn-desc', text: description }),
+    ],
+  );
+}
+
 function renderActionsCard(listing) {
-  const buttons = [
-    { label: 'Go', className: 'btn btn-primary', onClick: () => sendCommand(listing.id, 'go') },
-    { label: 'Go Live', className: 'btn btn-ok', onClick: () => sendCommand(listing.id, 'go live') },
-    { label: 'Go Draft', className: 'btn btn-secondary', onClick: () => sendCommand(listing.id, 'go draft') },
-    { label: 'Update', className: 'btn btn-secondary', onClick: () => sendCommand(listing.id, 'update') },
-    { label: 'Drop', className: 'btn btn-secondary', onClick: () => openDropModal(listing) },
-    { label: 'Retry', className: 'btn btn-warn', onClick: () => sendCommand(listing.id, 'retry') },
-    { label: 'Sold', className: 'btn btn-secondary', onClick: () => openSiteActionModal(listing, 'sold') },
-    { label: 'Delist', className: 'btn btn-danger', onClick: () => openSiteActionModal(listing, 'delist') },
-    { label: 'Cancel', className: 'btn btn-danger', onClick: () => sendCommand(listing.id, 'cancel') },
-  ];
+  const busy = listing.status === 'publishing' || isListingUpdating(listing);
+  const trackedStates = listing.trackedPlatforms.map((p) => listing.platforms[p]).filter(Boolean);
+  const managedStates = listing.managedPlatforms.map((p) => listing.platforms[p]).filter(Boolean);
+  const hasOnSite = trackedStates.some((s) => s.status === 'published' || s.status === 'draft');
+  const hasManagedOnSite = managedStates.some((s) => s.status === 'published' || s.status === 'draft');
+  const hasDelistOwed = trackedStates.some((s) => Boolean(s.delist));
+  const hasUpdateFailed = trackedStates.some((s) => s.update && ['error', 'needs_human'].includes(s.update.status));
+  const hasPublishFailed = trackedStates.some((s) => ['error', 'needs_human'].includes(s.status));
+  const isClosed = ['sold', 'delisted', 'cancelled'].includes(listing.status);
+
+  const groups = [];
+
+  // 1. Recovery / Retry actions (shown ONLY when something failed or needs attention)
+  const retryButtons = [];
+  if (!busy && listing.status !== 'drafting') {
+    if (hasDelistOwed) {
+      retryButtons.push(
+        makeActionButton({
+          title: 'Retry Delisting',
+          description: 'Try taking this item off remaining sites again',
+          variant: 'warn',
+          onClick: () => sendCommand(listing.id, 'retry'),
+        }),
+      );
+    } else if (hasUpdateFailed) {
+      retryButtons.push(
+        makeActionButton({
+          title: 'Retry Sync',
+          description: 'Retry pushing failed edits to your listings',
+          variant: 'warn',
+          onClick: () => sendCommand(listing.id, 'retry'),
+        }),
+      );
+    } else if (listing.status === 'error' && listing.importFrom && listing.importFrom.status !== 'done') {
+      retryButtons.push(
+        makeActionButton({
+          title: 'Retry Import',
+          description: `Try reading the ${platformName(listing.importFrom.platform)} listing again`,
+          variant: 'warn',
+          onClick: () => sendCommand(listing.id, 'retry'),
+        }),
+      );
+    } else if (listing.status === 'error') {
+      retryButtons.push(
+        makeActionButton({
+          title: 'Retry Drafting',
+          description: 'Try generating the AI draft from your photos again',
+          variant: 'warn',
+          onClick: () => sendCommand(listing.id, 'retry'),
+        }),
+      );
+    } else if (hasPublishFailed) {
+      retryButtons.push(
+        makeActionButton({
+          title: 'Retry Failed Sites',
+          description: 'Retry listing on sites that failed or needed attention',
+          variant: 'warn',
+          onClick: () => sendCommand(listing.id, 'retry'),
+        }),
+      );
+    }
+  }
+  if (retryButtons.length > 0) {
+    groups.push({ label: 'Needs Attention', buttons: retryButtons });
+  }
+
+  // 2. Manage & Sync actions (only when open, draft exists, and not busy)
+  const manageButtons = [];
+  if (listing.draft && !isClosed && listing.status !== 'drafting' && !busy) {
+    if (hasOnSite) {
+      manageButtons.push(
+        makeActionButton({
+          title: 'Sync Edits to Sites',
+          description: 'Push your saved draft and photo changes to live or draft sites',
+          onClick: () => sendCommand(listing.id, 'update'),
+        }),
+      );
+    }
+    manageButtons.push(
+      makeActionButton({
+        title: 'Lower Price…',
+        description: 'Drop the price by a dollar amount or percentage',
+        onClick: () => openDropModal(listing),
+      }),
+    );
+  }
+  if (manageButtons.length > 0) {
+    groups.push({ label: 'Edit & Sync', buttons: manageButtons });
+  }
+
+  // 3. Close / Take Down actions
+  const closeButtons = [];
+  if (!isClosed && listing.status !== 'drafting' && !busy && hasOnSite) {
+    closeButtons.push(
+      makeActionButton({
+        title: 'Mark as Sold…',
+        description: 'Record where it sold and delist from other sites',
+        onClick: () => openSiteActionModal(listing, 'sold'),
+      }),
+      makeActionButton({
+        title: 'Delist from Sites…',
+        description: 'Take this listing down from one or all sites',
+        variant: 'danger',
+        onClick: () => openSiteActionModal(listing, 'delist'),
+      }),
+    );
+  }
+
+  if (!isClosed && !hasManagedOnSite) {
+    if (listing.status === 'publishing' && !listing.cancelRequested) {
+      closeButtons.push(
+        makeActionButton({
+          title: 'Stop Remaining Sites',
+          description: 'Cancel any sites that have not started publishing yet',
+          variant: 'danger',
+          onClick: () => sendCommand(listing.id, 'cancel'),
+        }),
+      );
+    } else if (listing.status === 'drafting' && listing.importFrom && !listing.cancelRequested) {
+      closeButtons.push(
+        makeActionButton({
+          title: 'Cancel Import',
+          description: 'Stop reading this link; nothing will be cross-listed',
+          variant: 'danger',
+          onClick: () => sendCommand(listing.id, 'cancel'),
+        }),
+      );
+    } else if (listing.status !== 'drafting' && !busy) {
+      closeButtons.push(
+        makeActionButton({
+          title: 'Discard Draft',
+          description: 'Cancel this item before listing it anywhere',
+          variant: 'danger',
+          onClick: () => openDiscardConfirmModal(listing),
+        }),
+      );
+    }
+  }
+  if (closeButtons.length > 0) {
+    groups.push({ label: 'Close Listing', buttons: closeButtons });
+  }
+
+  const content = [];
+  if (groups.length === 0) {
+    let statusNote = 'No actions available right now.';
+    if (listing.status === 'drafting') {
+      statusNote = listing.importFrom
+        ? 'Importing listing details… Actions will appear once finished.'
+        : 'Generating draft from your photos… Actions will appear once ready.';
+    } else if (listing.status === 'publishing') {
+      statusNote = listing.cancelRequested
+        ? 'Stopping after the current site finishes…'
+        : 'Publishing in progress…';
+    } else if (isListingUpdating(listing)) {
+      statusNote = 'Syncing edits to your listings…';
+    } else if (isClosed) {
+      statusNote = `This listing is ${listing.status}. No further actions needed.`;
+    }
+    content.push(el('p', { className: 'muted', style: 'margin:0', text: statusNote }));
+  } else {
+    for (const group of groups) {
+      content.push(
+        el('div', { className: 'action-group' }, [
+          el('div', { className: 'action-group-label', text: group.label }),
+          el('div', { className: 'action-list' }, group.buttons),
+        ]),
+      );
+    }
+  }
 
   return el('section', { className: 'card stack-sm' }, [
-    el('div', { className: 'card-header' }, [el('h3', { text: 'Actions' })]),
-    el(
-      'div',
-      { className: 'action-grid' },
-      buttons.map((b) => el('button', { type: 'button', className: b.className, text: b.label, onClick: b.onClick })),
-    ),
+    el('div', { className: 'card-header' }, [el('h3', { text: 'Listing Actions' })]),
+    ...content,
   ]);
 }
 
@@ -1210,13 +1734,13 @@ function renderDraftEditorCard(listing) {
       el('label', { className: 'field' }, [el('span', { text: 'Flaws' }), flawsInput]),
       el('label', { className: 'field' }, [el('span', { text: 'Description' }), descInput]),
       el('div', { className: 'row' }, [
-        el('button', { type: 'submit', className: 'btn btn-primary', style: 'flex:1', text: 'Save Draft' }),
+        el('button', { type: 'submit', className: 'btn btn-primary', style: 'flex:1', text: 'Save Changes' }),
         hasLiveOrDraft
           ? el('button', {
               type: 'button',
               className: 'btn btn-secondary',
               style: 'flex:1',
-              text: 'Save & Update',
+              text: 'Save & Sync to Sites',
               onClick: () => void saveDraft(true),
             })
           : null,
@@ -1311,6 +1835,24 @@ function updateActivityDom(listingId) {
 
 // ---- Actions & Action Modals --------------------------------------------------------------------
 
+async function publishToSites(listingId, platforms, mode) {
+  if (!platforms || platforms.length === 0) {
+    showToast('Select at least one site first.', 'error');
+    return;
+  }
+  try {
+    await api(`/api/listings/${encodeURIComponent(listingId)}/publish`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ platforms, mode }),
+    });
+    const verb = mode === 'live' ? 'Publishing live on' : 'Saving drafts on';
+    showToast(`${verb} ${formatSiteList(platforms)}…`, 'ok', 2800);
+  } catch (error) {
+    showToast(error.message, 'error');
+  }
+}
+
 async function sendCommand(listingId, text) {
   try {
     await api(`/api/listings/${encodeURIComponent(listingId)}/command`, {
@@ -1345,7 +1887,7 @@ function openDropModal(listing) {
         text: 'Dollar ($)',
         onClick: () => {
           unit = '$';
-          openModal('Drop Price', renderForm());
+          openModal('Lower Price', renderForm());
         },
       }),
       el('button', {
@@ -1354,7 +1896,7 @@ function openDropModal(listing) {
         text: 'Percent (%)',
         onClick: () => {
           unit = '%';
-          openModal('Drop Price', renderForm());
+          openModal('Lower Price', renderForm());
         },
       }),
     ]);
@@ -1366,7 +1908,7 @@ function openDropModal(listing) {
         text: 'All sites',
         onClick: () => {
           target = 'all';
-          openModal('Drop Price', renderForm());
+          openModal('Lower Price', renderForm());
         },
       }),
       ...listing.trackedPlatforms.map((p) =>
@@ -1376,7 +1918,7 @@ function openDropModal(listing) {
           text: platformName(p),
           onClick: () => {
             target = p;
-            openModal('Drop Price', renderForm());
+            openModal('Lower Price', renderForm());
           },
         }),
       ),
@@ -1407,13 +1949,13 @@ function openDropModal(listing) {
         el('label', { className: 'field' }, [el('span', { text: unit === '%' ? 'Percent off' : 'Dollars off' }), amountInput]),
         el('div', { className: 'stack-sm' }, [el('span', { className: 'muted', text: 'Apply to' }), targetRow]),
         el('div', { className: 'row' }, [
-          el('button', { type: 'submit', className: 'btn btn-primary', style: 'flex:1', text: 'Drop Draft Price' }),
+          el('button', { type: 'submit', className: 'btn btn-primary', style: 'flex:1', text: 'Update Draft Price' }),
           hasOnSite
             ? el('button', {
                 type: 'button',
                 className: 'btn btn-ok',
                 style: 'flex:1',
-                text: 'Drop & Update Sites',
+                text: 'Lower & Sync to Sites',
                 onClick: async () => {
                   if (!amountInput.value.trim()) return;
                   closeModal();
@@ -1426,41 +1968,77 @@ function openDropModal(listing) {
     );
   };
 
-  openModal('Drop Price', renderForm());
+  openModal('Lower Price', renderForm());
 }
 
 function openSiteActionModal(listing, action) {
-  const verb = action === 'sold' ? 'Sold' : 'Delist';
+  const isSold = action === 'sold';
+  const title = isSold ? 'Mark as Sold' : 'Delist from Sites';
+  const activeSites = listing.trackedPlatforms.filter((p) => ['published', 'draft'].includes(listing.platforms[p]?.status));
+  const candidateSites = activeSites.length > 0 ? activeSites : listing.trackedPlatforms;
+
   const stack = el('div', { className: 'stack-sm' }, [
     el('p', {
       className: 'muted',
-      text:
-        action === 'sold'
-          ? 'Pick where it sold to take it off the other site(s), or mark sold everywhere.'
-          : 'Take this listing down from all sites or one specific site.',
+      text: isSold
+        ? 'Choose where it sold to automatically delist it from your other active site(s), or mark it sold everywhere.'
+        : 'Choose a single site to take this listing down from, or delist from all active sites.',
     }),
-    ...listing.trackedPlatforms.map((p) =>
+    ...candidateSites.map((p) =>
       el('button', {
         type: 'button',
         className: 'btn btn-secondary btn-block',
-        text: `${verb} on ${platformName(p)}`,
+        text: isSold ? `Sold on ${platformName(p)}` : `Delist from ${platformName(p)}`,
         onClick: async () => {
           closeModal();
           await sendCommand(listing.id, `${action} ${p}`);
         },
       }),
     ),
-    el('button', {
-      type: 'button',
-      className: action === 'delist' ? 'btn btn-danger btn-block' : 'btn btn-primary btn-block',
-      text: `${verb} Everywhere`,
-      onClick: async () => {
-        closeModal();
-        await sendCommand(listing.id, action);
-      },
-    }),
+    candidateSites.length > 1 || isSold
+      ? el('button', {
+          type: 'button',
+          className: isSold ? 'btn btn-primary btn-block' : 'btn btn-danger btn-block',
+          text: isSold ? 'Sold (Delist from All Sites)' : 'Delist from All Active Sites',
+          onClick: async () => {
+            closeModal();
+            await sendCommand(listing.id, action);
+          },
+        })
+      : null,
   ]);
-  openModal(verb, stack);
+  openModal(title, stack);
+}
+
+function openDiscardConfirmModal(listing) {
+  const stack = el('div', { className: 'stack' }, [
+    el('p', {
+      className: 'muted',
+      text: listing.importFrom?.status === 'done'
+        ? `This will cancel cross-listing. Your original ${platformName(listing.importFrom.platform)} listing will be left alone.`
+        : 'This will cancel the draft so it is removed from your open listings. Nothing has been posted to any site.',
+    }),
+    el('div', { className: 'row' }, [
+      el('button', {
+        type: 'button',
+        className: 'btn btn-secondary',
+        style: 'flex:1',
+        text: 'Keep Draft',
+        onClick: closeModal,
+      }),
+      el('button', {
+        type: 'button',
+        className: 'btn btn-danger',
+        style: 'flex:1',
+        text: 'Discard Draft',
+        onClick: async () => {
+          closeModal();
+          await sendCommand(listing.id, 'cancel');
+        },
+      }),
+    ]),
+  ]);
+  openModal('Discard Draft?', stack);
 }
 
 function openMarkLiveModal(listingId, platform) {
@@ -1480,12 +2058,15 @@ function openMarkLiveModal(listingId, platform) {
       },
     },
     [
-      el('p', { className: 'muted', text: `If you published the ${platformName(platform)} draft yourself, mark it live to start watching for sales.` }),
+      el('p', {
+        className: 'muted',
+        text: `Already published this ${platformName(platform)} draft yourself? Mark it as live so Crosslister watches it for sales.`,
+      }),
       el('label', { className: 'field' }, [el('span', { text: 'Listing URL (optional)' }), urlInput]),
-      el('button', { type: 'submit', className: 'btn btn-ok btn-block', text: `Mark ${platformName(platform)} Live` }),
+      el('button', { type: 'submit', className: 'btn btn-ok btn-block', text: `Mark ${platformName(platform)} as Live` }),
     ],
   );
-  openModal(`Mark ${platformName(platform)} Live`, form);
+  openModal(`Mark ${platformName(platform)} as Live`, form);
 }
 
 // ---- Top-level Event Handlers & Boot ------------------------------------------------------------

@@ -12,8 +12,10 @@ import { isOpen, listingStage } from '../messages.ts';
 import {
   ALL_PLATFORMS,
   getPlatform,
+  isPlatform,
   listingPlatforms,
   managedPlatforms,
+  parsePlatformList,
   PLATFORM_NAMES,
 } from '../platforms.ts';
 import type { JobQueue } from '../queue.ts';
@@ -405,7 +407,8 @@ export class WebServer {
       const { fields, photos } = await parseMultipartUpload(req, this.#options.uploadLimits);
       if (photos.length === 0) throw new HttpError(400, 'Select at least one photo.');
       const note = fields['note'] ?? '';
-      const listing = await this.#options.app.createListingFromPhotos(photos, note);
+      const platforms = parseRequestedPlatforms(fields['platforms']);
+      const listing = await this.#options.app.createListingFromPhotos(photos, note, 'web', platforms);
       return this.#sendJson(res, 201, { listing: serializeListing(listing, this.#options.app.platforms) });
     }
 
@@ -413,15 +416,28 @@ export class WebServer {
       const contentType = (req.headers['content-type'] ?? '').toLowerCase();
       let text = '';
       let photos: Awaited<ReturnType<typeof parseMultipartUpload>>['photos'] = [];
+      let targets: Platform[] | undefined;
+      let mode: PublishMode | undefined;
+      let review: boolean | undefined;
       if (contentType.startsWith('multipart/form-data')) {
         const parsed = await parseMultipartUpload(req, this.#options.uploadLimits);
         text = parsed.fields['text'] ?? parsed.fields['url'] ?? '';
         photos = parsed.photos;
+        targets = parseRequestedPlatforms(parsed.fields['targets'] ?? parsed.fields['platforms']);
+        mode = parseRequestedMode(parsed.fields['mode']);
+        review = parseRequestedBool(parsed.fields['review']);
       } else {
         const body = await readJsonBody(req);
         text = typeof body['text'] === 'string' ? body['text'] : typeof body['url'] === 'string' ? body['url'] : '';
+        targets = parseRequestedPlatforms(body['targets'] ?? body['platforms']);
+        mode = parseRequestedMode(body['mode']);
+        review = parseRequestedBool(body['review']);
       }
-      const outcome = await this.#options.app.createListingFromLink(text, photos);
+      const importOptions =
+        targets !== undefined || mode !== undefined || review !== undefined
+          ? { ...(targets ? { targets } : {}), ...(mode ? { mode } : {}), ...(review !== undefined ? { review } : {}) }
+          : undefined;
+      const outcome = await this.#options.app.createListingFromLink(text, photos, 'web', importOptions);
       if (outcome.error) throw new HttpError(400, outcome.error);
       if (!outcome.listing) throw new HttpError(500, 'Could not create listing.');
       return this.#sendJson(res, outcome.duplicate ? 200 : 201, {
@@ -457,6 +473,26 @@ export class WebServer {
       const outcome = await this.#options.app.updateDraft(listingId, body as DraftPatch);
       if (outcome.error) throw new HttpError(outcome.statusCode ?? 400, outcome.error);
       return this.#sendJson(res, 200, { listing: serializeListing(outcome.listing!, this.#options.app.platforms) });
+    }
+
+    // /api/listings/:id/publish
+    const publishMatch = /^\/api\/listings\/([^/]+)\/publish$/.exec(pathname);
+    if (publishMatch && method === 'POST') {
+      const listingId = safeDecode(publishMatch[1]!);
+      const body = await readJsonBody(req);
+      const platforms =
+        body['platforms'] === undefined
+          ? undefined
+          : parseRequestedPlatforms(body['platforms'], true);
+      const mode = parseRequestedMode(body['mode']);
+      const outcome = await this.#options.app.publishListing(listingId, {
+        ...(platforms !== undefined ? { platforms } : {}),
+        ...(mode !== undefined ? { mode } : {}),
+      });
+      if (outcome.error) throw new HttpError(outcome.statusCode ?? 400, outcome.error);
+      return this.#sendJson(res, 200, {
+        listing: outcome.listing ? serializeListing(outcome.listing, this.#options.app.platforms) : null,
+      });
     }
 
     // /api/listings/:id/command
@@ -564,6 +600,48 @@ export class WebServer {
     });
     res.end(body);
   }
+}
+
+function parseRequestedPlatforms(raw: unknown, allowEmpty = false): Platform[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (Array.isArray(raw)) {
+    const out: Platform[] = [];
+    const invalid: string[] = [];
+    for (const item of raw) {
+      const value = typeof item === 'string' ? item.trim().toLowerCase() : String(item);
+      if (isPlatform(value)) {
+        if (!out.includes(value)) out.push(value);
+      } else {
+        invalid.push(value);
+      }
+    }
+    if (invalid.length > 0) throw new HttpError(400, `Unknown site(s): ${invalid.join(', ')}.`);
+    if (out.length === 0) return allowEmpty ? [] : undefined;
+    return out;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return allowEmpty ? [] : undefined;
+    const parsed = parsePlatformList(trimmed);
+    if (parsed.invalid.length > 0) throw new HttpError(400, `Unknown site(s): ${parsed.invalid.join(', ')}.`);
+    if (parsed.platforms.length === 0) return allowEmpty ? [] : undefined;
+    return parsed.platforms;
+  }
+  throw new HttpError(400, 'platforms must be a list of site names.');
+}
+
+function parseRequestedMode(raw: unknown): PublishMode | undefined {
+  if (raw === undefined || raw === null || raw === '' || raw === 'default') return undefined;
+  if (raw === 'draft' || raw === 'live') return raw;
+  throw new HttpError(400, 'mode must be "draft" or "live".');
+}
+
+function parseRequestedBool(raw: unknown): boolean | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw === 'boolean') return raw;
+  if (raw === 'true' || raw === '1') return true;
+  if (raw === 'false' || raw === '0') return false;
+  throw new HttpError(400, 'Invalid boolean value.');
 }
 
 function safeDecode(segment: string): string {
