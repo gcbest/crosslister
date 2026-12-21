@@ -48,8 +48,6 @@ export interface WebPhoto {
 
 export interface WebListing {
   id: string;
-  channel: string;
-  threadTs: string;
   note: string;
   photos: WebPhoto[];
   draft: Draft | null;
@@ -76,7 +74,6 @@ export interface WebStateSnapshot {
     publishMode: PublishMode;
     dryRun: boolean;
     saleCheckIntervalMinutes: number;
-    slackEnabled: boolean;
     gmailEnabled: boolean;
     authEnabled: boolean;
     conditions: readonly string[];
@@ -92,7 +89,6 @@ export interface WebServerOptions {
   port: number;
   password?: string;
   dataDir: string;
-  slackEnabled: boolean;
   gmailEnabled: boolean;
   app: App;
   store: ListingStore;
@@ -127,8 +123,6 @@ export function serializeListing(listing: Listing, preferredPlatforms: readonly 
   const managed = managedPlatforms(listing, preferredPlatforms);
   return {
     id: listing.id,
-    channel: listing.channel,
-    threadTs: listing.threadTs,
     note: listing.note,
     photos: listing.photos.map((filePath, idx) => {
       const filename = path.basename(filePath);
@@ -297,7 +291,6 @@ export class WebServer {
         publishMode: app.publishMode,
         dryRun: app.dryRun,
         saleCheckIntervalMinutes: app.saleCheckIntervalMinutes,
-        slackEnabled: this.#options.slackEnabled,
         gmailEnabled: this.#options.gmailEnabled,
         authEnabled: this.#auth.enabled,
         conditions: CONDITIONS,
@@ -408,7 +401,7 @@ export class WebServer {
       if (photos.length === 0) throw new HttpError(400, 'Select at least one photo.');
       const note = fields['note'] ?? '';
       const platforms = parseRequestedPlatforms(fields['platforms']);
-      const listing = await this.#options.app.createListingFromPhotos(photos, note, 'web', platforms);
+      const listing = await this.#options.app.createListingFromPhotos(photos, note, platforms);
       return this.#sendJson(res, 201, { listing: serializeListing(listing, this.#options.app.platforms) });
     }
 
@@ -437,7 +430,7 @@ export class WebServer {
         targets !== undefined || mode !== undefined || review !== undefined
           ? { ...(targets ? { targets } : {}), ...(mode ? { mode } : {}), ...(review !== undefined ? { review } : {}) }
           : undefined;
-      const outcome = await this.#options.app.createListingFromLink(text, photos, 'web', importOptions);
+      const outcome = await this.#options.app.createListingFromLink(text, photos, importOptions);
       if (outcome.error) throw new HttpError(400, outcome.error);
       if (!outcome.listing) throw new HttpError(500, 'Could not create listing.');
       return this.#sendJson(res, outcome.duplicate ? 200 : 201, {
@@ -516,7 +509,7 @@ export class WebServer {
       if (!listing) throw new HttpError(404, 'Listing not found.');
       return this.#sendJson(res, 200, {
         listing: serializeListing(listing, this.#options.app.platforms),
-        activity: this.#options.activity.forListing(listing.id, listing.threadTs),
+        activity: this.#options.activity.forListing(listing.id),
       });
     }
 

@@ -1,10 +1,17 @@
 import { IMAGE_HOST_DOMAINS } from './platforms.ts';
-import { MAX_IMAGE_BYTES } from './slack-api.ts';
-import type { DownloadedImage, FetchLike } from './slack-api.ts';
+
+export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+
+export interface DownloadedImage {
+  data: Buffer;
+  contentType: string;
+}
+
+export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
 /**
  * Where marketplace listing photos are served from. Only these are ever fetched, on every redirect
- * hop too, so a link copied off a page can never reach this Mac's network, Slack, or anything else.
+ * hop too, so a link copied off a page can never reach this Mac's network or anything else.
  */
 export { IMAGE_HOST_DOMAINS };
 

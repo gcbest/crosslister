@@ -8,21 +8,18 @@ import type { AppOptions } from '../src/app.ts';
 import { JobQueue } from '../src/queue.ts';
 import { ListingStore } from '../src/store.ts';
 import type { Listing } from '../src/types.ts';
-import { ActivityLog, createMessageBridge } from '../src/web/activity.ts';
+import { ActivityLog } from '../src/web/activity.ts';
 import { AuthManager } from '../src/web/auth.ts';
 import { discoverUrls, WebServer } from '../src/web/server.ts';
 import type { WebListing } from '../src/web/server.ts';
 import { detectImageType } from '../src/web/uploads.ts';
 import type { MultipartLimits } from '../src/web/uploads.ts';
 import {
-  BOT,
-  CHANNEL,
   DRAFT,
   EBAY_LINK,
   FakeBrowser,
   FakeDrafts,
   FakeImages,
-  FakeSlack,
   makeListing,
   tempDir,
 } from './helpers.ts';
@@ -34,7 +31,6 @@ const WEBP_BYTES = Buffer.from('RIFF\x12\x00\x00\x00WEBPVP8 ', 'latin1');
 
 interface WebHarnessOptions {
   password?: string;
-  withSlack?: boolean;
   listings?: Listing[];
   appOptions?: Partial<AppOptions>;
   auth?: AuthManager;
@@ -49,18 +45,10 @@ async function webHarness(t: TestContext, options: WebHarnessOptions = {}) {
   const drafts = new FakeDrafts();
   const browser = new FakeBrowser();
   const images = new FakeImages();
-  const realSlack = options.withSlack ? new FakeSlack() : undefined;
-  const activity = new ActivityLog({
-    file: path.join(dataDir, 'activity.json'),
-    resolveListingId: (threadTs) => store.findByThread(threadTs)?.id,
-  });
-  const slackBridge = createMessageBridge({ slack: realSlack, activity, store });
+  const activity = new ActivityLog({ file: path.join(dataDir, 'activity.json') });
 
   const app = new App(
     {
-      channelId: options.withSlack ? CHANNEL : 'web',
-      botUserId: BOT,
-      allowedUserIds: [],
       publishMode: 'draft',
       saleCheckIntervalMinutes: 0,
       dryRun: false,
@@ -68,7 +56,9 @@ async function webHarness(t: TestContext, options: WebHarnessOptions = {}) {
       ...options.appOptions,
     },
     {
-      slack: slackBridge,
+      post: async (text, listingId) => {
+        activity.record({ role: 'bot', text, ...(listingId ? { listingId } : {}) });
+      },
       store,
       queue,
       drafts,
@@ -84,7 +74,6 @@ async function webHarness(t: TestContext, options: WebHarnessOptions = {}) {
     port: 0,
     password: options.password,
     dataDir,
-    slackEnabled: Boolean(realSlack),
     gmailEnabled: false,
     app,
     store,
@@ -101,7 +90,7 @@ async function webHarness(t: TestContext, options: WebHarnessOptions = {}) {
   });
 
   const baseUrl = `http://127.0.0.1:${server.port}`;
-  return { server, baseUrl, app, store, queue, drafts, browser, images, slack: realSlack, activity, dataDir };
+  return { server, baseUrl, app, store, queue, drafts, browser, images, activity, dataDir };
 }
 
 function extractCookie(res: Response): string {
@@ -148,7 +137,7 @@ test('authentication protects all API, SSE, and photo routes, signs HttpOnly coo
   mkdirSync(photoDir, { recursive: true });
   const photoPath = path.join(photoDir, '01-front.jpg');
   writeFileSync(photoPath, JPEG_BYTES);
-  await h.store.insert(makeListing({ id: 'item-1', threadTs: 'web-item-1', photos: [photoPath] }));
+  await h.store.insert(makeListing({ id: 'item-1', photos: [photoPath] }));
 
   // Unauthenticated checks
   const status0 = (await (await fetch(`${h.baseUrl}/api/auth/status`)).json()) as { authRequired: boolean; authenticated: boolean };
@@ -494,44 +483,6 @@ test('SSE streams initial state, live listing updates, activity messages, and qu
   );
 
   controller.abort();
-});
-
-test('Slack + Web UI coexistence routes Slack threads to Slack and Web threads only to Web', async (t) => {
-  const slackListing = makeListing({
-    id: 'from-slack',
-    channel: CHANNEL,
-    threadTs: '1700000000.000100',
-    status: 'review',
-    platforms: {
-      ebay: { status: 'pending', attempts: 0, updatedAt: '2026-11-01T00:00:00.000Z' },
-      mercari: { status: 'pending', attempts: 0, updatedAt: '2026-11-01T00:00:00.000Z' },
-    },
-  });
-  const h = await webHarness(t, { withSlack: true, listings: [slackListing] });
-
-  // Acting on a Slack-created listing from Web UI posts replies to Slack thread AND records in Web activity
-  await fetch(`${h.baseUrl}/api/listings/from-slack/command`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ text: 'price 42' }),
-  });
-  assert.ok(h.slack!.posts.some((p) => p.threadTs === '1700000000.000100' && /\$42/.test(p.text)));
-  assert.ok(h.activity.forListing('from-slack').some((entry) => entry.role === 'bot' && /\$42/.test(entry.text)));
-
-  // Creating a listing from Web UI does NOT send fake `web-...` threadTs to Slack
-  const beforeCount = h.slack!.posts.length;
-  const form = new FormData();
-  form.append('photos', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'local.jpg');
-  const created = ((await (await fetch(`${h.baseUrl}/api/listings`, { method: 'POST', body: form })).json()) as { listing: WebListing }).listing;
-  await h.app.idle();
-  assert.equal(h.slack!.posts.length, beforeCount, 'web-created threads stay out of Slack thread replies');
-  assert.ok(h.activity.forListing(created.id).some((entry) => entry.role === 'bot' && /Draft:/.test(entry.text)));
-
-  // Global channel commands (like Check Sales) still notify both Slack and Web UI
-  await fetch(`${h.baseUrl}/api/sales/check`, { method: 'POST' });
-  await h.app.idle();
-  assert.ok(h.slack!.posts.some((p) => p.threadTs === undefined && /No live listings/.test(p.text)));
-  assert.ok(h.activity.all().some((entry) => entry.role === 'bot' && /No live listings/.test(entry.text)));
 });
 
 test('multi-site selection works for photo upload, link import, and publishing to chosen sites', async (t) => {

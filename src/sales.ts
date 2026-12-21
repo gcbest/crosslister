@@ -1,4 +1,4 @@
-import { escapeSlack, formatPrice, listingTitle } from './messages.ts';
+import { formatPrice, listingTitle } from './messages.ts';
 import { matchSoldItem, saleKey } from './matching.ts';
 import {
   ALL_PLATFORMS,
@@ -121,7 +121,7 @@ export class SalesMonitor {
       const alertKey = `check:${platform}`;
       if (result.status !== 'ok') {
         const advice = result.status === 'needs_human' ? 'needs you in Chrome (the tab is still open)' : 'failed';
-        const text = `${name} sale check ${advice}: ${escapeSlack(result.detail ?? 'no reason given')}`;
+        const text = `${name} sale check ${advice}: ${result.detail ?? 'no reason given'}`;
         lines.push(text);
         // Say it once until the check works again. A manual check reports it anyway.
         if (manual) await store.addAlert(alertKey);
@@ -173,11 +173,11 @@ export class SalesMonitor {
       return this.#alert(
         `dryrun:${key}`,
         `Dry run: "${listingTitle(listing)}" sold on ${name} (matched by ${via}). ${this.#wouldDelist(listing, targets)}`,
-        listing.threadTs,
+        listing.id,
       );
     }
     await this.#markSold(listing.id, platform, item, key);
-    await this.#say(`"${listingTitle(listing)}" sold on ${name}!`, listing.threadTs);
+    await this.#say(`"${listingTitle(listing)}" sold on ${name}!`, listing.id);
     await this.#afterSale(listing.id, platform);
     return true;
   }
@@ -188,7 +188,7 @@ export class SalesMonitor {
   async soldCommand(listing: Listing, platform?: Platform): Promise<void> {
     const { post } = this.#deps;
     if (listing.soldOn && platform && listing.soldOn !== platform) {
-      return post(`Already recorded as sold on ${PLATFORM_NAMES[listing.soldOn]}.`, listing.threadTs);
+      return post(`Already recorded as sold on ${PLATFORM_NAMES[listing.soldOn]}.`, listing.id);
     }
     if (platform) {
       await this.#markSold(listing.id, platform);
@@ -202,7 +202,7 @@ export class SalesMonitor {
   async delistCommand(listing: Listing, platform?: Platform): Promise<void> {
     if (!platform) return this.#close(listing.id, 'delisted');
     if (!listing.platforms[platform]) {
-      return this.#say(`${PLATFORM_NAMES[platform]} is not on this listing.`, listing.threadTs);
+      return this.#say(`${PLATFORM_NAMES[platform]} is not on this listing.`, listing.id);
     }
     const updated = await this.#deps.store.update(listing.id, (current) => {
       oweDelist(current, platform);
@@ -211,7 +211,7 @@ export class SalesMonitor {
     });
     if (mayBeOnSite(updated, platform)) await this.#warnUnsure(updated, [platform]);
     else if (!updated.platforms[platform]?.delist) {
-      await this.#say(`Nothing to delist on ${PLATFORM_NAMES[platform]}.`, updated.threadTs);
+      await this.#say(`Nothing to delist on ${PLATFORM_NAMES[platform]}.`, updated.id);
     }
     await this.delistOwed(listing.id);
   }
@@ -260,7 +260,7 @@ export class SalesMonitor {
     const tracked = listingPlatforms(listing, this.#platforms);
     const unsure = tracked.filter((platform) => mayBeOnSite(listing, platform));
     if (!tracked.some((platform) => listing.platforms[platform]?.delist)) {
-      await this.#say(`Marked ${listing.status}. Nothing left to delist.`, listing.threadTs);
+      await this.#say(`Marked ${listing.status}. Nothing left to delist.`, listing.id);
     }
     await this.#warnUnsure(listing, unsure);
     await this.retryDelists(listingId);
@@ -275,7 +275,7 @@ export class SalesMonitor {
     const hasWork = others.some((other) => Boolean(listing.platforms[other]?.delist) || listing.platforms[other]?.status === 'publishing');
     if (!hasWork && unsure.length === 0) {
       const where = others.length > 0 ? ` on ${formatPlatformList(others, 'or')}` : '';
-      await this.#say(`Marked sold on ${PLATFORM_NAMES[platform]}. Nothing to delist${where}.`, listing.threadTs);
+      await this.#say(`Marked sold on ${PLATFORM_NAMES[platform]}. Nothing to delist${where}.`, listing.id);
     }
     await this.delistOwed(listingId);
   }
@@ -284,8 +284,8 @@ export class SalesMonitor {
   async #warnUnsure(listing: Listing, platforms: Platform[]): Promise<void> {
     if (platforms.length === 0) return;
     await this.#say(
-      `<@${escapeSlack(listing.userId)}> I never confirmed the ${formatPlatformList(platforms)} listing, so please check there and take it down yourself if it exists.`,
-      listing.threadTs,
+      `I never confirmed the ${formatPlatformList(platforms)} listing, so please check there and take it down yourself if it exists.`,
+      listing.id,
     );
   }
 
@@ -308,7 +308,7 @@ export class SalesMonitor {
       const listing = store.get(listingId);
       // Said once: the same owed delist can come up again later.
       if (listing) {
-        await this.#alert(`dryrun-delist:${listingId}:${platform}`, `Dry run: ${this.#wouldDelist(listing, [platform])}`, listing.threadTs);
+        await this.#alert(`dryrun-delist:${listingId}:${platform}`, `Dry run: ${this.#wouldDelist(listing, [platform])}`, listing.id);
       }
       return;
     }
@@ -328,20 +328,20 @@ export class SalesMonitor {
       log(`delist ${platform} ${listingId}: ${result.status}${result.detail ? ` (${result.detail})` : ''}`);
       const listing = await store.update(listingId, (current) => applyDelist(current, platform, result));
       const name = PLATFORM_NAMES[platform];
-      const detail = result.detail ? `: ${escapeSlack(result.detail)}` : '';
+      const detail = result.detail ? `: ${result.detail}` : '';
       if (result.status === 'sold') {
         if (listing.soldOn && listing.soldOn !== platform) await this.#doubleSale(listing, platform);
-        else await this.#say(`Not delisted: ${name} says it already has a buyer. Marked sold on ${name}.`, listing.threadTs);
+        else await this.#say(`Not delisted: ${name} says it already has a buyer. Marked sold on ${name}.`, listing.id);
       } else if (result.status === 'needs_human') {
         await this.#say(
-          `<@${escapeSlack(listing.userId)}> ${name} is NOT delisted yet and needs you in Chrome${detail}\nReply "retry" once that is sorted.`,
-          listing.threadTs,
+          `${name} is NOT delisted yet and needs you in Chrome${detail}\nReply "retry" once that is sorted.`,
+          listing.id,
         );
       } else if (result.status === 'error') {
-        await this.#say(`${name} is NOT delisted yet${detail}\nReply "retry" to try again now.`, listing.threadTs);
+        await this.#say(`${name} is NOT delisted yet${detail}\nReply "retry" to try again now.`, listing.id);
       } else {
         const verb = result.status === 'already_gone' ? 'was already gone' : 'is delisted';
-        await this.#say(`"${listingTitle(listing)}" ${verb} on ${name}.`, listing.threadTs);
+        await this.#say(`"${listingTitle(listing)}" ${verb} on ${name}.`, listing.id);
       }
     } catch (error) {
       log(`delist ${platform} ${listingId} did not run: ${error instanceof Error ? error.message : String(error)}`);
@@ -377,14 +377,14 @@ export class SalesMonitor {
 
   async #askAboutSale(platform: Platform, item: SoldItem, key: string, candidates: Listing[], reason: string): Promise<void> {
     const name = PLATFORM_NAMES[platform];
-    const sale = `"${escapeSlack(item.title)}" sold on ${name}${item.url ? ` (${escapeSlack(item.url)})` : ''}`;
+    const sale = `"${item.title}" sold on ${name}${item.url ? ` (${item.url})` : ''}`;
     const only = candidates.length === 1 ? candidates[0] : undefined;
     const text = only
       ? `${sale}. Is it this listing? I did not delist anything because ${reason}. Reply "sold ${platform}" here if it is.`
       : `${sale}, but I can't tell which listing it is (${reason}), so nothing was delisted:\n${candidates
           .map((listing) => `- ${listingTitle(listing)}${listing.draft ? ` ${formatPrice(priceForPlatform(listing.draft, platform))}` : ''}`)
-          .join('\n')}\nReply "sold ${platform}" in the right listing's thread.`;
-    await this.#alert(`ambiguous:${key}`, text, only?.threadTs);
+          .join('\n')}\nOpen the right listing and run "sold ${platform}".`;
+    await this.#alert(`ambiguous:${key}`, text, only?.id);
   }
 
   async #doubleSale(listing: Listing, platform: Platform): Promise<void> {
@@ -392,33 +392,33 @@ export class SalesMonitor {
     const soldSites = tracked.filter((p) => p === platform || p === listing.soldOn || listing.platforms[p]?.status === 'sold');
     const message =
       tracked.length <= 2
-        ? `<@${escapeSlack(listing.userId)}> "${listingTitle(listing)}" looks sold on BOTH sites (also on ${PLATFORM_NAMES[platform]}). Please cancel one order.`
-        : `<@${escapeSlack(listing.userId)}> "${listingTitle(listing)}" looks sold on MULTIPLE sites (${formatPlatformList(soldSites)}). Please cancel the extra order(s).`;
-    await this.#alert(`double:${listing.id}:${platform}`, message, listing.threadTs);
+        ? `"${listingTitle(listing)}" looks sold on BOTH sites (also on ${PLATFORM_NAMES[platform]}). Please cancel one order.`
+        : `"${listingTitle(listing)}" looks sold on MULTIPLE sites (${formatPlatformList(soldSites)}). Please cancel the extra order(s).`;
+    await this.#alert(`double:${listing.id}:${platform}`, message, listing.id);
   }
 
   /**
    * Posts an alert once per key; true if it was posted now. If the post fails, it is tried again
    * next time, and the failure is only logged: one lost alert must not stop the rest of a check.
    */
-  async #alert(key: string, text: string, threadTs?: string): Promise<boolean> {
+  async #alert(key: string, text: string, listingId?: string): Promise<boolean> {
     if (!(await this.#deps.store.addAlert(key))) return false;
     try {
-      await this.#deps.post(text, threadTs);
+      await this.#deps.post(text, listingId);
       return true;
     } catch (error) {
       await this.#deps.store.clearAlert(key);
-      this.#deps.log(`Slack alert failed (will try again): ${error instanceof Error ? error.message : String(error)}`);
+      this.#deps.log(`Alert post failed (will try again): ${error instanceof Error ? error.message : String(error)}`);
       return false;
     }
   }
 
   /** A notification that must not get in the way of the work: losing it is better than not delisting. */
-  async #say(text: string, threadTs?: string): Promise<void> {
+  async #say(text: string, listingId?: string): Promise<void> {
     try {
-      await this.#deps.post(text, threadTs);
+      await this.#deps.post(text, listingId);
     } catch (error) {
-      this.#deps.log(`Slack post failed: ${error instanceof Error ? error.message : String(error)}`);
+      this.#deps.log(`Activity post failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 

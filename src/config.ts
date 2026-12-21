@@ -17,13 +17,6 @@ export interface GmailConfig {
   port: number;
 }
 
-export interface SlackConfig {
-  botToken: string;
-  appToken: string;
-  channelId: string;
-  allowedUserIds: string[];
-}
-
 export interface WebConfig {
   port: number;
   host: string;
@@ -31,14 +24,7 @@ export interface WebConfig {
 }
 
 export interface Config {
-  slackBotToken: string;
-  slackAppToken: string;
-  slackChannelId: string;
-  allowedUserIds: string[];
-  /** Present when Slack is configured. Optional when the Web UI is enabled. */
-  slack?: SlackConfig;
-  /** Present when the Web UI is enabled via WEB_ENABLED=true or WEB_PORT. */
-  web?: WebConfig;
+  web: WebConfig;
   /** Enabled marketplaces, in the order new listings are published to them. */
   platforms: Platform[];
   publishMode: PublishMode;
@@ -86,12 +72,6 @@ export function loadConfig(env: Env = process.env): Config {
   const problems: string[] = [];
   const get = (key: string): string => (env[key] ?? '').trim();
 
-  const required = (key: string, pattern: RegExp, hint: string): string => {
-    const value = get(key);
-    if (!value) problems.push(`${key} is required (${hint})`);
-    else if (!pattern.test(value)) problems.push(`${key} looks wrong (${hint})`);
-    return value;
-  };
   const number = (key: string, fallback: number, min: number, max: number): number => {
     const raw = get(key);
     if (!raw) return fallback;
@@ -124,45 +104,16 @@ export function loadConfig(env: Env = process.env): Config {
     gmail = { user: gmailUser, appPassword: gmailPassword, mailbox: gmailMailbox, host: gmailHost, port: gmailPort };
   }
 
-  const rawWebEnabled = get('WEB_ENABLED').toLowerCase();
   const rawWebPort = get('WEB_PORT');
-  let webEnabled = false;
-  if (rawWebEnabled) {
-    if (rawWebEnabled === 'true') webEnabled = true;
-    else if (rawWebEnabled === 'false') webEnabled = false;
-    else problems.push('WEB_ENABLED must be one of: true, false');
-  } else if (rawWebPort) {
-    webEnabled = true;
+  const port = number('WEB_PORT', 3000, 1, 65535);
+  if (rawWebPort && Number.isFinite(port) && !Number.isInteger(port)) {
+    problems.push('WEB_PORT must be a whole number from 1 to 65535');
   }
-
-  let web: WebConfig | undefined;
-  if (webEnabled) {
-    const port = number('WEB_PORT', 3000, 1, 65535);
-    if (rawWebPort && Number.isFinite(port) && !Number.isInteger(port)) {
-      problems.push('WEB_PORT must be a whole number from 1 to 65535');
-    }
-    const host = get('WEB_HOST') || '0.0.0.0';
-    if (/[\r\n\s]/.test(host)) problems.push('WEB_HOST looks wrong');
-    const password = get('WEB_PASSWORD') || undefined;
-    if (password && /[\r\n]/.test(password)) problems.push('WEB_PASSWORD must be a single line');
-    web = { port, host, ...(password ? { password } : {}) };
-  }
-
-  const hasSlackEnv = Boolean(get('SLACK_BOT_TOKEN') || get('SLACK_APP_TOKEN') || get('SLACK_CHANNEL_ID'));
-  const allowedUserIds = get('SLACK_ALLOWED_USER_IDS').split(/[\s,]+/).filter(Boolean);
-  let slackBotToken = '';
-  let slackAppToken = '';
-  let slackChannelId = '';
-  let slack: SlackConfig | undefined;
-  if (hasSlackEnv || !web) {
-    const beforeSlack = problems.length;
-    slackBotToken = required('SLACK_BOT_TOKEN', /^xoxb-/, 'Bot User OAuth Token, starts with xoxb-');
-    slackAppToken = required('SLACK_APP_TOKEN', /^xapp-/, 'App-Level Token, starts with xapp-');
-    slackChannelId = required('SLACK_CHANNEL_ID', /^[CG][A-Z0-9]{6,}$/, 'channel ID such as C0123456789');
-    if (problems.length === beforeSlack) {
-      slack = { botToken: slackBotToken, appToken: slackAppToken, channelId: slackChannelId, allowedUserIds };
-    }
-  }
+  const host = get('WEB_HOST') || '0.0.0.0';
+  if (/[\r\n\s]/.test(host)) problems.push('WEB_HOST looks wrong');
+  const password = get('WEB_PASSWORD') || undefined;
+  if (password && /[\r\n]/.test(password)) problems.push('WEB_PASSWORD must be a single line');
+  const web: WebConfig = { port, host, ...(password ? { password } : {}) };
 
   const rawPlatforms = get('PLATFORMS');
   let platforms: Platform[] = [...DEFAULT_PLATFORMS];
@@ -178,12 +129,7 @@ export function loadConfig(env: Env = process.env): Config {
   }
 
   const config: Config = {
-    slackBotToken,
-    slackAppToken,
-    slackChannelId,
-    allowedUserIds,
-    ...(slack ? { slack } : {}),
-    ...(web ? { web } : {}),
+    web,
     platforms,
     publishMode: choice('PUBLISH_MODE', ['draft', 'live'], 'draft'),
     saleCheckIntervalMinutes: number('SALE_CHECK_INTERVAL_MINUTES', 20, 0, 1440),

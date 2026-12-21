@@ -93,11 +93,6 @@ export type ListingStatus =
   | 'cancelled'
   | 'error';
 
-export interface SlackFileRef {
-  name: string;
-  url: string;
-}
-
 /** Where an item imported from an existing listing link came from, and how the import went. */
 export interface ImportState {
   platform: Platform;
@@ -113,12 +108,7 @@ export interface ImportState {
 
 export interface Listing {
   id: string;
-  channel: string;
-  /** Root message of the listing's Slack thread; also the dedupe key for intake. */
-  threadTs: string;
-  userId: string;
   note: string;
-  files: SlackFileRef[];
   photos: string[];
   draft: Draft | null;
   status: ListingStatus;
@@ -198,6 +188,6 @@ export interface DraftWriter {
   revise(draft: Draft, instruction: string, photos?: string[]): Promise<Draft>;
 }
 
-/** Posts to the configured channel, or in a thread of it. */
-export type Poster = (text: string, threadTs?: string) => Promise<void>;
+/** Records a global or per-listing status message in the activity log. */
+export type Poster = (text: string, listingId?: string) => Promise<void>;
 export type Logger = (message: string) => void;

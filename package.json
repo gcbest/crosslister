@@ -2,7 +2,7 @@
   "name": "slack-crosslister",
   "version": "0.1.0",
   "private": true,
-  "description": "Personal, local-first Slack marketplace crosslister (eBay, Mercari, Etsy, and extensible to more) driven by OpenCode Browse.",
+  "description": "Personal, local-first marketplace crosslister (eBay, Mercari, Etsy, and extensible to more) with a mobile Web UI driven by OpenCode Browse.",
   "type": "module",
   "engines": {
     "node": ">=26"

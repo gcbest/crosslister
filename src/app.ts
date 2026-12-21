@@ -5,14 +5,12 @@ import {
   applyDraftEdits,
   applyPhotoChanges,
   applyPriceChanges,
-  parseChannelCommand,
   parseLinkMessage,
   parseThreadCommand,
-  plainText,
 } from './commands.ts';
-import type { LinkRequest, PriceChange, ThreadCommand } from './commands.ts';
+import type { PriceChange, ThreadCommand } from './commands.ts';
 import { cleanTitle, parseCondition, parsePrice, parseShipping } from './draft.ts';
-import { channelHelp, draftMessage, escapeSlack, isOpen, listingStage, photoList, platformLines, statusMessage } from './messages.ts';
+import { channelHelp, draftMessage, isOpen, listingStage, photoList, platformLines } from './messages.ts';
 import { nextPhotoIndex, savePhotoBuffers, savePhotos } from './photos.ts';
 import type { UploadedPhoto } from './photos.ts';
 import {
@@ -26,13 +24,10 @@ import {
   PLATFORM_NAMES,
 } from './platforms.ts';
 import { Publisher } from './publisher.ts';
-import { fetchRemoteImage } from './remote-images.ts';
 import type { JobQueue } from './queue.ts';
+import { fetchRemoteImage } from './remote-images.ts';
+import type { DownloadedImage } from './remote-images.ts';
 import { SalesMonitor } from './sales.ts';
-import { SlackApiError } from './slack-api.ts';
-import type { DownloadedImage, SlackMessage } from './slack-api.ts';
-import type { EventsApiPayload } from './slack-socket.ts';
-import { compareTs } from './store.ts';
 import type { ListingStore } from './store.ts';
 import { priceForPlatform } from './types.ts';
 import type {
@@ -45,23 +40,12 @@ import type {
   Logger,
   Platform,
   PlatformState,
+  Poster,
   PublishMode,
-  SlackFileRef,
 } from './types.ts';
 import { itemIdFromUrl, normalizeItemId, normalizeUrl, platformUrl } from './urls.ts';
 
-export interface SlackClient {
-  postMessage(channel: string, text: string, threadTs?: string): Promise<void>;
-  downloadImage(url: string): Promise<DownloadedImage>;
-  /** Without these two, messages sent while offline are not caught up on. */
-  conversationsHistory?(channel: string, oldest?: string, limit?: number): Promise<SlackMessage[]>;
-  conversationsReplies?(channel: string, threadTs: string, oldest?: string, limit?: number): Promise<SlackMessage[]>;
-}
-
 export interface AppOptions {
-  channelId: string;
-  botUserId: string;
-  allowedUserIds: string[];
   /** Enabled marketplaces, in the order new listings are published to them. Defaults to eBay and Mercari. */
   platforms?: readonly Platform[];
   publishMode: PublishMode;
@@ -74,7 +58,6 @@ export interface AppOptions {
 
 export interface UserMessageEvent {
   text: string;
-  threadTs?: string;
   listingId?: string;
 }
 
@@ -91,7 +74,7 @@ export interface DraftPatch {
 }
 
 export interface AppDeps {
-  slack: SlackClient;
+  post: Poster;
   store: ListingStore;
   queue: JobQueue;
   drafts: DraftWriter;
@@ -99,16 +82,13 @@ export interface AppDeps {
   log: Logger;
   /**
    * Downloads a photo of an imported listing. Defaults to `fetchRemoteImage`, which only reaches
-   * marketplace image hosts and never sends the Slack token. Tests pass a fake.
+   * marketplace image hosts. Tests pass a fake.
    */
   images?: (url: string) => Promise<DownloadedImage>;
-  /** Optional hook notified when a user sends a command or upload (from Slack or Web UI). */
+  /** Optional hook notified when a user sends a command or upload. */
   onUserMessage?: (event: UserMessageEvent) => void;
 }
 
-const MAX_REMEMBERED_EVENTS = 1000;
-const CATCH_UP_RETRY_MS = 60_000;
-const MAX_CATCH_UP_RETRY_MS = 30 * 60_000;
 const DELIST_RETRY_MS = 5 * 60_000;
 const GMAIL_ALERT = 'gmail:fatal';
 
@@ -119,26 +99,18 @@ export class App {
   readonly #publisher: Publisher;
   readonly #sales: SalesMonitor;
   readonly #images: (url: string) => Promise<DownloadedImage>;
-  readonly #seen = new Set<string>();
-  readonly #threads = new Map<string, Promise<void>>();
+  readonly #locks = new Map<string, Promise<void>>();
   readonly #background = new Set<Promise<void>>();
   #timer: NodeJS.Timeout | undefined;
   #delistTimer: NodeJS.Timeout | undefined;
   #stopped = false;
-  /** Where the gap being caught up on begins. Live messages move the stored watermark past it. */
-  #catchUpFrom: string | undefined;
-  #catchingUp: Promise<void> | undefined;
-  #catchUpAgain = false;
-  #catchUpFailures = 0;
-  #catchUpTimer: NodeJS.Timeout | undefined;
 
   constructor(options: AppOptions, deps: AppDeps) {
     this.#options = options;
     this.#platforms = options.platforms && options.platforms.length > 0 ? [...options.platforms] : [...DEFAULT_PLATFORMS];
     this.#deps = deps;
     this.#images = deps.images ?? ((url) => fetchRemoteImage(url));
-    const post = (text: string, threadTs?: string) => deps.slack.postMessage(options.channelId, text, threadTs);
-    const shared = { store: deps.store, queue: deps.queue, browser: deps.browser, post, log: deps.log, platforms: this.#platforms };
+    const shared = { store: deps.store, queue: deps.queue, browser: deps.browser, post: deps.post, log: deps.log, platforms: this.#platforms };
     this.#sales = new SalesMonitor({ ...shared, dryRun: options.dryRun });
     this.#publisher = new Publisher({ ...shared, delistOwed: (id) => this.#sales.delistOwed(id) });
   }
@@ -157,7 +129,6 @@ export class App {
     this.#stopped = true;
     clearInterval(this.#timer);
     clearInterval(this.#delistTimer);
-    clearTimeout(this.#catchUpTimer);
   }
 
   /** One background sale check, as the timer does it. */
@@ -181,24 +152,22 @@ export class App {
     return this.#options.saleCheckIntervalMinutes;
   }
 
-  /** Triggers an immediate sale check across live listings, as "check sales" does. */
+  /** Triggers an immediate sale check across live listings. */
   checkSalesNow(): void {
     this.#recordUserMessage('check sales');
     this.#run('sale check', () => this.#sales.checkNow());
   }
 
-  /** Creates a listing directly from uploaded photos (Web UI) and starts drafting in the background. */
+  /** Creates a listing directly from uploaded photos and starts drafting in the background. */
   async createListingFromPhotos(
     files: UploadedPhoto[],
     note = '',
-    userId = 'web',
     platforms?: readonly Platform[],
   ): Promise<Listing> {
     if (files.length === 0) throw new Error('At least one photo is required.');
     const chosen = platforms && platforms.length > 0 ? [...new Set(platforms)] : [...this.#platforms];
     const now = new Date().toISOString();
     const id = `${now.slice(0, 10)}-${randomBytes(4).toString('hex')}`;
-    const threadTs = `web-${id}`;
     const directory = path.join(this.#options.dataDir, 'photos', id);
     const saved = await savePhotoBuffers(files, directory, this.#deps.log);
     if (saved.photos.length === 0) {
@@ -207,11 +176,7 @@ export class App {
     const cleanNote = note.trim();
     const listing: Listing = {
       id,
-      channel: 'web',
-      threadTs,
-      userId,
       note: cleanNote,
-      files: [],
       photos: saved.photos,
       draft: null,
       status: 'drafting',
@@ -225,22 +190,20 @@ export class App {
     await this.#deps.store.insert(listing);
     this.#recordUserMessage(
       `Uploaded ${saved.photos.length} photo${saved.photos.length === 1 ? '' : 's'}${cleanNote ? `: ${cleanNote}` : ''}`,
-      threadTs,
       id,
     );
     if (saved.failures.length > 0) {
-      await this.#say(`Skipped ${saved.failures.length} photo(s):\n${escapeSlack(saved.failures.join('\n'))}`, threadTs);
+      await this.#say(`Skipped ${saved.failures.length} photo(s):\n${saved.failures.join('\n')}`, id);
     }
-    await this.#say(`Got ${saved.photos.length} photo${saved.photos.length === 1 ? '' : 's'}. Drafting...`, threadTs);
+    await this.#say(`Got ${saved.photos.length} photo${saved.photos.length === 1 ? '' : 's'}. Drafting...`, id);
     this.#run('draft', () => this.#draft(listing));
     return listing;
   }
 
-  /** Creates a cross-listing from a marketplace link (Web UI) and queues the browser import. */
+  /** Creates a cross-listing from a marketplace link and queues the browser import. */
   async createListingFromLink(
     text: string,
     extraPhotos: UploadedPhoto[] = [],
-    userId = 'web',
     options?: { targets?: readonly Platform[]; mode?: PublishMode; review?: boolean },
   ): Promise<{ listing?: Listing; duplicate?: boolean; error?: string }> {
     const trimmed = text.trim();
@@ -267,16 +230,11 @@ export class App {
     const mode = options?.mode ?? request.mode ?? this.#options.publishMode;
     const now = new Date().toISOString();
     const id = `${now.slice(0, 10)}-${randomBytes(4).toString('hex')}`;
-    const threadTs = `web-${id}`;
     const importFrom: ImportState = { platform: source, url, platformItemId, status: 'queued', attempts: 0 };
     if (review) importFrom.review = true;
     const listing: Listing = {
       id,
-      channel: 'web',
-      threadTs,
-      userId,
       note: trimmed,
-      files: [],
       photos: [],
       draft: null,
       status: 'drafting',
@@ -290,7 +248,6 @@ export class App {
     };
     const outcome = await this.#deps.store.insertUnless(
       listing,
-      threadTs,
       (known) => isOpen(known) && tracksItem(known, source, url, platformItemId),
     );
     if (!outcome.inserted) {
@@ -298,7 +255,6 @@ export class App {
     }
     this.#recordUserMessage(
       `${trimmed}${extraPhotos.length > 0 ? ` (+${extraPhotos.length} photo${extraPhotos.length === 1 ? '' : 's'})` : ''}`,
-      threadTs,
       id,
     );
     const targetNames = formatPlatformList(targets);
@@ -309,12 +265,12 @@ export class App {
       extraPhotos.length > 0
         ? ` Your ${extraPhotos.length} attached photo${extraPhotos.length === 1 ? '' : 's'} will be added after its photos.`
         : '';
-    await this.#say(`Reading your ${PLATFORM_NAMES[source]} listing, ${how}.${extra}`, threadTs);
+    await this.#say(`Reading your ${PLATFORM_NAMES[source]} listing, ${how}.${extra}`, id);
     this.#run('link import', () => this.#import(listing.id, extraPhotos));
     return { listing };
   }
 
-  /** Appends uploaded photos to an existing listing (and optionally runs a thread command such as "update"). */
+  /** Appends uploaded photos to an existing listing (and optionally runs a command such as "update"). */
   async addListingPhotos(
     listingId: string,
     photos: UploadedPhoto[],
@@ -324,7 +280,7 @@ export class App {
     if (!initial) return { error: 'Listing not found.', statusCode: 404 };
     if (photos.length === 0) return { error: 'At least one photo is required.', statusCode: 400 };
     let result: { listing?: Listing; error?: string; statusCode?: number } = {};
-    await this.#inThread(initial.threadTs, async () => {
+    await this.#inListing(listingId, async () => {
       const current = this.#deps.store.get(listingId);
       if (!current) {
         result = { error: 'Listing not found.', statusCode: 404 };
@@ -349,7 +305,7 @@ export class App {
       const directory = path.join(this.#options.dataDir, 'photos', current.id);
       const saved = await savePhotoBuffers(photos, directory, this.#deps.log, nextPhotoIndex(current.photos));
       if (saved.failures.length > 0) {
-        await this.#say(`Skipped ${saved.failures.length} photo(s):\n${escapeSlack(saved.failures.join('\n'))}`, current.threadTs);
+        await this.#say(`Skipped ${saved.failures.length} photo(s):\n${saved.failures.join('\n')}`, current.id);
       }
       if (saved.photos.length === 0) {
         result = { error: `No photo could be saved. ${saved.failures[0] ?? ''}`.trim(), statusCode: 400 };
@@ -361,23 +317,22 @@ export class App {
       const note = text.trim();
       this.#recordUserMessage(
         `Added ${saved.photos.length} photo${saved.photos.length === 1 ? '' : 's'}${note ? `: ${note}` : ''}`,
-        updated.threadTs,
         updated.id,
       );
       if (!updated.draft || updated.status === 'error') {
         await this.#say(
           `Added ${saved.photos.length} photo${saved.photos.length === 1 ? '' : 's'} (total ${updated.photos.length}). Reply "retry" to ${updated.importFrom ? 'import' : 'draft'}.`,
-          updated.threadTs,
+          updated.id,
         );
         result = { listing: this.#deps.store.get(listingId) };
         return;
       }
       const parsed = parseThreadCommand(note);
       if (parsed.kind === 'edit') {
-        await this.#edit(updated, parsed, [], saved.photos);
+        await this.#edit(updated, parsed, saved.photos);
       } else {
-        await this.#say(`Added ${saved.photos.length} photo${saved.photos.length === 1 ? '' : 's'} (total ${updated.photos.length}).`, updated.threadTs);
-        await this.#handleThread(updated.threadTs, note);
+        await this.#say(`Added ${saved.photos.length} photo${saved.photos.length === 1 ? '' : 's'} (total ${updated.photos.length}).`, updated.id);
+        await this.#handleCommand(updated.id, note);
       }
       result = { listing: this.#deps.store.get(listingId) };
     });
@@ -392,7 +347,7 @@ export class App {
     const initial = this.#deps.store.get(listingId);
     if (!initial) return { error: 'Listing not found.', statusCode: 404 };
     let result: { listing?: Listing; error?: string; statusCode?: number } = {};
-    await this.#inThread(initial.threadTs, async () => {
+    await this.#inListing(listingId, async () => {
       const current = this.#deps.store.get(listingId);
       if (!current) {
         result = { error: 'Listing not found.', statusCode: 404 };
@@ -495,7 +450,7 @@ export class App {
       const updated = await this.#deps.store.update(current.id, (entry) => {
         if (entry.status === 'review' || entry.status === 'listed') entry.draft = next;
       });
-      this.#recordUserMessage('Saved draft edits', updated.threadTs, updated.id);
+      this.#recordUserMessage('Saved draft edits', updated.id);
       const tracked = listingPlatforms(updated, this.#platforms);
       const onSite = tracked.filter((platform) => ['published', 'draft'].includes(updated.platforms[platform]!.status));
       const unfinished = tracked.some((platform) => ['pending', 'needs_human', 'error'].includes(updated.platforms[platform]!.status));
@@ -506,13 +461,13 @@ export class App {
           : unfinished
             ? `Reply "update" to push changes to ${onSiteNames}, or "go" / "retry" for the rest.`
             : `Reply "update" to push these changes to ${onSiteNames}.`;
-      await this.#say(draftMessage(next, this.#options.publishMode, 'Updated draft', footer, this.#platforms), updated.threadTs);
+      await this.#say(draftMessage(next, this.#options.publishMode, 'Updated draft', footer, this.#platforms), updated.id);
       result = { listing: updated };
     });
     return result;
   }
 
-  /** Publishes a listing to one or more chosen platforms (Web UI multi-site selection). */
+  /** Publishes a listing to one or more chosen platforms. */
   async publishListing(
     listingId: string,
     options: { platforms?: readonly Platform[]; mode?: PublishMode } = {},
@@ -523,7 +478,7 @@ export class App {
       return { error: 'Select at least one site to list on.', statusCode: 400 };
     }
     let result: { listing?: Listing; error?: string; statusCode?: number } = {};
-    await this.#inThread(initial.threadTs, async () => {
+    await this.#inListing(listingId, async () => {
       const current = this.#deps.store.get(listingId);
       if (!current) {
         result = { error: 'Listing not found.', statusCode: 404 };
@@ -557,18 +512,14 @@ export class App {
           : undefined;
       const labelPlatforms = only ?? listingPlatforms(current, this.#platforms);
       const actionLabel = mode === 'live' ? 'Publish live' : 'Save drafts';
-      this.#recordUserMessage(
-        `${actionLabel} on ${formatPlatformList(labelPlatforms)}`,
-        current.threadTs,
-        current.id,
-      );
+      this.#recordUserMessage(`${actionLabel} on ${formatPlatformList(labelPlatforms)}`, current.id);
       await this.#publish(current, mode, false, only);
       result = { listing: this.#deps.store.get(listingId) };
     });
     return result;
   }
 
-  /** Feeds a Web UI action or free-text command through the exact same thread command handler as Slack. */
+  /** Runs a listing command (structured edit, action, or free-text AI edit). */
   async runListingCommand(
     listingId: string,
     text: string,
@@ -577,8 +528,8 @@ export class App {
     if (!listing) return { error: 'Listing not found.', statusCode: 404 };
     const trimmed = text.trim();
     if (!trimmed) return { error: 'Command cannot be empty.', statusCode: 400 };
-    this.#recordUserMessage(trimmed, listing.threadTs, listing.id);
-    await this.#inThread(listing.threadTs, () => this.#handleThread(listing.threadTs, trimmed, [], true));
+    this.#recordUserMessage(trimmed, listing.id);
+    await this.#inListing(listing.id, () => this.#handleCommand(listing.id, trimmed));
     return { listing: this.#deps.store.get(listingId) };
   }
 
@@ -601,16 +552,15 @@ export class App {
     if (this.#stopped || !(await store.addAlert(GMAIL_ALERT))) return;
     const minutes = this.#options.saleCheckIntervalMinutes;
     const fallback =
-      minutes > 0 ? `Sales are still checked every ${minutes} min.` : 'Sale checks are off, so reply "check sales" to look for sales.';
+      minutes > 0 ? `Sales are still checked every ${minutes} min.` : 'Sale checks are off, so click "Check Sales" to look for sales.';
     try {
-      await this.#deps.slack.postMessage(
-        this.#options.channelId,
-        `Gmail sale-email watch stopped: ${escapeSlack(detail)}\n` +
+      await this.#deps.post(
+        `Gmail sale-email watch stopped: ${detail}\n` +
           `Fix GMAIL_USER, GMAIL_APP_PASSWORD or GMAIL_MAILBOX in .env and restart. ${fallback}`,
       );
     } catch (error) {
       await store.clearAlert(GMAIL_ALERT);
-      log(`Slack post failed: ${error instanceof Error ? error.message : String(error)}`);
+      log(`Activity post failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
@@ -626,9 +576,8 @@ export class App {
 
   /** Cleans up after a crash or restart in the middle of something. */
   async recover(): Promise<void> {
-    this.#catchUpFrom = this.#deps.store.lastSeenTs;
     for (const entry of this.#deps.store.all()) {
-      const { id, threadTs, status, platforms, importFrom, cancelRequested } = entry;
+      const { id, status, platforms, importFrom, cancelRequested } = entry;
       const tracked = listingPlatforms(entry, this.#platforms);
       const interrupted = tracked.filter((platform) => ['queued', 'publishing'].includes(platforms[platform]!.status));
       const interruptedUpdates = tracked.filter((platform) =>
@@ -681,7 +630,7 @@ export class App {
         }
       });
       if (status === 'drafting' && importFrom && cancelRequested) {
-        await this.#say('Cancelled. Nothing was cross-listed.', threadTs);
+        await this.#say('Cancelled. Nothing was cross-listed.', id);
         continue;
       }
       const what =
@@ -692,185 +641,17 @@ export class App {
             : interruptedUpdates.length > 0 && status !== 'publishing' && interrupted.length === 0
               ? `Updating was interrupted.\n${platformLines(listing, this.#platforms)}`
               : `Publishing was interrupted.\n${platformLines(listing, this.#platforms)}`;
-      await this.#say(`${what}\nReply "retry" to continue.`, threadTs);
+      await this.#say(`${what}\nReply "retry" to continue.`, id);
     }
   }
 
-  /**
-   * Handles messages sent while the app was not connected. The first ever run only notes where the
-   * channel is now. Overlapping calls run one after the other; a failed one is tried again later.
-   */
-  catchUp(): Promise<void> {
-    if (this.#stopped || !this.#deps.slack.conversationsHistory) return Promise.resolve();
-    this.#catchUpFrom ??= this.#deps.store.lastSeenTs;
-    if (this.#catchingUp) {
-      this.#catchUpAgain = true;
-      return this.#catchingUp;
-    }
-    clearTimeout(this.#catchUpTimer);
-    this.#catchingUp = this.#catchUpUntilDone();
-    this.#run('catch-up', () => this.#catchingUp ?? Promise.resolve());
-    return this.#catchingUp;
-  }
-
-  async #catchUpUntilDone(): Promise<void> {
-    let complete = false;
-    do {
-      this.#catchUpAgain = false;
-      try {
-        complete = await this.#catchUpOnce();
-      } catch (error) {
-        complete = false;
-        this.#deps.log(`Catching up on Slack failed: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    } while (this.#catchUpAgain && !this.#stopped);
-    this.#catchingUp = undefined;
-    if (complete) {
-      this.#catchUpFrom = undefined;
-      this.#catchUpFailures = 0;
-    } else if (!this.#stopped) {
-      const delay = Math.min(CATCH_UP_RETRY_MS * 2 ** this.#catchUpFailures, MAX_CATCH_UP_RETRY_MS);
-      this.#catchUpFailures += 1;
-      this.#catchUpTimer = setTimeout(() => void this.catchUp(), delay).unref();
-    }
-  }
-
-  /** False if something could not be fetched. */
-  async #catchUpOnce(): Promise<boolean> {
-    const { slack, store, log } = this.#deps;
-    const channel = this.#options.channelId;
-    const from = this.#catchUpFrom ?? store.lastSeenTs;
-    const threads = new Set(store.all().filter((listing) => listing.channel === channel && isOpen(listing)).map((listing) => listing.threadTs));
-    const newest = async (): Promise<SlackMessage[]> => (await slack.conversationsHistory?.(channel, from, from === undefined ? 1 : undefined)) ?? [];
-    const missed = (messages: SlackMessage[]) => messages.filter(({ ts }) => isTs(ts) && (from === undefined || compareTs(ts, from) > 0));
-
-    const messages = missed(await newest());
-    // Someone may have replied to a post we have not seen yet either.
-    for (const message of messages) {
-      const startsListing = imageFiles(message['files']).length > 0 || parseLinkMessage(String(message['text'] ?? '')) !== null;
-      if (Number(message['reply_count']) > 0 && startsListing) threads.add(String(message['ts']));
-    }
-    let complete = true;
-    for (const threadTs of threads) {
-      if (this.#stopped) return false;
-      try {
-        const replies = missed((await slack.conversationsReplies?.(channel, threadTs, from)) ?? []);
-        for (const reply of replies) if (reply['ts'] !== threadTs) messages.push({ thread_ts: threadTs, ...reply });
-      } catch (error) {
-        if (error instanceof SlackApiError && error.code === 'thread_not_found') continue; // deleted
-        // Do not let one thread hold up the rest.
-        complete = false;
-        log(`Catching up on thread ${threadTs} failed: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
-    if (this.#stopped) return false;
-    messages.sort((a, b) => compareTs(String(a['ts']), String(b['ts'])));
-    const last = messages.at(-1)?.['ts'];
-    if (from === undefined) {
-      // First run: everything so far, replies included, is history. Never act on it.
-      if (complete) await store.advanceLastSeenTs(isTs(last) ? last : `${Math.floor(Date.now() / 1000)}.000000`);
-      return complete;
-    }
-    const waiting = messages.filter(({ ts }) => !this.#seen.has(`ts:${String(ts)}`)).length;
-    if (waiting > 0) log(`Catching up on ${waiting} Slack message(s) since ${from}`);
-    for (const message of messages) this.handleEvent({ event: { type: 'message', ...message, channel } });
-    if (complete && isTs(last)) await store.advanceLastSeenTs(last);
-    return complete;
-  }
-
-  /** Entry point for Slack `events_api` payloads. Returns quickly; work continues in the background. */
-  handleEvent(payload: EventsApiPayload): void {
-    const event = payload.event;
-    if (!event || event['type'] !== 'message' || event['channel'] !== this.#options.channelId) return;
-    const subtype = event['subtype'];
-    if (subtype !== undefined && subtype !== 'file_share' && subtype !== 'thread_broadcast') return;
-    const user = event['user'];
-    const ts = event['ts'];
-    if (typeof user !== 'string' || typeof ts !== 'string') return;
-    if (event['bot_id'] !== undefined || user === this.#options.botUserId) return;
-    if (this.#options.allowedUserIds.length > 0 && !this.#options.allowedUserIds.includes(user)) return;
-    // Slack redelivers events, and the same message can arrive under two event IDs.
-    const fresh = this.#firstTime(`ts:${ts}`);
-    if ((payload.event_id !== undefined && !this.#firstTime(`event:${payload.event_id}`)) || !fresh) return;
-
-    const text = typeof event['text'] === 'string' ? event['text'] : '';
-    const files = imageFiles(event['files']);
-    const threadTs = event['thread_ts'];
-    if (typeof threadTs === 'string' && threadTs !== ts) {
-      this.#sawMessage(ts);
-      const existing = this.#deps.store.findByThread(threadTs);
-      const note = plainText(text);
-      if (existing && (note || files.length > 0)) {
-        this.#recordUserMessage(
-          note || `Attached ${files.length} photo${files.length === 1 ? '' : 's'}`,
-          threadTs,
-          existing.id,
-        );
-      }
-      this.#run('thread command', () => this.#inThread(threadTs, () => this.#handleThread(threadTs, text, files)));
-      return;
-    }
-    const link = parseLinkMessage(text);
-    // Photos with a note that happens to mention a listing link are still a photo post.
-    if (link && (files.length === 0 || link.explicit || link.bare)) {
-      this.#run('link intake', () => this.#intakeLink(ts, user, text, files, link));
-    } else if (files.length > 0) this.#run('intake', () => this.#intake(ts, user, text, files));
-    else {
-      this.#sawMessage(ts);
-      this.#run('channel command', () => this.#handleChannel(text));
-    }
-  }
-
-  /** Recorded before a command runs: after a crash, a lost "go" is better than a second one. */
-  #sawMessage(ts: string): void {
-    this.#run('recording progress', () => this.#deps.store.advanceLastSeenTs(ts));
-  }
-
-  // ---- Intake and drafting ---------------------------------------------------------------------
-
-  async #intake(ts: string, userId: string, text: string, files: SlackFileRef[]): Promise<void> {
-    const now = new Date().toISOString();
-    const listing: Listing = {
-      id: `${now.slice(0, 10)}-${randomBytes(4).toString('hex')}`,
-      channel: this.#options.channelId,
-      threadTs: ts,
-      userId,
-      note: plainText(text),
-      files,
-      photos: [],
-      draft: null,
-      status: 'drafting',
-      mode: this.#options.publishMode,
-      platforms: initPlatforms(this.#platforms, now),
-      delistedFrom: [],
-      saleKeys: [],
-      createdAt: now,
-      updatedAt: now,
-    };
-    const inserted = this.#deps.store.insert(listing, ts);
-    // Replies wait for the record, then take their turn.
-    await this.#inThread(ts, async () => void (await inserted));
-    if (!(await inserted)) return; // already tracked before a restart
-    await this.#say(`Got ${files.length} photo${files.length === 1 ? '' : 's'}. Drafting...`, ts);
-    await this.#draft(listing);
-  }
+  // ---- Drafting --------------------------------------------------------------------------------
 
   async #draft(listing: Listing): Promise<void> {
-    const { store, slack, drafts, log } = this.#deps;
+    const { store, drafts, log } = this.#deps;
     try {
-      let photos = listing.photos;
-      if (photos.length === 0) {
-        const directory = path.join(this.#options.dataDir, 'photos', listing.id);
-        const saved = await savePhotos(listing.files, directory, (url) => slack.downloadImage(url), log);
-        photos = saved.photos;
-        if (photos.length === 0) throw new Error(`No photo could be downloaded. ${saved.failures[0] ?? ''}`.trim());
-        if (saved.failures.length > 0) {
-          await this.#say(`Skipped ${saved.failures.length} photo(s):\n${escapeSlack(saved.failures.join('\n'))}`, listing.threadTs);
-        }
-        await store.update(listing.id, (current) => {
-          current.photos = photos;
-        });
-      }
+      const photos = listing.photos;
+      if (photos.length === 0) throw new Error('No photos available to draft.');
       const draft = await drafts.create(photos, listing.note);
       const updated = await store.update(listing.id, (current) => {
         if (current.status !== 'drafting') return; // closed meanwhile
@@ -880,7 +661,7 @@ export class App {
       if (updated.status !== 'review') return;
       await this.#say(
         draftMessage(draft, this.#options.publishMode, 'Draft', undefined, listingPlatforms(updated, this.#platforms)),
-        listing.threadTs,
+        listing.id,
       );
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
@@ -889,68 +670,11 @@ export class App {
         if (current.status === 'drafting') current.status = 'error';
       });
       if (updated.status !== 'error') return;
-      await this.#say(`Could not draft this: ${escapeSlack(reason)}\nReply "retry" to try again.`, listing.threadTs);
+      await this.#say(`Could not draft this: ${reason}\nReply "retry" to try again.`, listing.id);
     }
   }
 
   // ---- Cross-listing from a link ---------------------------------------------------------------
-
-  /** A link to a listing on one site: read it, then list it on the other enabled (or named) site(s). */
-  async #intakeLink(ts: string, userId: string, text: string, files: SlackFileRef[], request: LinkRequest): Promise<void> {
-    const { store } = this.#deps;
-    const { platform: source, url, platformItemId } = request.link;
-    if (request.otherLinks > 0) {
-      await store.advanceLastSeenTs(ts);
-      return this.#say('That message has more than one listing link. Post one link per message, and I will cross-list each.', ts);
-    }
-    const targets = request.targets?.length
-      ? request.targets.filter((platform) => platform !== source)
-      : otherPlatforms(source, this.#platforms);
-    if (targets.length === 0) {
-      await store.advanceLastSeenTs(ts);
-      return this.#say(
-        `No other platform is enabled to cross-list from ${PLATFORM_NAMES[source]} (enabled: ${formatPlatformList(this.#platforms)}).`,
-        ts,
-      );
-    }
-    const now = new Date().toISOString();
-    const importFrom: ImportState = { platform: source, url, platformItemId, status: 'queued', attempts: 0 };
-    if (request.review) importFrom.review = true;
-    const listing: Listing = {
-      id: `${now.slice(0, 10)}-${randomBytes(4).toString('hex')}`,
-      channel: this.#options.channelId,
-      threadTs: ts,
-      userId,
-      note: plainText(text.replace(/(<https?:\/\/[^>]+>)([,;])/gi, '$1 $2')),
-      files,
-      photos: [],
-      draft: null,
-      status: 'drafting',
-      mode: request.mode ?? this.#options.publishMode,
-      importFrom,
-      platforms: initPlatforms([source, ...targets], now),
-      delistedFrom: [],
-      saleKeys: [],
-      createdAt: now,
-      updatedAt: now,
-    };
-    const inserted = store.insertUnless(listing, ts, (known) => isOpen(known) && tracksItem(known, source, url, platformItemId));
-    await this.#inThread(ts, async () => void (await inserted));
-    const outcome = await inserted;
-    if (!outcome.inserted) {
-      if (!outcome.existing) return; // this message is already tracked (redelivered after a restart)
-      const title = outcome.existing.draft ? ` (*${escapeSlack(outcome.existing.draft.title)}*)` : '';
-      return this.#say(
-        `Already tracking this ${PLATFORM_NAMES[source]} item${title}, so I did not add it again. Reply in its thread instead.\n${platformLines(outcome.existing, this.#platforms)}`,
-        ts,
-      );
-    }
-    const targetNames = formatPlatformList(targets);
-    const how = request.review ? `then show it to you before cross-listing to ${targetNames}` : `then ${modePhrase(listing.mode)} on ${targetNames}`;
-    const extra = files.length > 0 ? ` Your ${files.length} attached photo${files.length === 1 ? '' : 's'} will be added after its photos.` : '';
-    await this.#say(`Reading your ${PLATFORM_NAMES[source]} listing, ${how}.${extra}`, ts);
-    await this.#import(listing.id);
-  }
 
   /** Reads the source listing in the browser queue, then saves it and cross-lists it. */
   async #import(listingId: string, extraPhotos: UploadedPhoto[] = []): Promise<void> {
@@ -984,7 +708,7 @@ export class App {
     }
     const listing = store.get(listingId);
     if (!listing) return;
-    if (cancelled) return this.#say('Cancelled. Nothing was cross-listed.', listing.threadTs);
+    if (cancelled) return this.#say('Cancelled. Nothing was cross-listed.', listing.id);
     if (!result) return;
     log(`import ${listing.importFrom?.platform} ${listingId}: ${result.status}${result.detail ? ` (${result.detail})` : ''}`);
     try {
@@ -995,10 +719,10 @@ export class App {
   }
 
   async #finishImport(listingId: string, result: ImportResult, extraPhotos: UploadedPhoto[] = []): Promise<void> {
-    const { store, slack, log } = this.#deps;
+    const { store, log } = this.#deps;
     const listing = store.get(listingId);
     if (!listing?.importFrom) return;
-    const say = (message: string) => this.#say(message, listing.threadTs);
+    const say = (message: string) => this.#say(message, listing.id);
     const source = listing.importFrom.platform;
     const targets = managedPlatforms(listing, this.#platforms);
     const sourceName = PLATFORM_NAMES[source];
@@ -1029,7 +753,7 @@ export class App {
       return this.#importFailed(listingId, { status: 'error', detail: 'No target platforms to cross-list to' });
     }
 
-    // Photos: the listing's own, then any attached to the Slack message, up to the largest target photo limit.
+    // Photos: the listing's own, then any extra uploaded photos, up to the largest target photo limit.
     const directory = path.join(this.#options.dataDir, 'photos', listing.id);
     await rm(directory, { recursive: true, force: true });
     const max = Math.max(...targets.map((platform) => getPlatform(platform).maxPhotos));
@@ -1058,19 +782,7 @@ export class App {
     const failures = [...imported.failures];
     let photos = imported.photos;
     const room = max - photos.length;
-    if (listing.files.length > 0) {
-      const files = listing.files.slice(0, Math.max(0, room));
-      if (files.length < listing.files.length) {
-        notes.push(
-          singleTarget
-            ? `Left out ${listing.files.length - files.length} attached photo(s): ${PLATFORM_NAMES[singleTarget]} takes at most ${max}.`
-            : `Left out ${listing.files.length - files.length} attached photo(s): target sites take at most ${max}.`,
-        );
-      }
-      const attached = await savePhotos(files, directory, (url) => slack.downloadImage(url), log, nextPhotoIndex(photos));
-      failures.push(...attached.failures);
-      photos = [...photos, ...attached.photos];
-    } else if (extraPhotos.length > 0) {
+    if (extraPhotos.length > 0) {
       const files = extraPhotos.slice(0, Math.max(0, room));
       if (files.length < extraPhotos.length) {
         notes.push(
@@ -1093,7 +805,7 @@ export class App {
     }
     if (failures.length > 0) notes.push(`Skipped ${failures.length} photo(s):\n${failures.join('\n')}`);
 
-    // Edits in the original message apply to the copy.
+    // Edits in the original import note apply to the copy.
     const request = parseLinkMessage(listing.note);
     let draft: Draft = result.draft;
     const problems: string[] = [];
@@ -1163,14 +875,14 @@ export class App {
     }
 
     const targetNames = formatPlatformList(targets);
-    const sourceLine = `${sourceName}: ${sourceStatus === 'published' ? 'live' : 'draft'} ${updated.platforms[source]?.url ?? ''}`; // draftMessage escapes it
+    const sourceLine = `${sourceName}: ${sourceStatus === 'published' ? 'live' : 'draft'} ${updated.platforms[source]?.url ?? ''}`;
     const footer = auto
       ? `${sourceLine}\n${capitalize(modePhrase(updated.mode))} on ${targetNames} now.`
       : `${sourceLine}\nReply "go" to ${modePhrase(updated.mode)} on ${targetNames}, or "go live" / "go draft". Edit first if you like (e.g. "price 40"). Edits apply to the ${targetNames} ${targets.length === 1 ? 'copy' : 'copies'}; "update ${source}" pushes them to ${sourceName} too.`;
     const head = [
       `Imported ${photos.length} photo${photos.length === 1 ? '' : 's'}.`,
-      ...notes.map(escapeSlack),
-      ...(problems.length > 0 ? [escapeSlack(problems.join('\n'))] : []),
+      ...notes,
+      ...(problems.length > 0 ? [problems.join('\n')] : []),
     ].join('\n');
     await say(`${head}\n\n${draftMessage(draft, updated.mode, `Imported from ${sourceName}`, footer, this.#platforms)}`);
     if (auto) await this.#publish(updated, updated.mode, false, targets);
@@ -1186,32 +898,21 @@ export class App {
     });
     if (updated.status !== 'error' || !updated.importFrom) return;
     const name = PLATFORM_NAMES[updated.importFrom.platform];
-    const detail = escapeSlack(result.detail ?? 'no reason given');
+    const detail = result.detail ?? 'no reason given';
     await this.#say(
       result.status === 'needs_human'
-        ? `<@${escapeSlack(updated.userId)}> Reading the ${name} listing needs you in Chrome (the tab is still open): ${detail}\nFinish there, then reply "retry". Nothing was cross-listed.`
+        ? `Reading the ${name} listing needs you in Chrome (the tab is still open): ${detail}\nFinish there, then reply "retry". Nothing was cross-listed.`
         : `Could not read the ${name} listing: ${detail}\nReply "retry" to try again, or "cancel". Nothing was cross-listed.`,
-      updated.threadTs,
+      updated.id,
     );
   }
 
   // ---- Commands --------------------------------------------------------------------------------
 
-  async #handleChannel(text: string): Promise<void> {
-    switch (parseChannelCommand(text)) {
-      case 'check_sales':
-        return this.#sales.checkNow();
-      case 'status':
-        return this.#say(statusMessage(this.#deps.store.all(), this.#deps.queue.size, undefined, this.#platforms));
-      case 'help':
-        return this.#say(channelHelp(this.#platforms));
-    }
-  }
-
-  async #handleThread(threadTs: string, text: string, files: SlackFileRef[] = [], forceAiEdit = false): Promise<void> {
-    const listing = this.#deps.store.findByThread(threadTs);
+  async #handleCommand(listingId: string, text: string): Promise<void> {
+    const listing = this.#deps.store.get(listingId);
     if (!listing) return;
-    const say = (message: string) => this.#say(message, threadTs);
+    const say = (message: string) => this.#say(message, listingId);
     const command = parseThreadCommand(text);
 
     switch (command.kind) {
@@ -1241,7 +942,7 @@ export class App {
         );
         return;
       case 'edit':
-        return this.#edit(listing, command, files, [], forceAiEdit);
+        return this.#edit(listing, command);
     }
   }
 
@@ -1273,16 +974,16 @@ export class App {
       }
       if (current.status === 'publishing') current.cancelRequested = true;
     });
-    await this.#say(reply, listing.threadTs);
+    await this.#say(reply, listing.id);
   }
 
   async #retry(listing: Listing): Promise<void> {
-    if (listing.status === 'drafting') return this.#say(listing.importFrom ? 'Still importing. One moment.' : 'Still drafting. One moment.', listing.threadTs);
-    if (listing.status === 'publishing') return this.#say('Already publishing.', listing.threadTs);
-    if (isUpdating(listing)) return this.#say('Already updating.', listing.threadTs);
+    if (listing.status === 'drafting') return this.#say(listing.importFrom ? 'Still importing. One moment.' : 'Still drafting. One moment.', listing.id);
+    if (listing.status === 'publishing') return this.#say('Already publishing.', listing.id);
+    if (isUpdating(listing)) return this.#say('Already updating.', listing.id);
     const tracked = listingPlatforms(listing, this.#platforms);
     if (tracked.some((platform) => listing.platforms[platform]?.delist)) {
-      await this.#say('Trying to delist again.', listing.threadTs);
+      await this.#say('Trying to delist again.', listing.id);
       this.#run('retry delist', () => this.#sales.retryDelists(listing.id));
       return;
     }
@@ -1301,7 +1002,7 @@ export class App {
         delete current.importFrom.detail;
       });
       if (!restarted) return;
-      await this.#say(`Reading the ${PLATFORM_NAMES[listing.importFrom.platform]} listing again...`, listing.threadTs);
+      await this.#say(`Reading the ${PLATFORM_NAMES[listing.importFrom.platform]} listing again...`, listing.id);
       this.#run('retry import', () => this.#import(listing.id));
       return;
     }
@@ -1309,12 +1010,12 @@ export class App {
       const updated = await this.#deps.store.update(listing.id, (current) => {
         current.status = 'drafting';
       });
-      await this.#say('Drafting again...', listing.threadTs);
+      await this.#say('Drafting again...', listing.id);
       this.#run('retry draft', () => this.#draft(updated));
       return;
     }
     if (tracked.every((platform) => listing.platforms[platform]!.attempts === 0 && !listing.platforms[platform]!.detail)) {
-      return this.#say('Nothing has been tried yet. Reply "go" to list it.', listing.threadTs);
+      return this.#say('Nothing has been tried yet. Reply "go" to list it.', listing.id);
     }
     const only = listing.importFrom ? managedPlatforms(listing, this.#platforms) : undefined;
     await this.#publish(listing, listing.mode, true, only);
@@ -1323,7 +1024,7 @@ export class App {
   /** The user published a draft by hand: start watching it for sales. */
   async #markLive(listing: Listing, command: Extract<ThreadCommand, { kind: 'live' }>): Promise<void> {
     const url = command.platform ? platformUrl(command.platform, command.url) : undefined;
-    if (command.url && !url) return this.#say('That link is not a supported marketplace listing.', listing.threadTs);
+    if (command.url && !url) return this.#say('That link is not a supported marketplace listing.', listing.id);
     let changed: Platform[] = [];
     const now = new Date().toISOString();
     const updated = await this.#deps.store.update(listing.id, (current) => {
@@ -1354,22 +1055,20 @@ export class App {
       }
       if (changed.length > 0) current.status = 'listed';
     });
-    if (changed.length === 0) return this.#say('Nothing to mark live here.', listing.threadTs);
-    await this.#say(`Watching ${formatPlatformList(changed)} for a sale.\n${platformLines(updated, this.#platforms)}`, listing.threadTs);
+    if (changed.length === 0) return this.#say('Nothing to mark live here.', listing.id);
+    await this.#say(`Watching ${formatPlatformList(changed)} for a sale.\n${platformLines(updated, this.#platforms)}`, listing.id);
   }
 
   async #edit(
     listing: Listing,
     command: Extract<ThreadCommand, { kind: 'edit' }>,
-    files: SlackFileRef[] = [],
     preAddedPhotos: string[] = [],
-    forceAiEdit = false,
   ): Promise<void> {
-    const say = (message: string) => this.#say(message, listing.threadTs);
+    const say = (message: string) => this.#say(message, listing.id);
     const hasEdits =
       Object.keys(command.edits).length > 0 || command.clear.length > 0 || command.errors.length > 0 || Boolean(command.prices);
     const explicit =
-      hasEdits || Boolean(command.photos) || Boolean(command.go) || Boolean(command.update) || files.length > 0 || preAddedPhotos.length > 0;
+      hasEdits || Boolean(command.photos) || Boolean(command.go) || Boolean(command.update) || preAddedPhotos.length > 0 || command.freeform !== '';
 
     if (listing.status === 'drafting') return say(listing.importFrom ? 'Still importing. One moment.' : 'Still drafting. One moment.');
     if (listing.status === 'publishing') return explicit ? say('Already publishing.') : undefined;
@@ -1380,30 +1079,6 @@ export class App {
 
     let currentListing = listing;
     let addedPhotos: string[] = [...preAddedPhotos];
-    if (files.length > 0) {
-      const directory = path.join(this.#options.dataDir, 'photos', listing.id);
-      const saved = await savePhotos(
-        files,
-        directory,
-        (url) => this.#deps.slack.downloadImage(url),
-        this.#deps.log,
-        nextPhotoIndex(listing.photos),
-      );
-      if (saved.failures.length > 0) {
-        await say(`Skipped ${saved.failures.length} photo(s):\n${escapeSlack(saved.failures.join('\n'))}`);
-      }
-      if (saved.photos.length === 0) {
-        return say(`No photo could be downloaded. ${escapeSlack(saved.failures[0] ?? '')}`.trim());
-      }
-      addedPhotos = saved.photos;
-      currentListing = await this.#deps.store.update(listing.id, (current) => {
-        current.files.push(...files);
-        current.photos.push(...saved.photos);
-      });
-      if (!currentListing.draft || currentListing.status === 'error') {
-        return say(`Added ${addedPhotos.length} photo${addedPhotos.length === 1 ? '' : 's'} (total ${currentListing.photos.length}). Reply "retry" to ${currentListing.importFrom ? 'import' : 'draft'}.`);
-      }
-    }
 
     if (!currentListing.draft || currentListing.status === 'error') {
       return say('There is no draft yet. Reply "retry" to try again.');
@@ -1414,9 +1089,7 @@ export class App {
     const unfinished = tracked.some((platform) =>
       ['pending', 'needs_human', 'error'].includes(currentListing.platforms[platform]!.status),
     );
-    // Plain chat under a finished Slack listing is ignored; AI edits there need photos or "update ...".
-    // Direct commands submitted from the Web UI explicitly opt in via `forceAiEdit`.
-    const wantsAiEdit = command.freeform !== '' && (unfinished || addedPhotos.length > 0 || Boolean(command.update) || forceAiEdit);
+    const wantsAiEdit = command.freeform !== '';
     const editing = hasEdits || wantsAiEdit;
     if (!editing && addedPhotos.length === 0 && !command.photos && !command.go && !command.update) return;
 
@@ -1429,14 +1102,12 @@ export class App {
       problems.push(...result.errors);
       if (result.errors.length === 0) {
         photosChanged = true;
-        const arrange = <T>(items: T[]): T[] => result.photos.map((index) => items[index]!);
-        const after = arrange(before);
+        const after = result.photos.map((index) => before[index]!);
         let saved = false;
         currentListing = await this.#deps.store.update(listing.id, (current) => {
           saved = current.status === 'review' || current.status === 'listed';
           const same = after.length === before.length && after.every((photo, index) => photo === before[index]);
           if (!saved || same) return;
-          if (current.files.length === before.length) current.files = arrange(current.files);
           current.photos = after;
           for (const platform of onSite) {
             const state = current.platforms[platform];
@@ -1497,7 +1168,7 @@ export class App {
 
     if (problems.length > 0) {
       const head = photoPrefix ? `${photoPrefix}\n` : '';
-      return say(`${head}${escapeSlack(problems.join('\n'))}\n\n${draftMessage(draft, this.#options.publishMode, 'Draft', footer, this.#platforms)}`);
+      return say(`${head}${problems.join('\n')}\n\n${draftMessage(draft, this.#options.publishMode, 'Draft', footer, this.#platforms)}`);
     }
     if (command.update && !wantsAiEdit) {
       if (photoPrefix) await say(photoPrefix);
@@ -1535,10 +1206,10 @@ export class App {
 
   async #publish(listing: Listing, mode: PublishMode, retry = false, only?: Platform[]): Promise<void> {
     const platforms = await this.#publisher.claim(listing.id, mode, retry, only);
-    if (platforms.length === 0) return this.#say(`Nothing left to publish.\n${platformLines(listing, this.#platforms)}`, listing.threadTs);
+    if (platforms.length === 0) return this.#say(`Nothing left to publish.\n${platformLines(listing, this.#platforms)}`, listing.id);
     const names = platforms.map((platform) => PLATFORM_NAMES[platform]).join(', then ');
     const verb = mode === 'live' ? 'Publishing live on' : 'Saving drafts on';
-    await this.#say(`${verb} ${names}. This takes a few minutes.`, listing.threadTs);
+    await this.#say(`${verb} ${names}. This takes a few minutes.`, listing.id);
     this.#run('publish', () => this.#publisher.publish(listing.id, platforms));
   }
 
@@ -1546,28 +1217,28 @@ export class App {
     const platforms = await this.#publisher.claimUpdate(listing.id, target, retryOnly);
     if (platforms.length === 0) {
       const where = target ? ` on ${PLATFORM_NAMES[target]}` : '';
-      return this.#say(`Nothing to update${where}.\n${platformLines(listing, this.#platforms)}`, listing.threadTs);
+      return this.#say(`Nothing to update${where}.\n${platformLines(listing, this.#platforms)}`, listing.id);
     }
     const names = platforms.map((platform) => PLATFORM_NAMES[platform]).join(', then ');
-    await this.#say(`Updating on ${names}. This takes a few minutes.`, listing.threadTs);
+    await this.#say(`Updating on ${names}. This takes a few minutes.`, listing.id);
     this.#run('update', () => this.#publisher.update(listing.id, platforms));
   }
 
   // ---- Plumbing --------------------------------------------------------------------------------
 
-  #recordUserMessage(text: string, threadTs?: string, listingId?: string): void {
+  #recordUserMessage(text: string, listingId?: string): void {
     try {
-      this.#deps.onUserMessage?.({ text, ...(threadTs ? { threadTs } : {}), ...(listingId ? { listingId } : {}) });
+      this.#deps.onUserMessage?.({ text, ...(listingId ? { listingId } : {}) });
     } catch {
       // Never let activity observers interfere with commands.
     }
   }
 
-  async #say(text: string, threadTs?: string): Promise<void> {
+  async #say(text: string, listingId?: string): Promise<void> {
     try {
-      await this.#deps.slack.postMessage(this.#options.channelId, text, threadTs);
+      await this.#deps.post(text, listingId);
     } catch (error) {
-      this.#deps.log(`Slack post failed: ${error instanceof Error ? error.message : String(error)}`);
+      this.#deps.log(`Activity post failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
@@ -1578,23 +1249,16 @@ export class App {
     this.#background.add(promise);
   }
 
-  /** Handles one message at a time per thread, in order. */
-  #inThread(threadTs: string, work: () => Promise<void>): Promise<void> {
-    const previous = this.#threads.get(threadTs) ?? Promise.resolve();
+  /** Handles one command at a time per listing, in order. */
+  #inListing(listingId: string, work: () => Promise<void>): Promise<void> {
+    const previous = this.#locks.get(listingId) ?? Promise.resolve();
     const current = previous.then(work, work);
-    this.#threads.set(threadTs, current);
+    this.#locks.set(listingId, current);
     const forget = () => {
-      if (this.#threads.get(threadTs) === current) this.#threads.delete(threadTs);
+      if (this.#locks.get(listingId) === current) this.#locks.delete(listingId);
     };
     current.then(forget, forget);
     return current;
-  }
-
-  #firstTime(key: string): boolean {
-    if (this.#seen.has(key)) return false;
-    this.#seen.add(key);
-    if (this.#seen.size > MAX_REMEMBERED_EVENTS) this.#seen.delete(this.#seen.values().next().value!);
-    return true;
   }
 }
 
@@ -1627,20 +1291,4 @@ function isUpdating(listing: Listing): boolean {
   return listingPlatforms(listing).some(
     (platform) => listing.platforms[platform]?.update?.status === 'queued' || listing.platforms[platform]?.update?.status === 'updating',
   );
-}
-
-function isTs(value: unknown): value is string {
-  return typeof value === 'string' && /^\d+\.\d+$/.test(value);
-}
-
-function imageFiles(value: unknown): SlackFileRef[] {
-  if (!Array.isArray(value)) return [];
-  const files: SlackFileRef[] = [];
-  for (const file of value as Record<string, unknown>[]) {
-    const url = file?.['url_private_download'] ?? file?.['url_private'];
-    const mimetype = String(file?.['mimetype'] ?? '');
-    if (!mimetype.startsWith('image/') || typeof url !== 'string') continue;
-    files.push({ name: String(file['name'] ?? 'photo'), url });
-  }
-  return files;
 }

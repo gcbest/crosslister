@@ -74,14 +74,13 @@ export function listingLink(value: string): ListingLink | undefined {
 }
 
 /**
- * Every distinct supported marketplace item link in a message, in order. Takes Slack markup
- * (`<https://...>`, `<https://...|label>`) or plain text.
+ * Every distinct supported marketplace item link in a message, in order.
  */
 export function findListingLinks(text: string): ListingLink[] {
   const found: ListingLink[] = [];
-  for (const match of text.matchAll(/<(https?:\/\/[^|>\s]+)(?:\|[^>]*)?>|\b(https?:\/\/[^\s<>"'|]+)/gi)) {
-    const candidate = match[1] ?? match[2]!;
-    const link = listingLink(candidate.replace(/&amp;/g, '&').replace(/[)\].,!?;:'"]+$/, ''));
+  for (const match of text.matchAll(/\b(https?:\/\/[^\s<>"'|]+)/gi)) {
+    const candidate = match[1]!;
+    const link = listingLink(candidate.replace(/[)\].,!?;:'"]+$/, ''));
     if (link && !found.some((known) => known.platform === link.platform && known.platformItemId === link.platformItemId)) {
       found.push(link);
     }

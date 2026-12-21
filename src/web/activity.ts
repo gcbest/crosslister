@@ -1,10 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
-import type { SlackClient } from '../app.ts';
 import { JobQueue } from '../queue.ts';
-import type { DownloadedImage } from '../slack-api.ts';
-import type { ListingStore } from '../store.ts';
 import type { Logger } from '../types.ts';
 
 export interface ActivityEntry {
@@ -12,32 +9,18 @@ export interface ActivityEntry {
   at: string;
   role: 'user' | 'bot';
   listingId?: string;
-  threadTs?: string;
   text: string;
 }
 
 const MAX_ACTIVITY_ENTRIES = 300;
 
-/** Turns Slack-escaped bot replies into clean plain text for the Web UI. */
-export function unescapeSlackText(text: string): string {
-  return text
-    .replace(/<(https?:\/\/[^|>\s]+)(?:\|[^>]*)?>/g, '$1')
-    .replace(/<@[^>]+>\s*/g, '')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&')
-    .trim();
-}
-
 export interface ActivityLogOptions {
   file?: string;
-  resolveListingId?: (threadTs: string) => string | undefined;
   log?: Logger;
 }
 
 export class ActivityLog {
   readonly #file: string | undefined;
-  readonly #resolveListingId: ((threadTs: string) => string | undefined) | undefined;
   readonly #log: Logger;
   readonly #writes = new JobQueue();
   readonly #listeners = new Set<(entry: ActivityEntry) => void>();
@@ -45,7 +28,6 @@ export class ActivityLog {
 
   constructor(options: ActivityLogOptions = {}) {
     this.#file = options.file;
-    this.#resolveListingId = options.resolveListingId;
     this.#log = options.log ?? (() => {});
   }
 
@@ -66,6 +48,13 @@ export class ActivityLog {
             typeof entry['text'] === 'string'
           );
         })
+        .map((entry) => ({
+          id: entry.id,
+          at: entry.at,
+          role: entry.role,
+          ...(typeof entry.listingId === 'string' ? { listingId: entry.listingId } : {}),
+          text: entry.text,
+        }))
         .slice(-MAX_ACTIVITY_ENTRIES);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
@@ -78,10 +67,8 @@ export class ActivityLog {
     return this.#entries.map((entry) => ({ ...entry }));
   }
 
-  forListing(listingId: string, threadTs?: string): ActivityEntry[] {
-    return this.#entries
-      .filter((entry) => entry.listingId === listingId || (threadTs !== undefined && entry.threadTs === threadTs))
-      .map((entry) => ({ ...entry }));
+  forListing(listingId: string): ActivityEntry[] {
+    return this.#entries.filter((entry) => entry.listingId === listingId).map((entry) => ({ ...entry }));
   }
 
   subscribe(listener: (entry: ActivityEntry) => void): () => void {
@@ -91,16 +78,13 @@ export class ActivityLog {
     };
   }
 
-  record(input: { role: 'user' | 'bot'; text: string; threadTs?: string; listingId?: string }): ActivityEntry {
-    const text = input.role === 'bot' ? unescapeSlackText(input.text) : input.text.trim();
-    const listingId = input.listingId ?? (input.threadTs ? this.#resolveListingId?.(input.threadTs) : undefined);
+  record(input: { role: 'user' | 'bot'; text: string; listingId?: string }): ActivityEntry {
     const entry: ActivityEntry = {
       id: `${Date.now()}-${randomBytes(4).toString('hex')}`,
       at: new Date().toISOString(),
       role: input.role,
-      ...(listingId ? { listingId } : {}),
-      ...(input.threadTs ? { threadTs: input.threadTs } : {}),
-      text,
+      ...(input.listingId ? { listingId: input.listingId } : {}),
+      text: input.text.trim(),
     };
     this.#entries.push(entry);
     if (this.#entries.length > MAX_ACTIVITY_ENTRIES) {
@@ -145,37 +129,4 @@ export class ActivityLog {
       }
     });
   }
-}
-
-/**
- * Wraps an optional SlackClient so all bot messages flow to the Web UI activity log (and SSE),
- * while forwarding real Slack threads and global channel alerts to Slack when Slack is enabled.
- */
-export function createMessageBridge(options: {
-  slack?: SlackClient;
-  activity: ActivityLog;
-  store: ListingStore;
-}): SlackClient {
-  const { slack, activity, store } = options;
-  const bridge: SlackClient = {
-    async postMessage(channel: string, text: string, threadTs?: string): Promise<void> {
-      const listingId = threadTs ? store.findByThread(threadTs)?.id : undefined;
-      activity.record({ role: 'bot', text, ...(threadTs ? { threadTs } : {}), ...(listingId ? { listingId } : {}) });
-      if (!slack) return;
-      // Web-created threads use `web-...` IDs that do not exist in Slack.
-      if (threadTs && !/^\d+\.\d+$/.test(threadTs)) return;
-      await slack.postMessage(channel, text, threadTs);
-    },
-    async downloadImage(url: string): Promise<DownloadedImage> {
-      if (!slack) throw new Error('Slack is not configured');
-      return slack.downloadImage(url);
-    },
-  };
-  if (slack?.conversationsHistory) {
-    bridge.conversationsHistory = (channel, oldest, limit) => slack.conversationsHistory!(channel, oldest, limit);
-  }
-  if (slack?.conversationsReplies) {
-    bridge.conversationsReplies = (channel, threadTs, oldest, limit) => slack.conversationsReplies!(channel, threadTs, oldest, limit);
-  }
-  return bridge;
 }

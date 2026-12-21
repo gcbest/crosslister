@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { statusMessage } from '../src/messages.ts';
 import { JobQueue } from '../src/queue.ts';
 import { SalesMonitor } from '../src/sales.ts';
 import type { DelistState, Listing, Platform, SoldItem } from '../src/types.ts';
@@ -14,7 +15,7 @@ function sells(h: Harness, on: Platform, ...items: SoldItem[]) {
 }
 const delists = (h: Harness) => h.browser.calls.filter((call) => call.startsWith('delist'));
 const untitledIds = (id: string, title: string): Listing =>
-  makeListing({ id, threadTs: id, draft: { ...DRAFT, title }, platforms: { ebay: platform('published'), mercari: platform('published') } });
+  makeListing({ id, draft: { ...DRAFT, title }, platforms: { ebay: platform('published'), mercari: platform('published') } });
 
 test('sold on eBay takes it off Mercari, once', async (t) => {
   const h = await harness(t, {}, [makeListing()]);
@@ -28,9 +29,9 @@ test('sold on eBay takes it off Mercari, once', async (t) => {
   assert.equal(listing.platforms.ebay!.status, 'sold');
   assert.equal(listing.platforms.mercari!.status, 'delisted');
   assert.ok(listing.platforms.mercari!.delistedAt);
-  assert.ok(h.slack.posts.every((post) => post.threadTs === '100.1'));
-  assert.equal(h.slack.said(/sold on eBay/), 1);
-  assert.equal(h.slack.said(/delisted on Mercari/), 1);
+  assert.ok(h.posts.items.every((post) => post.listingId === 'one'));
+  assert.equal(h.posts.said(/sold on eBay/), 1);
+  assert.equal(h.posts.said(/delisted on Mercari/), 1);
 
   const calls = h.browser.calls.length;
   await h.app.tick();
@@ -54,15 +55,15 @@ test('only platforms with live listings are polled', async (t) => {
   const none = await harness(t, {}, [makeListing({ platforms: { ebay: platform('draft'), mercari: platform('pending') } })]);
   await none.app.tick();
   assert.deepEqual(none.browser.calls, []);
-  await none.channel('check sales');
-  assert.equal(none.slack.said(/No live listings/), 1);
+  await none.checkSales();
+  assert.equal(none.posts.said(/No live listings/), 1);
 });
 
 test('check sales runs now and reports', async (t) => {
   const h = await harness(t, {}, [makeListing()]);
-  await h.channel('check sales');
+  await h.checkSales();
   assert.deepEqual(h.browser.calls, ['sales ebay', 'sales mercari']);
-  assert.match(h.slack.posts.at(-1)!.text, /eBay: 0 recent sale/);
+  assert.match(h.posts.items.at(-1)!.text, /eBay: 0 recent sale/);
 });
 
 test('overlapping checks are skipped', async (t) => {
@@ -70,16 +71,16 @@ test('overlapping checks are skipped', async (t) => {
   await Promise.all([h.app.tick(), h.app.tick()]);
   assert.deepEqual(h.browser.calls, ['sales ebay', 'sales mercari']);
   const first = h.app.tick();
-  await h.channel('check sales');
+  await h.checkSales();
   await first;
-  assert.equal(h.slack.said(/already queued or running/), 1);
+  assert.equal(h.posts.said(/already queued or running/), 1);
 });
 
 test('browser work never overlaps, even with publishing', async (t) => {
-  const unlisted = makeListing({ id: 'two', threadTs: '2', status: 'review', platforms: { ebay: platform('pending'), mercari: platform('pending') } });
+  const unlisted = makeListing({ id: 'two', status: 'review', platforms: { ebay: platform('pending'), mercari: platform('pending') } });
   const h = await harness(t, {}, [makeListing(), unlisted]);
   sells(h, 'ebay', EBAY_SALE);
-  h.send({ text: 'go', thread_ts: '2' });
+  void h.app.runListingCommand('two', 'go');
   await Promise.all([h.app.tick(), h.app.idle()]);
   await h.app.idle();
   assert.equal(h.browser.maxConcurrent, 1);
@@ -93,49 +94,48 @@ test('a confident title match is enough when there are no IDs', async (t) => {
   assert.deepEqual(delists(h), ['delist mercari a']);
 });
 
-test('an unsure match asks once, in the thread, and delists nothing', async (t) => {
+test('an unsure match asks once, on the listing, and delists nothing', async (t) => {
   const h = await harness(t, {}, [untitledIds('a', DRAFT.title)]);
   sells(h, 'ebay', { title: 'Patagonia Better Sweater Fleece Vest Mens Navy' });
   await h.app.tick();
   await h.app.tick();
   assert.deepEqual(delists(h), []);
-  assert.equal(h.slack.posts.length, 1);
-  assert.equal(h.slack.posts[0]!.threadTs, 'a');
-  assert.match(h.slack.posts[0]!.text, /Reply "sold ebay"/);
-  await h.reply('sold ebay', 'a');
+  assert.equal(h.posts.items.length, 1);
+  assert.equal(h.posts.items[0]!.listingId, 'a');
+  assert.match(h.posts.items[0]!.text, /Reply "sold ebay"/);
+  await h.command('sold ebay', 'a');
   assert.deepEqual(delists(h), ['delist mercari a']);
 });
 
-test('twins are asked about in the channel', async (t) => {
+test('twins are asked about globally', async (t) => {
   const h = await harness(t, {}, [untitledIds('a', DRAFT.title), untitledIds('b', DRAFT.title)]);
   sells(h, 'ebay', { title: DRAFT.title });
   await h.app.tick();
   await h.app.tick();
   assert.deepEqual(delists(h), []);
-  assert.equal(h.slack.posts.length, 1);
-  assert.equal(h.slack.posts[0]!.threadTs, undefined);
+  assert.equal(h.posts.items.length, 1);
+  assert.equal(h.posts.items[0]!.listingId, undefined);
 });
 
 test('an alert that could not be posted is tried again', async (t) => {
   const h = await harness(t, {}, [untitledIds('a', DRAFT.title), untitledIds('b', DRAFT.title)]);
   sells(h, 'ebay', { title: DRAFT.title });
-  h.slack.failPosts = true;
+  h.posts.failPosts = true;
   await h.app.tick(); // logged, not thrown
-  h.slack.failPosts = false;
+  h.posts.failPosts = false;
   await h.app.tick();
-  assert.equal(h.slack.posts.length, 1);
+  assert.equal(h.posts.items.length, 1);
   await h.app.tick();
-  assert.equal(h.slack.posts.length, 1, 'once posted, said once');
+  assert.equal(h.posts.items.length, 1, 'once posted, said once');
 });
 
-test('a failed Slack alert does not stop the rest of the check, the other site, or delists', async (t) => {
+test('a failed alert does not stop the rest of the check, the other site, or delists', async (t) => {
   // eBay: an ambiguous sale (alert) then a sure one; Mercari: a sure sale on another listing.
   const twinA = untitledIds('a', 'Vintage Pyrex Mixing Bowl Set');
   const twinB = untitledIds('b', 'Vintage Pyrex Mixing Bowl Set');
-  const ebaySold = makeListing({ id: 'c', threadTs: 'c', platforms: { ebay: platform('published', { platformItemId: '333333333333' }), mercari: platform('published') } });
+  const ebaySold = makeListing({ id: 'c', platforms: { ebay: platform('published', { platformItemId: '333333333333' }), mercari: platform('published') } });
   const mercariSold = makeListing({
     id: 'd',
-    threadTs: 'd',
     draft: { ...DRAFT, title: 'Nintendo Switch OLED Console White' },
     platforms: { ebay: platform('published'), mercari: platform('published', { platformItemId: 'm44444444444' }) },
   });
@@ -144,20 +144,20 @@ test('a failed Slack alert does not stop the rest of the check, the other site, 
     on === 'ebay'
       ? { status: 'ok', items: [{ title: 'Vintage Pyrex Mixing Bowl Set' }, { title: 'whatever', platformItemId: '333333333333' }] }
       : { status: 'ok', items: [{ title: 'Nintendo Switch OLED Console White', platformItemId: 'm44444444444' }] };
-  h.slack.failPosts = true;
+  h.posts.failPosts = true;
   await h.app.tick();
   assert.equal(h.listing('c').soldOn, 'ebay');
   assert.equal(h.listing('d').soldOn, 'mercari');
   assert.deepEqual(delists(h).sort(), ['delist ebay d', 'delist mercari c']);
-  h.slack.failPosts = false;
+  h.posts.failPosts = false;
   await h.app.tick();
-  assert.equal(h.slack.said(/can't tell which listing/), 1, 'the lost alert is posted next time');
+  assert.equal(h.posts.said(/can't tell which listing/), 1, 'the lost alert is posted next time');
 });
 
-test('a Slack outage does not stop a delist', async (t) => {
+test('a post outage does not stop a delist', async (t) => {
   const h = await harness(t, {}, [makeListing()]);
   sells(h, 'ebay', EBAY_SALE);
-  h.slack.failPosts = true;
+  h.posts.failPosts = true;
   await h.app.tick().catch(() => {});
   assert.equal(h.listing().platforms.mercari!.status, 'delisted');
 });
@@ -167,13 +167,13 @@ test('NEEDS_HUMAN during a check is reported once and changes nothing', async (t
   h.browser.onSales = (on) => (on === 'ebay' ? { status: 'needs_human', items: [], detail: 'login page' } : { status: 'ok', items: [] });
   await h.app.tick();
   await h.app.tick();
-  assert.equal(h.slack.said(/eBay sale check needs you[\s\S]*login page/), 1);
+  assert.equal(h.posts.said(/eBay sale check needs you[\s\S]*login page/), 1);
   assert.equal(h.listing().status, 'listed');
   h.browser.onSales = () => ({ status: 'ok', items: [] });
   await h.app.tick();
   h.browser.onSales = () => ({ status: 'needs_human', items: [], detail: 'login page' });
   await h.app.tick();
-  assert.equal(h.slack.said(/eBay sale check needs you/), 2, 'a new outage is reported again');
+  assert.equal(h.posts.said(/eBay sale check needs you/), 2, 'a new outage is reported again');
 });
 
 test('NEEDS_HUMAN during a delist is not marked delisted and waits for retry', async (t) => {
@@ -184,13 +184,12 @@ test('NEEDS_HUMAN during a delist is not marked delisted and waits for retry', a
   assert.equal(h.listing().status, 'sold');
   assert.equal(h.listing().platforms.mercari!.status, 'published');
   assert.deepEqual(h.listing().delistedFrom, []);
-  assert.equal(h.slack.said(/<@U_SELLER> Mercari is NOT delisted yet[\s\S]*2FA/), 1);
+  assert.equal(h.posts.said(/Mercari is NOT delisted yet[\s\S]*2FA/), 1);
   await h.app.tick();
   assert.equal(delists(h).length, 1, 'the poller leaves it to the human');
-  await h.channel('status');
-  assert.match(h.slack.posts.at(-1)!.text, /still to delist/);
+  assert.match(statusMessage(h.store.all(), 0), /still to delist/);
   h.browser.onDelist = () => ({ status: 'already_gone' });
-  await h.reply('retry');
+  await h.command('retry');
   assert.equal(h.listing().platforms.mercari!.status, 'delisted');
   assert.equal(h.listing().platforms.mercari!.delist, undefined);
 });
@@ -202,7 +201,7 @@ test('a failed delist is retried by the poller, up to a limit', async (t) => {
   for (let i = 0; i < 6; i += 1) await h.app.tick();
   assert.equal(delists(h).length, 3);
   h.browser.onDelist = () => ({ status: 'delisted' });
-  await h.reply('retry');
+  await h.command('retry');
   assert.deepEqual(h.listing().delistedFrom, ['mercari']);
 });
 
@@ -214,37 +213,37 @@ test('dry run reports a detected sale once and delists nothing', async (t) => {
   assert.deepEqual(delists(h), []);
   assert.equal(h.listing().status, 'listed');
   assert.equal(h.listing().platforms.mercari!.status, 'published');
-  assert.deepEqual(h.slack.posts.map((post) => post.text.match(/Would delist it on .*\./)?.[0]), ['Would delist it on Mercari.']);
+  assert.deepEqual(h.posts.items.map((post) => post.text.match(/Would delist it on .*\./)?.[0]), ['Would delist it on Mercari.']);
 });
 
-test('dry run does not hold back sold, delist or retry in a thread', async (t) => {
+test('dry run does not hold back manual sold, delist or retry commands', async (t) => {
   const expected = { 'sold ebay': ['mercari'], 'sold mercari': ['ebay'], sold: ['ebay', 'mercari'], delist: ['ebay', 'mercari'] };
   for (const [command, targets] of Object.entries(expected)) {
     const h = await harness(t, { dryRun: true }, [makeListing()]);
-    await h.reply(command);
+    await h.command(command);
     assert.deepEqual(delists(h), targets.map((target) => `delist ${target} one`), command);
     assert.equal(h.listing().status, command === 'delist' ? 'delisted' : 'sold');
-    assert.equal(h.slack.said(/Dry run/), 0);
+    assert.equal(h.posts.said(/Dry run/), 0);
   }
 
   const failing = await harness(t, { dryRun: true }, [makeListing()]);
   failing.browser.onDelist = () => ({ status: 'error', detail: 'page broke' });
-  await failing.reply('sold ebay');
+  await failing.command('sold ebay');
   assert.equal(delists(failing).length, 1);
   await failing.app.tick();
   assert.equal(delists(failing).length, 1, 'no automatic retry in a dry run');
   failing.browser.onDelist = () => ({ status: 'delisted' });
-  await failing.reply('retry');
+  await failing.command('retry');
   assert.equal(failing.listing().platforms.mercari!.status, 'delisted');
 });
 
 test('dry run holds back a delist that follows from an update finding a sale, until asked', async (t) => {
   const h = await harness(t, { dryRun: true }, [makeListing()]);
   h.browser.onUpdate = () => ({ status: 'sold' });
-  await h.reply('update ebay');
+  await h.command('update ebay');
   assert.deepEqual(delists(h), []);
-  assert.equal(h.slack.said(/Dry run: Would delist it on Mercari/), 1);
-  await h.reply('sold ebay');
+  assert.equal(h.posts.said(/Dry run: Would delist it on Mercari/), 1);
+  await h.command('sold ebay');
   assert.deepEqual(delists(h), ['delist mercari one']);
 });
 
@@ -256,13 +255,13 @@ test('an item with a buyer on both sites is flagged, not delisted', async (t) =>
   assert.equal(h.listing().soldOn, 'ebay');
   assert.equal(h.listing().platforms.mercari!.status, 'sold');
   assert.equal(h.listing().platforms.mercari!.delist, undefined);
-  assert.equal(h.slack.said(/sold on BOTH sites/), 1);
+  assert.equal(h.posts.said(/sold on BOTH sites/), 1);
 
   const both = await harness(t, {}, [makeListing()]);
   both.browser.onSales = (on) => ({ status: 'ok', items: on === 'ebay' ? [EBAY_SALE] : [MERCARI_SALE] });
   both.browser.onDelist = () => ({ status: 'error' });
   await both.app.tick();
-  assert.equal(both.slack.said(/sold on BOTH sites/), 1);
+  assert.equal(both.posts.said(/sold on BOTH sites/), 1);
   assert.equal(both.listing().platforms.mercari!.status, 'sold');
 });
 
@@ -270,8 +269,8 @@ test('a platform already sold or delisted is never delisted again', async (t) =>
   const h = await harness(t, {}, [makeListing({ platforms: { ebay: platform('published', { platformItemId: '111111111111' }), mercari: platform('delisted') } })]);
   sells(h, 'ebay', EBAY_SALE);
   await h.app.tick();
-  await h.reply('sold ebay');
-  await h.reply('delist');
+  await h.command('sold ebay');
+  await h.command('delist');
   assert.deepEqual(delists(h), []);
   assert.equal(h.listing().status, 'sold');
 });
@@ -279,10 +278,10 @@ test('a platform already sold or delisted is never delisted again', async (t) =>
 test('sold ebay / sold mercari delist the other side', async (t) => {
   for (const [command, target] of [['sold ebay', 'mercari'], ['sold mercari', 'ebay']] as const) {
     const h = await harness(t, {}, [makeListing()]);
-    await h.reply(command);
+    await h.command(command);
     assert.deepEqual(delists(h), [`delist ${target} one`]);
     assert.equal(h.listing().status, 'sold');
-    await h.reply(command);
+    await h.command(command);
     assert.equal(delists(h).length, 1);
   }
 });
@@ -290,7 +289,7 @@ test('sold ebay / sold mercari delist the other side', async (t) => {
 test('sold and delist without a platform take it off both', async (t) => {
   for (const [command, status] of [['sold', 'sold'], ['delist', 'delisted']] as const) {
     const h = await harness(t, {}, [makeListing()]);
-    await h.reply(command);
+    await h.command(command);
     assert.deepEqual(delists(h), ['delist ebay one', 'delist mercari one']);
     assert.equal(h.listing().status, status);
     assert.deepEqual(h.listing().delistedFrom, ['ebay', 'mercari']);
@@ -299,20 +298,19 @@ test('sold and delist without a platform take it off both', async (t) => {
 
 test('two sold commands in a row delist once', async (t) => {
   const h = await harness(t, {}, [makeListing()]);
-  h.send({ text: 'sold ebay', thread_ts: '100.1' });
-  h.send({ text: 'sold ebay', thread_ts: '100.1' });
+  await Promise.all([h.app.runListingCommand('one', 'sold ebay'), h.app.runListingCommand('one', 'sold ebay')]);
   await h.app.idle();
   assert.equal(delists(h).length, 1);
 });
 
 test('drafts on the other side are removed too, and unconfirmed ones are pointed out', async (t) => {
   const draft = await harness(t, {}, [makeListing({ platforms: { ebay: platform('published'), mercari: platform('draft') } })]);
-  await draft.reply('sold ebay');
+  await draft.command('sold ebay');
   assert.deepEqual(delists(draft), ['delist mercari one']);
   const unsure = await harness(t, {}, [makeListing({ platforms: { ebay: platform('published'), mercari: platform('needs_human') } })]);
-  await unsure.reply('sold ebay');
+  await unsure.command('sold ebay');
   assert.deepEqual(delists(unsure), []);
-  assert.equal(unsure.slack.said(/never confirmed the Mercari listing/), 1);
+  assert.equal(unsure.posts.said(/never confirmed the Mercari listing/), 1);
 });
 
 test('selling while the other platform is still being published ends in a delist', async (t) => {
@@ -322,7 +320,7 @@ test('selling while the other platform is still being published ends in a delist
   let publish = () => {};
   h.browser.onPublish = () => new Promise((resolve) => { publish = () => resolve({ status: 'published' }); });
   const check = h.app.tick(); // its browser job is queued first; its result lands during the publish
-  h.send({ text: 'go live', thread_ts: '100.1' });
+  void h.app.runListingCommand('one', 'go live');
   while (h.listing().status !== 'sold' || !h.browser.calls.includes('publish mercari live')) {
     await new Promise((resolve) => setTimeout(resolve, 2));
     if (h.listing().platforms.mercari!.status === 'pending' && h.listing().status === 'sold') break;
@@ -392,7 +390,7 @@ test('a delist a restart left pending is finished on start-up', async (t) => {
   await h.app.idle();
   assert.deepEqual(delists(h), ['delist mercari one']);
   assert.equal(h.listing().platforms.mercari!.status, 'delisted');
-  assert.equal(h.slack.said(/is delisted on Mercari/), 1);
+  assert.equal(h.posts.said(/is delisted on Mercari/), 1);
 
   const waiting = await harness(t, { saleCheckIntervalMinutes: 0 }, [owing({ status: 'needs_human', attempts: 1 })]);
   await waiting.app.recover();
@@ -407,7 +405,7 @@ test('in a dry run, start-up finishes only the delists the user asked for', asyn
   await new Promise((resolve) => setTimeout(resolve, 50));
   await automatic.app.idle();
   assert.deepEqual(delists(automatic), []);
-  assert.equal(automatic.slack.posts.length, 0, 'and no dry-run chatter every few minutes');
+  assert.equal(automatic.posts.items.length, 0, 'and no dry-run chatter every few minutes');
 
   const asked = await harness(t, { dryRun: true }, [owing({ status: 'pending', attempts: 0, manual: true })]);
   asked.app.start();
@@ -418,11 +416,11 @@ test('in a dry run, start-up finishes only the delists the user asked for', asyn
 test('a dry run counts a detected sale as new only once', async (t) => {
   const h = await harness(t, { dryRun: true }, [makeListing()]);
   sells(h, 'ebay', EBAY_SALE);
-  await h.channel('check sales');
-  assert.match(h.slack.posts.at(-1)!.text, /eBay: 1 recent sale\(s\), 1 new/);
-  await h.channel('check sales');
-  assert.match(h.slack.posts.at(-1)!.text, /eBay: 1 recent sale\(s\), 0 new/);
-  assert.equal(h.slack.said(/Dry run: .*sold on eBay/), 1);
+  await h.checkSales();
+  assert.match(h.posts.items.at(-1)!.text, /eBay: 1 recent sale\(s\), 1 new/);
+  await h.checkSales();
+  assert.match(h.posts.items.at(-1)!.text, /eBay: 1 recent sale\(s\), 0 new/);
+  assert.equal(h.posts.said(/Dry run: .*sold on eBay/), 1);
 });
 
 test('a dry-run "would delist" note is said once per listing and site', async (t) => {

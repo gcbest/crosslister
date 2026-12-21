@@ -4,9 +4,9 @@ import path from 'node:path';
 import type { TestContext } from 'node:test';
 import { App } from '../src/app.ts';
 import type { AppOptions } from '../src/app.ts';
+import type { UploadedPhoto } from '../src/photos.ts';
 import { JobQueue } from '../src/queue.ts';
-import type { DownloadedImage } from '../src/slack-api.ts';
-import { itemIdFromUrl } from '../src/urls.ts';
+import type { DownloadedImage } from '../src/remote-images.ts';
 import { ListingStore } from '../src/store.ts';
 import type {
   BrowserAgent,
@@ -23,10 +23,7 @@ import type {
   SalesResult,
   UpdateResult,
 } from '../src/types.ts';
-
-export const CHANNEL = 'C0123456789';
-export const USER = 'U_SELLER';
-export const BOT = 'U_BOT';
+import { itemIdFromUrl } from '../src/urls.ts';
 
 export const DRAFT: Draft = {
   title: 'Patagonia Better Sweater Fleece Jacket Mens Navy',
@@ -52,11 +49,7 @@ export function platform(status: PlatformState['status'], extra: Partial<Platfor
 export function makeListing(extra: Partial<Listing> = {}): Listing {
   return {
     id: 'one',
-    channel: CHANNEL,
-    threadTs: '100.1',
-    userId: USER,
     note: '',
-    files: [],
     photos: [],
     draft: { ...DRAFT },
     status: 'listed',
@@ -73,38 +66,17 @@ export function makeListing(extra: Partial<Listing> = {}): Listing {
   };
 }
 
-export class FakeSlack {
-  posts: { text: string; threadTs?: string }[] = [];
-  downloads: string[] = [];
-  failDownloads = new Set<string>();
+export class FakePosts {
+  items: { text: string; listingId?: string }[] = [];
   failPosts = false;
-  /** Top-level messages in the channel, and replies by thread. */
-  history: Record<string, unknown>[] = [];
-  replies: Record<string, Record<string, unknown>[]> = {};
-  fetches: string[] = [];
-  onFetch: () => void | Promise<void> = () => {};
 
-  async conversationsHistory(_channel: string, oldest?: string, limit?: number): Promise<Record<string, unknown>[]> {
-    this.fetches.push(`history ${oldest ?? '-'} ${limit ?? '-'}`);
-    await this.onFetch();
-    return limit === undefined ? [...this.history] : this.history.slice(-limit);
+  async post(text: string, listingId?: string): Promise<void> {
+    if (this.failPosts) throw new Error('post failed');
+    this.items.push({ text, ...(listingId ? { listingId } : {}) });
   }
-  async conversationsReplies(_channel: string, threadTs: string, oldest?: string): Promise<Record<string, unknown>[]> {
-    this.fetches.push(`replies ${threadTs} ${oldest ?? '-'}`);
-    await this.onFetch();
-    return [...(this.replies[threadTs] ?? [])];
-  }
-  async postMessage(_channel: string, text: string, threadTs?: string): Promise<void> {
-    if (this.failPosts) throw new Error('slack down');
-    this.posts.push({ text, threadTs });
-  }
-  async downloadImage(url: string): Promise<DownloadedImage> {
-    this.downloads.push(url);
-    if (this.failDownloads.has(url)) throw new Error('download failed');
-    return { data: Buffer.from('img'), contentType: 'image/jpeg' };
-  }
+
   said(pattern: RegExp): number {
-    return this.posts.filter((post) => pattern.test(post.text)).length;
+    return this.items.filter((entry) => pattern.test(entry.text)).length;
   }
 }
 
@@ -211,46 +183,53 @@ export class FakeImages {
 
 export interface Harness {
   app: App;
-  slack: FakeSlack;
+  posts: FakePosts;
   drafts: FakeDrafts;
   browser: FakeBrowser;
   images: FakeImages;
   store: ListingStore;
   dataDir: string;
-  /** Sends a thread reply (optionally with files) and waits for everything it causes. */
-  reply(text: string, threadTs?: string, files?: Record<string, unknown>[]): Promise<void>;
-  send(event: Record<string, unknown>, eventId?: string): void;
-  channel(text: string): Promise<void>;
+  /** Runs a command against a listing and waits for all background work to finish. */
+  command(text: string, listingId?: string): Promise<void>;
+  /** Adds photos (with optional command text) to a listing and waits for background work. */
+  addPhotos(photos: UploadedPhoto[], text?: string, listingId?: string): Promise<void>;
+  /** Triggers Check Sales and waits for completion. */
+  checkSales(): Promise<void>;
   listing(id?: string): Listing;
 }
-
-let counter = 0;
 
 export async function harness(t: TestContext, options: Partial<AppOptions> = {}, listings: Listing[] = []): Promise<Harness> {
   const dataDir = tempDir(t);
   const store = new ListingStore(path.join(dataDir, 'listings.json'));
   for (const listing of listings) await store.insert(listing);
-  const slack = new FakeSlack();
+  const posts = new FakePosts();
   const drafts = new FakeDrafts();
   const browser = new FakeBrowser();
   const images = new FakeImages();
   const app = new App(
-    { channelId: CHANNEL, botUserId: BOT, allowedUserIds: [], publishMode: 'draft', saleCheckIntervalMinutes: 0, dryRun: false, dataDir, ...options },
-    { slack, store, queue: new JobQueue(), drafts, browser, log: () => {}, images: (url) => images.download(url) },
+    { publishMode: 'draft', saleCheckIntervalMinutes: 0, dryRun: false, dataDir, ...options },
+    { post: (text, listingId) => posts.post(text, listingId), store, queue: new JobQueue(), drafts, browser, log: () => {}, images: (url) => images.download(url) },
   );
   t.after(() => app.stop());
-  const send = (event: Record<string, unknown>, eventId?: string) => {
-    counter += 1;
-    app.handleEvent({ event_id: eventId ?? `Ev${counter}`, event: { type: 'message', channel: CHANNEL, user: USER, ts: `9000.${counter}`, ...event } });
-  };
+  const defaultId = (id?: string) => id ?? store.all()[0]?.id ?? 'one';
   return {
-    app, slack, drafts, browser, images, store, dataDir, send,
-    async reply(text, threadTs = '100.1', files) {
-      send({ text, thread_ts: threadTs, ...(files ? { subtype: 'file_share', files } : {}) });
+    app,
+    posts,
+    drafts,
+    browser,
+    images,
+    store,
+    dataDir,
+    async command(text, listingId) {
+      await app.runListingCommand(defaultId(listingId), text);
       await app.idle();
     },
-    async channel(text) {
-      send({ text });
+    async addPhotos(photos, text = '', listingId) {
+      await app.addListingPhotos(defaultId(listingId), photos, text);
+      await app.idle();
+    },
+    async checkSales() {
+      app.checkSalesNow();
       await app.idle();
     },
     listing(id) {
@@ -261,6 +240,6 @@ export async function harness(t: TestContext, options: Partial<AppOptions> = {},
   };
 }
 
-export function photo(name: string): Record<string, unknown> {
-  return { name, mimetype: 'image/jpeg', url_private_download: `https://files.slack.com/${name}` };
+export function photoUpload(name: string, contentType = 'image/jpeg'): UploadedPhoto {
+  return { name, data: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]), contentType };
 }

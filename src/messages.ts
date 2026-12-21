@@ -8,11 +8,6 @@ import {
 } from './platforms.ts';
 import type { Draft, Listing, Platform, PlatformState } from './types.ts';
 
-/** Slack treats & < > as markup in message text. */
-export function escapeSlack(text: string): string {
-  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
-
 export function formatPrice(price: number): string {
   return `$${Number.isInteger(price) ? price : price.toFixed(2)}`;
 }
@@ -29,11 +24,11 @@ export function formatPrices(draft: Draft, preferredOrder: readonly Platform[] =
 
 /** Numbered as "cover <n>" and "remove photo <n>" count them. */
 export function photoList(photos: string[]): string {
-  return ['Photos:', ...photos.map((photo, i) => `${i + 1}. ${escapeSlack(path.basename(photo))}${i === 0 ? ' (cover)' : ''}`)].join('\n');
+  return ['Photos:', ...photos.map((photo, i) => `${i + 1}. ${path.basename(photo)}${i === 0 ? ' (cover)' : ''}`)].join('\n');
 }
 
 export function listingTitle(listing: Listing): string {
-  return escapeSlack(listing.draft?.title ?? 'Untitled item');
+  return listing.draft?.title ?? 'Untitled item';
 }
 
 export function draftMessage(
@@ -59,10 +54,10 @@ export function draftMessage(
       ? [footer]
       : [
           `Reply "go" to ${mode === 'live' ? 'publish live' : 'save as drafts'} on ${formatPlatformList(platforms)}, or "go live" / "go draft".`,
-          'Edit with e.g. "price 40, shipping heavy", attach more photos, or just say what to change. "cancel" to drop it.',
+          'Edit with e.g. "price 40, shipping heavy", add more photos, or just say what to change. "cancel" to drop it.',
         ]),
   ];
-  return escapeSlack(lines.join('\n'));
+  return lines.join('\n');
 }
 
 export function platformLine(platform: Platform, state: PlatformState): string {
@@ -78,13 +73,13 @@ export function platformLine(platform: Platform, state: PlatformState): string {
     delisted: 'delisted',
   };
   let line = `${PLATFORM_NAMES[platform]}: ${labels[state.status]}`;
-  if (state.url) line += ` ${escapeSlack(state.url)}`;
-  if (state.detail) line += ` (${escapeSlack(state.detail)})`;
+  if (state.url) line += ` ${state.url}`;
+  if (state.detail) line += ` (${state.detail})`;
   if (state.update) {
     const updateLabels = { queued: 'update queued', updating: 'updating', needs_human: 'update needs you', error: 'update failed' };
-    line += ` [${updateLabels[state.update.status]}${state.update.detail ? `: ${escapeSlack(state.update.detail)}` : ''}]`;
+    line += ` [${updateLabels[state.update.status]}${state.update.detail ? `: ${state.update.detail}` : ''}]`;
   }
-  if (state.delist) line += ` [still to delist${state.delist.detail ? `: ${escapeSlack(state.delist.detail)}` : ''}]`;
+  if (state.delist) line += ` [still to delist${state.delist.detail ? `: ${state.delist.detail}` : ''}]`;
   return line;
 }
 
@@ -105,7 +100,7 @@ export function isOpen(listing: Listing): boolean {
   return !['sold', 'delisted', 'cancelled'].includes(listing.status);
 }
 
-/** Well under Slack's limit for one message, so a long status is never cut off mid-line by Slack. */
+/** Caps the length of a formatted status summary so long lists stay readable. */
 export const MAX_STATUS_LENGTH = 3500;
 /** Room kept for the "…and N more" line. */
 const MORE_ROOM = 40;
@@ -118,11 +113,11 @@ export function statusMessage(
 ): string {
   const open = listings.filter(isOpen);
   if (open.length === 0) {
-    return `Nothing is being tracked. Post photos, or a link to a listing on ${formatPlatformList(platforms, 'or')}, here to start one.`;
+    return `Nothing is being tracked. Upload photos, or paste a link to a listing on ${formatPlatformList(platforms, 'or')}, to start one.`;
   }
   const blocks = open.map((listing) => {
     const price = listing.draft ? ` ${formatPrices(listing.draft, platforms)}` : '';
-    const title = listing.draft || !listing.importFrom ? listingTitle(listing) : escapeSlack(listing.importFrom.url);
+    const title = listing.draft || !listing.importFrom ? listingTitle(listing) : listing.importFrom.url;
     return `*${title}*${price} - ${listingStage(listing)}\n${platformLines(listing, platforms)}`;
   });
   const jobs = queued > 0 ? `\n\nBrowser jobs waiting or running: ${queued}` : '';
@@ -151,9 +146,9 @@ export function channelHelp(platforms: readonly Platform[] = DEFAULT_PLATFORMS):
   const soldExamples = platforms.map((platform) => `"sold ${platform}"`).join(', ');
   const siteList = formatPlatformList(platforms, 'or');
   return (
-    'Post photos with an optional note to start a listing. Channel commands: "status", "check sales".\n' +
-    `Or post a link to one of your live ${siteList} listings to cross-list it to your other enabled site(s) (PUBLISH_MODE, or add "live" / "draft"; add "review" to check it first; add "to <site>" to pick a target; edits like "price 40" apply to the copy).\n` +
-    `In a listing thread: "go", "go live", "go draft", "go ${sample}", edits, "price ${sample} 48", "drop 10%", attach extra photos, "cover 2", "remove photo 3", "update" (or ${updateExamples}), "retry", "cancel", "live <link>", ${soldExamples}, "sold", "delist" (or "delist ${sample}").`
+    'Upload photos with an optional note to start a listing, or run "status" / "check sales".\n' +
+    `Or paste a link to one of your live ${siteList} listings to cross-list it to your other enabled site(s) (PUBLISH_MODE, or add "live" / "draft"; add "review" to check it first; add "to <site>" to pick a target; edits like "price 40" apply to the copy).\n` +
+    `Listing commands: "go", "go live", "go draft", "go ${sample}", edits, "price ${sample} 48", "drop 10%", "cover 2", "remove photo 3", "update" (or ${updateExamples}), "retry", "cancel", "live <link>", ${soldExamples}, "sold", "delist" (or "delist ${sample}").`
   );
 }
 

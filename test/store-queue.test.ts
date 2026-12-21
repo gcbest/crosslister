@@ -17,9 +17,9 @@ test('concurrent updates are serialized and survive a reload', async (t) => {
   assert.deepEqual(readdirSync(path.dirname(file)), ['listings.json'], 'no temp files left behind');
 });
 
-test('insert refuses a Slack message that is already tracked', async (t) => {
+test('insert refuses a listing ID that is already tracked', async (t) => {
   const store = new ListingStore(path.join(tempDir(t), 'l.json'));
-  assert.deepEqual(await Promise.all([store.insert(makeListing()), store.insert(makeListing({ id: 'two' }))]), [true, false]);
+  assert.deepEqual(await Promise.all([store.insert(makeListing()), store.insert(makeListing())]), [true, false]);
 });
 
 test('a throwing update changes nothing and does not block later ones', async (t) => {

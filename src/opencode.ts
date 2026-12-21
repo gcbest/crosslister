@@ -42,11 +42,11 @@ export function buildArgs(request: OpencodeRequest): string[] {
   return args;
 }
 
-/** Child processes never get Slack, Gmail or Web UI secrets. */
-export function envWithoutSlack(): NodeJS.ProcessEnv {
+/** Child processes never get Gmail or Web UI secrets. */
+export function sanitizedEnv(): NodeJS.ProcessEnv {
   return Object.fromEntries(
     Object.entries(process.env).filter(
-      ([key]) => !key.startsWith('SLACK_') && !key.startsWith('GMAIL_') && !key.startsWith('WEB_'),
+      ([key]) => !key.startsWith('GMAIL_') && !key.startsWith('WEB_'),
     ),
   );
 }
@@ -117,7 +117,7 @@ export class OpencodeCli implements OpencodeRunner {
   run(request: OpencodeRequest): Promise<OpencodeResult> {
     return new Promise((resolve, reject) => {
       this.#log(`opencode: ${request.title}`);
-      const child = spawn(this.#bin, buildArgs(request), { cwd: this.#cwd, env: envWithoutSlack(), stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn(this.#bin, buildArgs(request), { cwd: this.#cwd, env: sanitizedEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
 
       const events = new EventCollector();
       let stderr = '';

@@ -30,7 +30,7 @@ test('simple commands', () => {
   assert.deepEqual(parseThreadCommand('Sold on Mercari!'), { kind: 'sold', platform: 'mercari' });
   assert.deepEqual(parseThreadCommand('status'), { kind: 'status' });
   assert.deepEqual(parseThreadCommand('check sales'), { kind: 'check_sales' });
-  assert.deepEqual(parseThreadCommand('live <https://www.mercari.com/us/item/m1/|link>'), { kind: 'live', platform: 'mercari', url: 'https://www.mercari.com/us/item/m1/' });
+  assert.deepEqual(parseThreadCommand('live https://www.mercari.com/us/item/m1/'), { kind: 'live', platform: 'mercari', url: 'https://www.mercari.com/us/item/m1/' });
 });
 
 test('channel commands', () => {
@@ -46,7 +46,7 @@ test('single edits', () => {
   assert.deepEqual(edit('condition good').edits, { condition: 'Good' });
   assert.deepEqual(edit('condition like new').edits, { condition: 'Like New' });
   assert.deepEqual(edit('shipping small').edits, { shippingTier: 'small' });
-  assert.deepEqual(edit('title Blue &amp; Red Mug').edits, { title: 'Blue & Red Mug' });
+  assert.deepEqual(edit('title Blue & Red Mug').edits, { title: 'Blue & Red Mug' });
   assert.deepEqual(edit('brand Nike').edits, { brand: 'Nike' });
   assert.deepEqual(edit('category Men > Shoes').edits, { categoryHint: 'Men > Shoes' });
   assert.deepEqual(edit('flaws small stain').edits, { flaws: 'small stain' });

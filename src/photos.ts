@@ -2,8 +2,13 @@ import { execFile } from 'node:child_process';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { DownloadedImage } from './slack-api.ts';
-import type { Logger, SlackFileRef } from './types.ts';
+import type { DownloadedImage } from './remote-images.ts';
+import type { Logger } from './types.ts';
+
+export interface RemotePhotoRef {
+  name: string;
+  url: string;
+}
 
 const EXTENSIONS: Record<string, string> = {
   'image/jpeg': 'jpg',
@@ -70,7 +75,7 @@ export async function savePhotoBuffers(
 
 /** Saves every image it can, in order, and reports the ones it could not. */
 export async function savePhotos(
-  files: SlackFileRef[],
+  files: RemotePhotoRef[],
   directory: string,
   download: (url: string) => Promise<DownloadedImage>,
   log: Logger,

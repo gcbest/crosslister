@@ -67,16 +67,9 @@ function parseTarget(token: string | undefined): Platform | undefined {
   return resolvePlatformToken(token);
 }
 
-/** Turns Slack's message markup back into what the user typed. */
+/** Normalizes non-breaking spaces and outer whitespace. */
 export function plainText(text: string): string {
-  return text
-    .replace(/<(https?:\/\/[^|>]+)(?:\|[^>]*)?>/g, '$1')
-    .replace(/<[@#!][^>]*>/g, '')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&')
-    .replace(/ /g, ' ')
-    .trim();
+  return text.replace(/ /g, ' ').trim();
 }
 
 export function parseChannelCommand(text: string): ChannelCommand | null {
@@ -168,9 +161,7 @@ export function parseLinkMessage(text: string): LinkRequest | null {
   const links = findListingLinks(text);
   const link = links[0];
   if (!link) return null;
-  // Strip Slack <url|label> links before plainText so "<url>,live" keeps its comma separator.
-  const withoutSlackLinks = text.replace(/<https?:\/\/[^|>\s]+(?:\|[^>]*)?>/gi, ' ');
-  const rest = plainText(withoutSlackLinks).replace(/\bhttps?:\/\/\S+/gi, ' ');
+  const rest = plainText(text).replace(/\bhttps?:\/\/[^\s,;]+/gi, ' ');
   let mode: PublishMode | undefined;
   let review = false;
   let explicit = false;

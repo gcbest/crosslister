@@ -5,7 +5,7 @@ import { OpencodeError } from '../src/opencode.ts';
 import type { OpencodeRequest, OpencodeRunner } from '../src/opencode.ts';
 import { importPrompt } from '../src/prompts.ts';
 import { fetchRemoteImage, isAllowedImageUrl, sniffImage } from '../src/remote-images.ts';
-import type { FetchLike } from '../src/slack-api.ts';
+import type { FetchLike } from '../src/remote-images.ts';
 
 const EBAY = 'https://www.ebay.com/itm/123456789012';
 const MERCARI = 'https://www.mercari.com/us/item/m12345678901/';

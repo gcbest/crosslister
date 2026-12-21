@@ -12,13 +12,9 @@ function parts(gmailStart: (() => Promise<void>) | null) {
     app: {
       recover: async () => void order.push('recover'),
       start: () => void order.push('app.start'),
-      catchUp: async () => {
-        await new Promise((resolve) => setTimeout(resolve, 5));
-        order.push('catchUp');
-      },
       gmailReady: async () => void order.push('gmailReady'),
     },
-    socket: { start: async () => void order.push('socket.start') },
+    web: { start: async () => void order.push('web.start') },
     gmail: gmailStart
       ? {
           start: () => {
@@ -34,33 +30,16 @@ function parts(gmailStart: (() => Promise<void>) | null) {
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
 
-test('Slack, sale checks and catch-up come first; Gmail starts last, in the background', async () => {
+test('Web UI and sale checks come first; Gmail starts last, in the background', async () => {
   const { runtime, order } = parts(() => new Promise(() => {})); // a sync that never finishes
   await startRuntime(runtime);
-  assert.deepEqual(order, ['recover', 'socket.start', 'app.start', 'catchUp', 'gmail.start']);
+  assert.deepEqual(order, ['recover', 'web.start', 'app.start', 'gmail.start']);
 });
 
 test('without Gmail configured, nothing is started for it', async () => {
   const { runtime, order } = parts(null);
   await startRuntime(runtime);
-  assert.deepEqual(order, ['recover', 'socket.start', 'app.start', 'catchUp']);
-});
-
-test('Web-only and Slack+Web runtimes start in the expected order', async () => {
-  const webOnly = parts(null);
-  await startRuntime({
-    ...webOnly.runtime,
-    socket: null,
-    web: { start: async () => void webOnly.order.push('web.start') },
-  });
-  assert.deepEqual(webOnly.order, ['recover', 'web.start', 'app.start']);
-
-  const both = parts(() => new Promise(() => {}));
-  await startRuntime({
-    ...both.runtime,
-    web: { start: async () => void both.order.push('web.start') },
-  });
-  assert.deepEqual(both.order, ['recover', 'socket.start', 'web.start', 'app.start', 'catchUp', 'gmail.start']);
+  assert.deepEqual(order, ['recover', 'web.start', 'app.start']);
 });
 
 test('a Gmail watcher that starts clears the old warning', async () => {
@@ -85,24 +64,24 @@ test('a failing Gmail start never throws out of start-up or crashes the process'
   assert.deepEqual(stopped.logs, ['Gmail watch did not start: Gmail watcher stopped']);
 });
 
-test('a fatal Gmail error warns in Slack once, until Gmail works again', async (t) => {
+test('a fatal Gmail error warns once, until Gmail works again', async (t) => {
   const h = await harness(t, { saleCheckIntervalMinutes: 60 });
   await h.app.gmailFailed('Gmail IMAP login failed ([AUTHENTICATIONFAILED] Invalid credentials)');
   await h.app.gmailFailed('Gmail IMAP login failed ([AUTHENTICATIONFAILED] Invalid credentials)');
-  assert.equal(h.slack.posts.length, 1);
-  assert.match(h.slack.posts[0]!.text, /Gmail sale-email watch stopped[\s\S]*GMAIL_APP_PASSWORD[\s\S]*every 60 min/);
-  assert.equal(h.slack.posts[0]!.threadTs, undefined);
+  assert.equal(h.posts.items.length, 1);
+  assert.match(h.posts.items[0]!.text, /Gmail sale-email watch stopped[\s\S]*GMAIL_APP_PASSWORD[\s\S]*every 60 min/);
+  assert.equal(h.posts.items[0]!.listingId, undefined);
 
   await h.app.gmailReady();
   await h.app.gmailFailed('Gmail mailbox "sold" could not be opened');
-  assert.equal(h.slack.posts.length, 2);
+  assert.equal(h.posts.items.length, 2);
 
   // A failed post is tried again next time.
   const off = await harness(t, { saleCheckIntervalMinutes: 0 });
-  off.slack.failPosts = true;
+  off.posts.failPosts = true;
   await off.app.gmailFailed('bad password');
-  off.slack.failPosts = false;
+  off.posts.failPosts = false;
   await off.app.gmailFailed('bad password');
-  assert.equal(off.slack.posts.length, 1);
-  assert.match(off.slack.posts[0]!.text, /Sale checks are off[\s\S]*check sales/);
+  assert.equal(off.posts.items.length, 1);
+  assert.match(off.posts.items[0]!.text, /Sale checks are off[\s\S]*Check Sales/);
 });

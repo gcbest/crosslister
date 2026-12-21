@@ -5,7 +5,7 @@ import { DRAFT, makeListing, platform } from './helpers.ts';
 
 const many = (count: number, detail = '') =>
   Array.from({ length: count }, (_, i) =>
-    makeListing({ id: `l${i}`, threadTs: `${i}.1`, draft: { ...DRAFT, title: `Item number ${i}` }, platforms: { ebay: platform('error', { detail }), mercari: platform('published') } }),
+    makeListing({ id: `l${i}`, draft: { ...DRAFT, title: `Item number ${i}` }, platforms: { ebay: platform('error', { detail }), mercari: platform('published') } }),
   );
 
 test('a short status is shown in full', () => {
@@ -18,7 +18,7 @@ test('a short status is shown in full', () => {
   assert.equal(statusMessage(many(3), 2, text.length), text);
 });
 
-test('a long status stays within Slack limits and says how many were left out', () => {
+test('a long status stays within the length limit and says how many were left out', () => {
   const text = statusMessage(many(80), 1);
   assert.ok(text.length <= MAX_STATUS_LENGTH, String(text.length));
   assert.match(text, /^80 tracked:/);

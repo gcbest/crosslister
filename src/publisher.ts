@@ -1,4 +1,4 @@
-import { escapeSlack, platformLines } from './messages.ts';
+import { platformLines } from './messages.ts';
 import {
   DEFAULT_PLATFORMS,
   formatPlatformList,
@@ -116,8 +116,8 @@ export class Publisher {
       const managedListed = managed.some((platform) => ['published', 'draft'].includes(current.platforms[platform]!.status));
       current.status = current.cancelRequested && !managedListed ? 'cancelled' : listed ? 'listed' : current.cancelRequested ? 'cancelled' : 'review';
     });
-    await post(summary(listing, platforms, this.#platforms), listing.threadTs).catch((error: unknown) => {
-      log(`Slack post failed: ${error instanceof Error ? error.message : String(error)}`);
+    await post(summary(listing, platforms, this.#platforms), listing.id).catch((error: unknown) => {
+      log(`Activity post failed: ${error instanceof Error ? error.message : String(error)}`);
     });
     if (listingPlatforms(listing, this.#platforms).some((platform) => listing.platforms[platform]?.delist)) {
       await this.#deps.delistOwed(listingId);
@@ -199,8 +199,8 @@ export class Publisher {
 
     const listing = store.get(listingId);
     if (!listing) return;
-    await post(updateSummary(listing, platforms, outcomes, this.#platforms), listing.threadTs).catch((error: unknown) => {
-      log(`Slack post failed: ${error instanceof Error ? error.message : String(error)}`);
+    await post(updateSummary(listing, platforms, outcomes, this.#platforms), listing.id).catch((error: unknown) => {
+      log(`Activity post failed: ${error instanceof Error ? error.message : String(error)}`);
     });
     if (listingPlatforms(listing, this.#platforms).some((platform) => listing.platforms[platform]?.delist)) {
       await this.#deps.delistOwed(listingId);
@@ -289,7 +289,7 @@ function updateSummary(
   const failed = platforms.filter((p) => listing.platforms[p]?.update?.status === 'error');
   if (human.length > 0) {
     lines.push(
-      `<@${escapeSlack(listing.userId)}> ${formatPlatformList(human)} update needs you in Chrome (the tab is still open). Finish there, then reply "retry".`,
+      `${formatPlatformList(human)} update needs you in Chrome (the tab is still open). Finish there, then reply "retry".`,
     );
   } else if (failed.length > 0) {
     lines.push('Reply "retry" to try the failed update again.');
@@ -309,7 +309,7 @@ function summary(listing: Listing, platforms: Platform[], preferredOrder: readon
   const human = platforms.filter((platform) => listing.platforms[platform]?.status === 'needs_human');
   if (human.length > 0) {
     lines.push(
-      `<@${escapeSlack(listing.userId)}> ${formatPlatformList(human)} needs you in Chrome (the tab is still open). Finish there, then reply "retry", or "live <link>" if you published it yourself.`,
+      `${formatPlatformList(human)} needs you in Chrome (the tab is still open). Finish there, then reply "retry", or "live <link>" if you published it yourself.`,
     );
   } else if (states.includes('error')) {
     lines.push('Reply "retry" to try the failed platform again.');

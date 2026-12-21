@@ -7,8 +7,7 @@ import { defaultOpencodeBin, loadConfig, PROJECT_ROOT } from './config.ts';
 import type { Config, Env, GmailConfig, WebConfig } from './config.ts';
 import { DRAFT_AGENT } from './draft.ts';
 import { verifyGmailImap } from './gmail-imap.ts';
-import { envWithoutSlack } from './opencode.ts';
-import { SlackApi, SlackApiError } from './slack-api.ts';
+import { sanitizedEnv } from './opencode.ts';
 
 export interface CheckResult {
   name: string;
@@ -23,14 +22,11 @@ export interface CommandResult {
   problem?: string;
 }
 
-export type SlackCheckClient = Pick<SlackApi, 'authTest' | 'conversationsHistory'>;
-
 export interface PreflightDeps {
   env?: Env;
   projectRoot?: string;
   homeDir?: string;
   run?: (bin: string, args: string[], cwd: string) => Promise<CommandResult>;
-  slack?: (config: Config) => SlackCheckClient;
   gmail?: (config: GmailConfig) => Promise<unknown>;
 }
 
@@ -39,15 +35,14 @@ const AGENTS = [DRAFT_AGENT, BROWSER_AGENT];
 const NOT_CONNECTED =
   /(?:\b(?:not|never|isn't|no)|(?<![\w.])0)\s+(?:\w+\s+){0,2}(?:connected|connections?|paired|running|installed|browsers?|clients?)\b|\bdisconnected\b|\bconnected\b["']?\s*[:=]\s*["']?(?:false|no)\b/i;
 
-/** Everything `--check` reports: configuration, this Mac, then Slack / Web / Gmail. */
+/** Everything `--check` reports: configuration, this Mac, then Web UI and Gmail. */
 export async function runPreflight(deps: PreflightDeps = {}): Promise<CheckResult[]> {
   let config: Config | undefined;
   const results: CheckResult[] = [];
   try {
     config = loadConfig(deps.env);
     const parts = [
-      ...(config.slack ? [`channel ${config.slack.channelId}`] : []),
-      ...(config.web ? [`web ${config.web.host}:${config.web.port}`] : []),
+      `web ${config.web.host}:${config.web.port}`,
       `platforms ${config.platforms.join(', ')}`,
       `publish mode ${config.publishMode}`,
     ];
@@ -60,18 +55,15 @@ export async function runPreflight(deps: PreflightDeps = {}): Promise<CheckResul
     results.push({ name: 'Config', status: 'fail', detail: messageOf(error) });
   }
   results.push(...(await localChecks(deps)));
-  if (!config) {
-    results.push({ name: 'Slack', status: 'warn' as const, detail: 'not checked until the config is fixed' });
-  } else {
-    if (config.slack) results.push(...(await slackChecks(config, deps)));
-    if (config.web) results.push(webCheck(config.web));
+  if (config) {
+    results.push(webCheck(config.web));
     if (config.gmail) results.push(await gmailCheck(config.gmail, deps));
   }
-  const secrets = [config?.gmail?.appPassword, config?.web?.password].filter((value): value is string => Boolean(value));
+  const secrets = [config?.gmail?.appPassword, config?.web.password].filter((value): value is string => Boolean(value));
   return results.map((result) => ({ ...result, detail: redact(result.detail, secrets) }));
 }
 
-/** Checks that need neither Slack nor a valid configuration. Never throws, and never runs a model. */
+/** Checks that need neither network services nor a valid configuration. Never throws, and never runs a model. */
 export async function localChecks(deps: PreflightDeps = {}): Promise<CheckResult[]> {
   const checks = await Promise.all([checkOpencode(deps), checkDraftModel(deps), checkBrowse(deps)]);
   return checks.flat();
@@ -167,29 +159,6 @@ function isExecutable(file: string): boolean {
   }
 }
 
-async function slackChecks(config: Config, deps: PreflightDeps): Promise<CheckResult[]> {
-  const slack = deps.slack?.(config) ?? new SlackApi(config.slackBotToken);
-  try {
-    await slack.authTest();
-  } catch (error) {
-    return [{ name: 'Slack login', status: 'fail', detail: `${messageOf(error)}. Check SLACK_BOT_TOKEN.` }];
-  }
-  const login: CheckResult = { name: 'Slack login', status: 'pass', detail: 'bot token works' };
-  try {
-    await slack.conversationsHistory(config.slackChannelId, undefined, 1);
-    return [login, { name: 'Slack channel', status: 'pass', detail: `can read ${config.slackChannelId}` }];
-  } catch (error) {
-    const code = error instanceof SlackApiError ? error.code : '';
-    const advice =
-      code === 'not_in_channel' || code === 'channel_not_found'
-        ? ' Check SLACK_CHANNEL_ID and run "/invite @crosslister" in the channel.'
-        : code === 'missing_scope'
-          ? ' Reinstall the Slack app from slack-manifest.yaml.'
-          : '';
-    return [login, { name: 'Slack channel', status: 'fail', detail: `${messageOf(error)}.${advice}` }];
-  }
-}
-
 function webCheck(web: WebConfig): CheckResult {
   const localOnly = web.host === '127.0.0.1' || web.host === 'localhost' || web.host === '::1';
   if (!web.password && !localOnly) {
@@ -221,7 +190,7 @@ async function gmailCheck(gmail: GmailConfig, deps: PreflightDeps): Promise<Chec
 }
 
 async function runCommand(bin: string, args: string[], cwd: string): Promise<CommandResult> {
-  const options = { cwd, env: envWithoutSlack(), timeout: COMMAND_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 };
+  const options = { cwd, env: sanitizedEnv(), timeout: COMMAND_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 };
   try {
     return await new Promise((resolve) => {
       const child = execFile(bin, args, options, (error, stdout, stderr) => {
@@ -249,9 +218,9 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Errors about a malformed header quote it, token and all. */
+/** Ensures configured secrets never leak into preflight output. */
 function redact(text: string, secrets: string[] = []): string {
-  let out = text.replace(/\bx(?:ox[a-z]|app)-[^\s)]{4,}/g, '[redacted]');
+  let out = text;
   for (const secret of secrets) if (secret.length >= 4) out = out.replaceAll(secret, '[redacted]');
   return out;
 }

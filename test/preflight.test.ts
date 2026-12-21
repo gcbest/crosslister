@@ -4,8 +4,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { formatReport, hasFailure, localChecks, runPreflight } from '../src/preflight.ts';
-import type { CheckResult, CommandResult, PreflightDeps, SlackCheckClient } from '../src/preflight.ts';
-import { SlackApiError } from '../src/slack-api.ts';
+import type { CheckResult, CommandResult, PreflightDeps } from '../src/preflight.ts';
 import { tempDir } from './helpers.ts';
 
 const AGENTS = ['crosslister-draft', 'crosslister-browser'];
@@ -16,7 +15,6 @@ interface SetUp {
   commands?: Record<string, CommandResult>;
   agentFiles?: string[];
   browse?: boolean;
-  slack?: Partial<SlackCheckClient>;
 }
 
 /** Everything in order unless overridden. Commands are keyed by "binary arguments". */
@@ -40,8 +38,11 @@ function setUp(t: TestContext, options: SetUp = {}) {
   };
   const deps: PreflightDeps = {
     env: {
-      SLACK_BOT_TOKEN: 'xoxb-secretvalue', SLACK_APP_TOKEN: 'xapp-secretvalue', SLACK_CHANNEL_ID: 'C0123456789',
-      OPENCODE_BIN: '/x/opencode', OPENCODE_DRAFT_MODEL: 'p/vision', PATH: '/nonexistent', ...options.env,
+      WEB_PASSWORD: 'super-secret-web-pass',
+      OPENCODE_BIN: '/x/opencode',
+      OPENCODE_DRAFT_MODEL: 'p/vision',
+      PATH: '/nonexistent',
+      ...options.env,
     },
     projectRoot,
     homeDir,
@@ -50,7 +51,6 @@ function setUp(t: TestContext, options: SetUp = {}) {
       ran.push(command);
       return commands[command] ?? { code: 1, output: 'unexpected command' };
     },
-    slack: () => ({ authTest: async () => ({ userId: 'U1' }), conversationsHistory: async () => [], ...options.slack }),
   };
   return { deps, ran };
 }
@@ -59,7 +59,7 @@ async function check(t: TestContext, options: SetUp, name: string): Promise<Chec
   const results = await runPreflight(setUp(t, options).deps);
   const found = results.find((result) => result.name === name);
   assert.ok(found, `${name} in ${formatReport(results)}`);
-  assert.doesNotMatch(formatReport(results), /secretvalue/);
+  assert.doesNotMatch(formatReport(results), /super-secret-web-pass/);
   return found;
 }
 
@@ -68,8 +68,8 @@ test('everything in order passes, without running a model', async (t) => {
   const results = await runPreflight(deps);
   assert.deepEqual(results.map(({ status }) => status), Array(results.length).fill('pass'), formatReport(results));
   assert.equal(hasFailure(results), false);
-  assert.match(formatReport(results), /PASS {2}opencode: opencode v2\.3\.2[\s\S]*Ready\. 7 passed, 0 warning\(s\), 0 failed/);
-  assert.doesNotMatch(formatReport(results), /secretvalue/);
+  assert.match(formatReport(results), /PASS {2}opencode: opencode v2\.3\.2[\s\S]*Ready\. 6 passed, 0 warning\(s\), 0 failed/);
+  assert.doesNotMatch(formatReport(results), /super-secret-web-pass/);
   assert.deepEqual(ran.sort(), ['browse status', 'opencode --version', 'opencode debug agents']);
 });
 
@@ -119,47 +119,27 @@ test('agent files have to be there, and loaded if opencode says', async (t) => {
 });
 
 test('a bad config fails but the other checks still run', async (t) => {
-  const { deps } = setUp(t, { env: { SLACK_BOT_TOKEN: 'xapp-secretvalue', SLACK_CHANNEL_ID: 'general' } });
-  const results = await runPreflight({ ...deps, slack: () => assert.fail('Slack must not be called') });
+  const { deps } = setUp(t, { env: { WEB_PORT: '99999', PUBLISH_MODE: 'maybe' } });
+  const results = await runPreflight(deps);
   assert.equal(hasFailure(results), true);
   const report = formatReport(results);
-  assert.match(report, /FAIL {2}Config: [\s\S]*SLACK_BOT_TOKEN looks wrong[\s\S]*SLACK_CHANNEL_ID[\s\S]*PASS {2}opencode[\s\S]*Not ready/);
-  assert.doesNotMatch(report, /secretvalue/);
-});
-
-test('Slack login and channel access have to work', async (t) => {
-  const refuse = (method: string, code: string) => async () => { throw new SlackApiError(method, code); };
-  const login = await check(t, { slack: { authTest: refuse('auth.test', 'invalid_auth') } }, 'Slack login');
-  assert.equal(login.status, 'fail');
-  assert.match(login.detail, /invalid_auth.*SLACK_BOT_TOKEN/);
-  for (const [code, advice] of [['not_in_channel', /invite/], ['channel_not_found', /SLACK_CHANNEL_ID/], ['missing_scope', /Reinstall/]] as const) {
-    const channel = await check(t, { slack: { conversationsHistory: refuse('conversations.history', code) } }, 'Slack channel');
-    assert.equal(channel.status, 'fail');
-    assert.match(channel.detail, advice);
-  }
-  const leaky = await check(t, { slack: { authTest: async () => { throw new TypeError('"Bearer xoxb-secretvalue" is an invalid header value'); } } }, 'Slack login');
-  assert.match(leaky.detail, /\[redacted\]/);
-});
-
-test('channel access reads a single message', async (t) => {
-  const calls: unknown[][] = [];
-  await check(t, { slack: { conversationsHistory: async (...args) => (calls.push(args), []) } }, 'Slack channel');
-  assert.deepEqual(calls, [['C0123456789', undefined, 1]]);
+  assert.match(report, /FAIL {2}Config: [\s\S]*WEB_PORT[\s\S]*PUBLISH_MODE[\s\S]*PASS {2}opencode[\s\S]*Not ready/);
+  assert.doesNotMatch(report, /super-secret-web-pass/);
 });
 
 test('the checks at startup stay local', async (t) => {
-  const { deps } = setUp(t, { env: { SLACK_BOT_TOKEN: undefined } });
-  const results = await localChecks({ ...deps, slack: () => assert.fail('Slack must not be called') });
+  const { deps } = setUp(t);
+  const results = await localChecks(deps);
   assert.deepEqual(results.map(({ name }) => name), ['opencode', 'Agents', 'Draft model', 'OpenCode Browse']);
 });
 
-test('real commands run in the project without Slack secrets, and failures are reported', async (t) => {
+test('real commands run in the project without Web or Gmail secrets, and failures are reported', async (t) => {
   const { deps } = setUp(t);
   const bin = path.join(tempDir(t), 'opencode');
-  writeFileSync(bin, '#!/bin/sh\n[ "$1" = --version ] && echo "v2.0.0 ${SLACK_BOT_TOKEN:-clean}" && exit 0\necho broken >&2\nexit 3\n');
+  writeFileSync(bin, '#!/bin/sh\n[ "$1" = --version ] && echo "v2.0.0 ${WEB_PASSWORD:-clean}" && exit 0\necho broken >&2\nexit 3\n');
   chmodSync(bin, 0o755);
-  process.env['SLACK_BOT_TOKEN'] = 'xoxb-secretvalue';
-  t.after(() => delete process.env['SLACK_BOT_TOKEN']);
+  process.env['WEB_PASSWORD'] = 'web-secretvalue';
+  t.after(() => delete process.env['WEB_PASSWORD']);
   const good = await localChecks({ ...deps, run: undefined, env: { ...deps.env, OPENCODE_BIN: bin } });
   assert.deepEqual(good[0], { name: 'opencode', status: 'pass', detail: 'v2.0.0 clean' });
   assert.match(good.at(-1)!.detail, /`browse status` failed/, 'an empty file is not a program');
@@ -188,17 +168,14 @@ test('preflight checks Gmail IMAP when configured, and redacts its password on f
   assert.doesNotMatch(failGmail!.detail, /appsecretpassword/);
 });
 
-test('preflight supports Web-only mode and checks Web UI password posture', async (t) => {
+test('preflight checks Web UI password posture', async (t) => {
   const { deps } = setUp(t, {
     env: {
-      SLACK_BOT_TOKEN: undefined,
-      SLACK_APP_TOKEN: undefined,
-      SLACK_CHANNEL_ID: undefined,
-      WEB_ENABLED: 'true',
+      WEB_PASSWORD: '',
       WEB_PORT: '3000',
     },
   });
-  const warnResults = await runPreflight({ ...deps, slack: () => assert.fail('Slack must not be called in Web-only mode') });
+  const warnResults = await runPreflight(deps);
   assert.equal(hasFailure(warnResults), false);
   const webWarn = warnResults.find((result) => result.name === 'Web UI');
   assert.equal(webWarn?.status, 'warn');
@@ -207,7 +184,6 @@ test('preflight supports Web-only mode and checks Web UI password posture', asyn
   const secureResults = await runPreflight({
     ...deps,
     env: { ...deps.env, WEB_PASSWORD: 'super-secret-web-pass' },
-    slack: () => assert.fail('Slack must not be called in Web-only mode'),
   });
   assert.equal(hasFailure(secureResults), false);
   const webPass = secureResults.find((result) => result.name === 'Web UI');

@@ -4,7 +4,7 @@ import { matchSoldItem, saleKey, titleSimilarity } from '../src/matching.ts';
 import { DRAFT, makeListing, platform } from './helpers.ts';
 
 const titled = (id: string, title: string, extra = {}) =>
-  makeListing({ id, threadTs: id, draft: { ...DRAFT, title }, platforms: { ebay: platform('published'), mercari: platform('published') }, ...extra });
+  makeListing({ id, draft: { ...DRAFT, title }, platforms: { ebay: platform('published'), mercari: platform('published') }, ...extra });
 
 test('matches by item ID, from the field or from the link', () => {
   const listings = [makeListing(), titled('two', 'Other thing entirely')];

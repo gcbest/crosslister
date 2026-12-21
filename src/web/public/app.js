@@ -487,7 +487,6 @@ function renderHomeView() {
     }),
     el('span', { className: 'pill pill-muted', text: `Mode: ${state.config.publishMode}` }),
     state.config.dryRun ? el('span', { className: 'pill pill-warn', text: 'Delist Dry Run' }) : null,
-    state.config.slackEnabled ? el('span', { className: 'pill pill-ok', text: 'Slack Sync' }) : null,
     state.config.gmailEnabled ? el('span', { className: 'pill pill-ok', text: 'Gmail Watch' }) : null,
   ]);
 
@@ -1025,7 +1024,6 @@ function renderDetailView(listingId) {
     el('div', { className: 'row' }, [
       priceSummary ? el('span', { className: 'price-text', text: priceSummary }) : null,
       el('span', { className: 'muted', text: `ID ${listing.id}` }),
-      listing.channel !== 'web' ? el('span', { className: 'pill pill-muted', text: 'From Slack' }) : null,
     ]),
   ]);
 
@@ -1796,7 +1794,7 @@ function renderActivityCard(listingId) {
 function populateActivityList(container, listingId) {
   const listing = listingId ? state.listings.find((l) => l.id === listingId) : null;
   const entries = listingId
-    ? state.activity.filter((e) => e.listingId === listingId || (listing && e.threadTs === listing.threadTs))
+    ? state.activity.filter((e) => e.listingId === listingId)
     : [...state.activity].reverse();
 
   if (entries.length === 0) {

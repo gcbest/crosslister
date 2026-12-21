@@ -33,11 +33,11 @@ test('listing links: eBay /itm/ on any eBay site, Mercari /item/m..., query stri
   }
 });
 
-test('links are found in Slack markup and plain text, once each, in order', () => {
+test('links are found in plain text, once each, in order', () => {
   const text =
-    'see <https://www.ebay.com/itm/123456789012?_trksid=p1&amp;x=2|ebay.com/itm/123456789012> and ' +
-    '<https://www.mercari.com/us/item/m98765432101/> and again https://www.ebay.com/itm/123456789012). ' +
-    'and <https://example.com/itm/123456789012> <@U1>';
+    'see https://www.ebay.com/itm/123456789012?_trksid=p1&x=2 and ' +
+    'https://www.mercari.com/us/item/m98765432101/ and again https://www.ebay.com/itm/123456789012). ' +
+    'and https://example.com/itm/123456789012';
   assert.deepEqual(
     findListingLinks(text).map((link) => link.url),
     ['https://www.ebay.com/itm/123456789012', 'https://www.mercari.com/us/item/m98765432101/'],
@@ -46,15 +46,14 @@ test('links are found in Slack markup and plain text, once each, in order', () =
     { platform: 'mercari', url: 'https://www.mercari.com/us/item/m98765432101', platformItemId: 'm98765432101' },
   ]);
   assert.deepEqual(
-    findListingLinks('https://www.ebay.com/itm/123456789012 <https://www.mercari.com/us/item/m98765432101/>').map((link) => link.platform),
+    findListingLinks('https://www.ebay.com/itm/123456789012 https://www.mercari.com/us/item/m98765432101/').map((link) => link.platform),
     ['ebay', 'mercari'],
-    'mixed plain-text and Slack links stay in order',
   );
-  assert.deepEqual(findListingLinks('nice weather <https://example.com>'), []);
+  assert.deepEqual(findListingLinks('nice weather https://example.com'), []);
 });
 
 test('a bare link, keywords and mode words', () => {
-  const bare = parseLinkMessage('<https://www.ebay.com/itm/123456789012>')!;
+  const bare = parseLinkMessage('https://www.ebay.com/itm/123456789012')!;
   assert.equal(bare.link.platform, 'ebay');
   assert.equal(bare.mode, undefined, 'PUBLISH_MODE applies');
   assert.equal(bare.review, false);
@@ -63,15 +62,15 @@ test('a bare link, keywords and mode words', () => {
   assert.equal(bare.otherLinks, 0);
 
   const cases: [string, { mode?: string; review?: boolean; explicit?: boolean }][] = [
-    ['crosslist <https://www.ebay.com/itm/123456789012>', { explicit: true }],
-    ['cross-list <https://www.ebay.com/itm/123456789012> live', { mode: 'live', explicit: true }],
-    ['Cross list this to Mercari please! <https://www.ebay.com/itm/123456789012>', { explicit: true }],
-    ['<https://www.ebay.com/itm/123456789012> go live', { mode: 'live' }],
-    ['<https://www.ebay.com/itm/123456789012> go draft', { mode: 'draft' }],
-    ['<https://www.ebay.com/itm/123456789012> draft only', { mode: 'draft' }],
-    ['<https://www.mercari.com/us/item/m12345678901/> as a draft', { mode: 'draft' }],
-    ['<https://www.ebay.com/itm/123456789012> review', { review: true }],
-    ['import <https://www.ebay.com/itm/123456789012>, live, review', { mode: 'live', review: true, explicit: true }],
+    ['crosslist https://www.ebay.com/itm/123456789012', { explicit: true }],
+    ['cross-list https://www.ebay.com/itm/123456789012 live', { mode: 'live', explicit: true }],
+    ['Cross list this to Mercari please! https://www.ebay.com/itm/123456789012', { explicit: true }],
+    ['https://www.ebay.com/itm/123456789012 go live', { mode: 'live' }],
+    ['https://www.ebay.com/itm/123456789012 go draft', { mode: 'draft' }],
+    ['https://www.ebay.com/itm/123456789012 draft only', { mode: 'draft' }],
+    ['https://www.mercari.com/us/item/m12345678901/ as a draft', { mode: 'draft' }],
+    ['https://www.ebay.com/itm/123456789012 review', { review: true }],
+    ['import https://www.ebay.com/itm/123456789012, live, review', { mode: 'live', review: true, explicit: true }],
   ];
   for (const [text, expected] of cases) {
     const request = parseLinkMessage(text)!;
@@ -81,11 +80,11 @@ test('a bare link, keywords and mode words', () => {
     assert.equal(request.bare, true, text);
   }
   assert.equal(parseLinkMessage('just a note, $40')?.link, undefined);
-  assert.equal(parseLinkMessage('<https://www.ebay.com/itm/123456789012> <https://www.ebay.com/itm/999999999999>')!.otherLinks, 1);
+  assert.equal(parseLinkMessage('https://www.ebay.com/itm/123456789012 https://www.ebay.com/itm/999999999999')!.otherLinks, 1);
 });
 
 test('inline edits in a link message', () => {
-  const request = parseLinkMessage('crosslist <https://www.ebay.com/itm/123456789012> price 40, shipping heavy, condition like new, flaws none, go live')!;
+  const request = parseLinkMessage('crosslist https://www.ebay.com/itm/123456789012 price 40, shipping heavy, condition like new, flaws none, go live')!;
   assert.equal(request.mode, 'live');
   assert.equal(request.bare, false);
   assert.equal(request.explicit, true);
@@ -94,29 +93,29 @@ test('inline edits in a link message', () => {
   assert.equal(request.edits.go, undefined);
   assert.equal(request.edits.freeform, '');
 
-  const site = parseLinkMessage('<https://www.ebay.com/itm/123456789012>\nmercari $38, cover 2')!;
+  const site = parseLinkMessage('https://www.ebay.com/itm/123456789012\nmercari $38, cover 2')!;
   assert.deepEqual(site.edits.prices, [{ kind: 'set', platform: 'mercari', price: 38 }]);
   assert.deepEqual(site.edits.photos, [{ kind: 'cover', photo: 2 }]);
 
-  const bad = parseLinkMessage('<https://www.ebay.com/itm/123456789012> condition shiny')!;
+  const bad = parseLinkMessage('https://www.ebay.com/itm/123456789012 condition shiny')!;
   assert.equal(bad.edits.errors.length, 1);
 
-  const prose = parseLinkMessage('<https://www.ebay.com/itm/123456789012> mention it comes with the box')!;
+  const prose = parseLinkMessage('https://www.ebay.com/itm/123456789012 mention it comes with the box')!;
   assert.equal(prose.edits.freeform, 'mention it comes with the box');
   assert.equal(prose.bare, false);
 
-  const tightComma = parseLinkMessage('<https://www.ebay.com/itm/123456789012>,live,price 40')!;
+  const tightComma = parseLinkMessage('https://www.ebay.com/itm/123456789012,live,price 40')!;
   assert.equal(tightComma.mode, 'live');
   assert.deepEqual(tightComma.edits.edits, { price: 40 });
   assert.equal(tightComma.edits.freeform, '');
 
-  const spaceModeEdit = parseLinkMessage('crosslist <https://www.ebay.com/itm/123456789012> live price 40')!;
+  const spaceModeEdit = parseLinkMessage('crosslist https://www.ebay.com/itm/123456789012 live price 40')!;
   assert.equal(spaceModeEdit.mode, 'live');
   assert.equal(spaceModeEdit.explicit, true);
   assert.deepEqual(spaceModeEdit.edits.edits, { price: 40 });
   assert.equal(spaceModeEdit.edits.freeform, '');
 
-  const reviewProse = parseLinkMessage('<https://www.ebay.com/itm/123456789012> live in a smoke-free home')!;
+  const reviewProse = parseLinkMessage('https://www.ebay.com/itm/123456789012 live in a smoke-free home')!;
   assert.equal(reviewProse.mode, undefined, 'prose starting with "live" is not mistaken for a publish mode');
   assert.equal(reviewProse.edits.freeform, 'live in a smoke-free home');
 

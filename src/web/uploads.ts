@@ -1,7 +1,7 @@
 import type { IncomingMessage } from 'node:http';
 import type { UploadedPhoto } from '../photos.ts';
 import { MAX_IMPORTED_PHOTOS } from '../platforms.ts';
-import { MAX_IMAGE_BYTES } from '../slack-api.ts';
+import { MAX_IMAGE_BYTES } from '../remote-images.ts';
 
 export const MAX_JSON_BYTES = 256 * 1024;
 export const MAX_UPLOAD_TOTAL_BYTES = 100 * 1024 * 1024;
