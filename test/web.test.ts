@@ -21,6 +21,7 @@ import {
   FakeDrafts,
   FakeImages,
   makeListing,
+  SOLD_COMP,
   tempDir,
 } from './helpers.ts';
 
@@ -371,7 +372,7 @@ test('structured draft editing, photo management, commands, AI edits, link impor
   });
   assert.equal(goRes.status, 200);
   await h.app.idle();
-  assert.deepEqual(h.browser.calls, ['publish ebay live', 'publish mercari live']);
+  assert.deepEqual(h.browser.calls, ['comp ebay', 'publish ebay live', 'publish mercari live']);
   assert.equal(h.store.get(created.id)!.status, 'listed');
 
   // 5. Free-text AI edit works on a listed item via Web UI command box
@@ -528,7 +529,7 @@ test('multi-site selection works for photo upload, link import, and publishing t
   });
   assert.equal(pubDraftRes.status, 200);
   await h.app.idle();
-  assert.deepEqual(h.browser.calls, ['publish ebay draft', 'publish etsy draft']);
+  assert.deepEqual(h.browser.calls, ['comp ebay', 'publish ebay draft', 'publish etsy draft']);
   assert.equal(h.store.get(created.id)!.platforms.ebay?.status, 'draft');
   assert.equal(h.store.get(created.id)!.platforms.etsy?.status, 'draft');
   assert.equal(h.store.get(created.id)!.platforms.mercari, undefined);
@@ -593,4 +594,46 @@ test('discoverUrls returns localhost and LAN URLs appropriately', () => {
 
   const custom = discoverUrls('192.168.1.50', 8080);
   assert.deepEqual(custom, { local: 'http://192.168.1.50:8080', lan: [] });
+});
+
+test('Web API exposes the eBay sold comp link on listings and preserves it across draft edits', async (t) => {
+  const h = await webHarness(t);
+  h.browser.onFindSoldComp = () => ({ status: 'found', comp: SOLD_COMP });
+  h.drafts.onCreate = async (comp) => ({ ...DRAFT, price: comp ? comp.price : DRAFT.price });
+
+  const form = new FormData();
+  form.append('note', 'Navy fleece');
+  form.append('platforms', 'ebay,mercari,etsy');
+  form.append('photos', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'front.jpg');
+  const createRes = await fetch(`${h.baseUrl}/api/listings`, { method: 'POST', body: form });
+  assert.equal(createRes.status, 201);
+  const created = ((await createRes.json()) as { listing: WebListing }).listing;
+  await h.app.idle();
+
+  const detailRes = await fetch(`${h.baseUrl}/api/listings/${created.id}`);
+  assert.equal(detailRes.status, 200);
+  const detail = (await detailRes.json()) as { listing: WebListing; activity: { text: string }[] };
+  assert.deepEqual(detail.listing.comp, SOLD_COMP);
+  assert.equal(detail.listing.draft?.price, 48);
+  assert.ok(detail.activity.some((entry) => entry.text.includes(SOLD_COMP.url)));
+
+  const stateRes = await fetch(`${h.baseUrl}/api/state`);
+  const snapshot = (await stateRes.json()) as { listings: WebListing[] };
+  assert.equal(snapshot.listings.find((l) => l.id === created.id)?.comp?.url, SOLD_COMP.url);
+
+  // Editing the draft preserves the comp link
+  const patchRes = await fetch(`${h.baseUrl}/api/listings/${created.id}/draft`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ price: 45 }),
+  });
+  assert.equal(patchRes.status, 200);
+  const patched = ((await patchRes.json()) as { listing: WebListing }).listing;
+  assert.equal(patched.draft?.price, 45);
+  assert.equal(patched.comp?.url, SOLD_COMP.url);
+
+  // Web UI bundle includes comp rendering
+  const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
+  assert.match(js, /eBay Sold Comp/);
+  assert.match(js, /View comp/);
 });

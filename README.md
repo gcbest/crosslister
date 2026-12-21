@@ -49,7 +49,7 @@ Stop any copy running in a terminal first. The log is `data/app.log`. Run `insta
 
 ## Using it
 
-From the Web UI, upload photos of one item (with an optional note like `$45, slight scuff on back, heavy`), edit the draft directly in the form or with quick commands, pick which marketplaces to target, and publish as drafts or live.
+From the Web UI, upload photos of one item (with an optional note like `$45, slight scuff on back, heavy`), edit the draft directly in the form or with quick commands, pick which marketplaces to target, and publish as drafts or live. When creating a draft from photos, Crosslister searches eBay's recently sold listings in Chrome for the closest comparable item, uses it to guide the draft (adapting similar values for other sites), and displays the eBay comp link alongside the draft.
 
 The listing command box also accepts quick text commands and free-text AI edits:
 

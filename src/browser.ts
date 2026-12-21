@@ -7,20 +7,23 @@ import { OpencodeError, OpencodeShutdownError, OpencodeTimeoutError } from './op
 import type { OpencodeResult, OpencodeRunner } from './opencode.ts';
 import { cleanTitle, parseCondition, parsePrice, parseShipping } from './draft.ts';
 import { getPlatform, MAX_IMPORTED_PHOTOS, upgradePlatformImageUrl } from './platforms.ts';
-import { delistPrompt, importPrompt, publishPrompt, salesPrompt, updatePrompt } from './prompts.ts';
+import { buildCompSearchQuery, compSearchPrompt, delistPrompt, importPrompt, publishPrompt, salesPrompt, updatePrompt } from './prompts.ts';
 import { isAllowedImageUrl } from './remote-images.ts';
 import { PLATFORM_NAMES } from './types.ts';
 import type {
   BrowserAgent,
+  CompLookupResult,
   DelistResult,
   Draft,
   ImportResult,
   Listing,
+  Logger,
   PhotoSync,
   Platform,
   PublishMode,
   PublishResult,
   SalesResult,
+  SoldComp,
   SoldItem,
   UpdateResult,
 } from './types.ts';
@@ -33,11 +36,29 @@ const NO_BROWSER =
 
 type Failure = { status: 'needs_human' | 'error'; detail: string };
 
+const DEFAULT_COMP_TIMEOUT_MS = 60_000;
+const SITE_GAP_JITTER_MS = 1500;
+
+export interface OpencodeBrowserOptions {
+  model?: string;
+  /** Ordered escalation list of browser models; escalates only when safe (before any site mutation). */
+  models?: readonly string[];
+  timeoutMs: number;
+  /** Shorter timeout for eBay comp lookups (defaults to min(timeoutMs, 60s)). */
+  compTimeoutMs?: number;
+  /** Minimum polite pause between consecutive browser runs on the same site (ms; 0 disables). */
+  minSiteGapMs?: number;
+  /** Optional direct comp finder (e.g. via `browse` CLI) that avoids browser-LLM calls. */
+  compFinder?: (item: Draft, note: string) => Promise<CompLookupResult>;
+  log?: Logger;
+}
+
 export class OpencodeBrowser implements BrowserAgent {
   readonly #runner: OpencodeRunner;
-  readonly #options: { model?: string; timeoutMs: number };
+  readonly #options: OpencodeBrowserOptions;
+  readonly #lastSiteRun = new Map<Platform, number>();
 
-  constructor(runner: OpencodeRunner, options: { model?: string; timeoutMs: number }) {
+  constructor(runner: OpencodeRunner, options: OpencodeBrowserOptions) {
     this.#runner = runner;
     this.#options = options;
   }
@@ -46,7 +67,7 @@ export class OpencodeBrowser implements BrowserAgent {
     const allowedPhotos = listing.photos.slice(0, getPlatform(platform).maxPhotos);
     return this.#withStagedPhotos(allowedPhotos, async (photos) => {
       const prompt = publishPrompt(listing, platform, mode, photos);
-      const reply = await this.#ask(prompt, `crosslister: publish ${platform}`, true);
+      const reply = await this.#ask(prompt, `crosslister: publish ${platform}`, true, platform);
       if ('status' in reply) return reply;
       return parsePublish(reply.json, platform, mode);
     });
@@ -56,7 +77,7 @@ export class OpencodeBrowser implements BrowserAgent {
     const allowedPhotos = sync === 'replace' ? photos.slice(0, getPlatform(platform).maxPhotos) : photos;
     return this.#withStagedPhotos(allowedPhotos, async (staged) => {
       const prompt = updatePrompt(listing, platform, staged, sync);
-      const reply = await this.#ask(prompt, `crosslister: update ${platform}`, true);
+      const reply = await this.#ask(prompt, `crosslister: update ${platform}`, true, platform);
       if ('status' in reply) return reply;
       return parseUpdate(reply.json, platform);
     });
@@ -82,51 +103,157 @@ export class OpencodeBrowser implements BrowserAgent {
   }
 
   async checkSales(platform: Platform): Promise<SalesResult> {
-    const reply = await this.#ask(salesPrompt(platform), `crosslister: check ${platform} sales`, false);
+    const reply = await this.#ask(salesPrompt(platform), `crosslister: check ${platform} sales`, false, platform);
     if ('status' in reply) return { ...reply, items: [] };
     return parseSales(reply.json, platform);
   }
 
   async delist(listing: Listing, platform: Platform): Promise<DelistResult> {
-    const reply = await this.#ask(delistPrompt(listing, platform), `crosslister: delist ${platform}`, true);
+    const reply = await this.#ask(delistPrompt(listing, platform), `crosslister: delist ${platform}`, true, platform);
     return 'status' in reply ? reply : parseDelist(reply.json);
   }
 
   async importListing(url: string, platform: Platform): Promise<ImportResult> {
-    const reply = await this.#ask(importPrompt(url, platform), `crosslister: import ${platform}`, false);
+    const reply = await this.#ask(importPrompt(url, platform), `crosslister: import ${platform}`, false, platform);
     return 'status' in reply ? reply : parseImport(reply.json, platform, url);
   }
 
-  async #ask(prompt: string, title: string, changesSomething: boolean): Promise<Failure | { json: JsonObject }> {
-    let result: OpencodeResult;
-    try {
-      result = await this.#runner.run({
-        prompt,
-        title,
-        agent: BROWSER_AGENT,
-        model: this.#options.model,
-        timeoutMs: this.#options.timeoutMs,
-      });
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      // Failing before the browser did anything is safe to retry automatically; failing after may not be.
-      return changesSomething && mayHaveActed(error)
-        ? { status: 'needs_human', detail: `${detail}. ${HALF_DONE}` }
-        : { status: 'error', detail };
+  async findSoldComp(item: Draft, note = ''): Promise<CompLookupResult> {
+    if (this.#options.compFinder) {
+      await this.#pace('ebay');
+      try {
+        return await this.#options.compFinder(item, note);
+      } finally {
+        this.#lastSiteRun.set('ebay', Date.now());
+      }
     }
-    const json = findJsonObjects(result.text).findLast((value) => typeof value['status'] === 'string');
-    if (!json) {
-      if (/NEEDS_HUMAN/i.test(result.text)) return { status: 'needs_human', detail: result.text.slice(0, 300) };
-      const detail = `Unreadable reply from opencode: ${result.text.slice(0, 200)}`;
-      return changesSomething && usedBrowser(result.completedTools)
-        ? { status: 'needs_human', detail: `${detail}. ${HALF_DONE}` }
-        : { status: 'error', detail };
+    const query = buildCompSearchQuery(item, note);
+    if (!query) return { status: 'not_found', detail: 'No search terms available for eBay comp lookup' };
+    const timeoutMs = this.#options.compTimeoutMs ?? Math.min(this.#options.timeoutMs, DEFAULT_COMP_TIMEOUT_MS);
+    const reply = await this.#ask(compSearchPrompt(item, note), 'crosslister: find ebay comp', false, 'ebay', timeoutMs);
+    return 'status' in reply ? { ...reply, query } : parseSoldComp(reply.json, query);
+  }
+
+  #models(): (string | undefined)[] {
+    const list = (this.#options.models ?? []).map((model) => model.trim()).filter(Boolean);
+    if (list.length > 0) return list;
+    const single = this.#options.model?.trim();
+    return single ? [single] : [undefined];
+  }
+
+  async #pace(platform: Platform): Promise<void> {
+    const minGap = this.#options.minSiteGapMs ?? 0;
+    if (minGap <= 0) return;
+    const last = this.#lastSiteRun.get(platform);
+    if (!last) return;
+    const targetGap = minGap + Math.floor(Math.random() * SITE_GAP_JITTER_MS);
+    const waitMs = last + targetGap - Date.now();
+    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+  }
+
+  async #ask(
+    prompt: string,
+    title: string,
+    changesSomething: boolean,
+    platform: Platform,
+    timeoutMs = this.#options.timeoutMs,
+  ): Promise<Failure | { json: JsonObject }> {
+    const models = this.#models();
+    const failures: string[] = [];
+
+    for (let index = 0; index < models.length; index += 1) {
+      const model = models[index];
+      const next = models[index + 1];
+      await this.#pace(platform);
+      let result: OpencodeResult;
+      try {
+        result = await this.#runner.run({
+          prompt,
+          title,
+          agent: BROWSER_AGENT,
+          model,
+          timeoutMs,
+        });
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        if (error instanceof OpencodeShutdownError) {
+          return changesSomething
+            ? { status: 'needs_human', detail: `${detail}. ${HALF_DONE}` }
+            : { status: 'error', detail };
+        }
+        // Failing after a browser step on a mutating job may have changed the site: never auto-escalate.
+        if (changesSomething && mayHaveActed(error)) {
+          this.#lastSiteRun.set(platform, Date.now());
+          return { status: 'needs_human', detail: `${detail}. ${HALF_DONE}` };
+        }
+        if (error instanceof OpencodeError && usedBrowser(error.completedTools)) {
+          this.#lastSiteRun.set(platform, Date.now());
+        }
+        failures.push(model ? `${model}: ${detail}` : detail);
+        if (next) {
+          this.#options.log?.(`browser: ${model ?? 'default'} failed (${detail}); escalating to ${next}`);
+          continue;
+        }
+        return {
+          status: 'error',
+          detail: models.length > 1 ? `All browser models failed (${failures.join(' -> ')})` : detail,
+        };
+      }
+
+      const acted = usedBrowser(result.completedTools);
+      if (acted) this.#lastSiteRun.set(platform, Date.now());
+
+      const json = findJsonObjects(result.text).findLast((value) => typeof value['status'] === 'string');
+      if (!json) {
+        if (/NEEDS_HUMAN/i.test(result.text)) return { status: 'needs_human', detail: result.text.slice(0, 300) };
+        const detail = `Unreadable reply from opencode: ${result.text.slice(0, 200)}`;
+        if (changesSomething && acted) {
+          return { status: 'needs_human', detail: `${detail}. ${HALF_DONE}` };
+        }
+        failures.push(model ? `${model}: ${detail}` : detail);
+        if (next) {
+          this.#options.log?.(`browser: ${model ?? 'default'} failed (${detail}); escalating to ${next}`);
+          continue;
+        }
+        return {
+          status: 'error',
+          detail: models.length > 1 ? `All browser models failed (${failures.join(' -> ')})` : detail,
+        };
+      }
+
+      const status = statusOf(json);
+      if (status === 'needs_human') return { status, detail: detailOf(json) ?? 'No reason given' };
+      if (status === 'error') {
+        const detail = detailOf(json) ?? 'No reason given';
+        // If the browser actually ran and reported a site/form error, report it rather than re-running.
+        if (acted) return { status: 'error', detail };
+        failures.push(model ? `${model}: ${detail}` : detail);
+        if (next) {
+          this.#options.log?.(`browser: ${model ?? 'default'} failed (${detail}); escalating to ${next}`);
+          continue;
+        }
+        return {
+          status: 'error',
+          detail: models.length > 1 ? `All browser models failed (${failures.join(' -> ')})` : detail,
+        };
+      }
+
+      // Any claim of success must be backed by a real browser call; models can make one up.
+      if (!acted) {
+        failures.push(model ? `${model}: ${NO_BROWSER}` : NO_BROWSER);
+        if (next) {
+          this.#options.log?.(`browser: ${model ?? 'default'} did not use the browser; escalating to ${next}`);
+          continue;
+        }
+        return {
+          status: 'error',
+          detail: models.length > 1 ? `All browser models failed (${failures.join(' -> ')})` : NO_BROWSER,
+        };
+      }
+      return { json };
     }
-    const status = statusOf(json);
-    if (status === 'needs_human' || status === 'error') return { status, detail: detailOf(json) ?? 'No reason given' };
-    // Any claim of success must be backed by a real browser call; models can make one up.
-    if (!usedBrowser(result.completedTools)) return { status: 'error', detail: NO_BROWSER };
-    return { json };
+
+    return { status: 'error', detail: 'No browser models configured' };
   }
 }
 
@@ -295,4 +422,65 @@ function importedPhotoUrls(value: unknown): string[] {
     if (urls.length === MAX_IMPORTED_PHOTOS) break;
   }
   return urls;
+}
+
+const COMP_STATUSES: Record<string, 'found' | 'not_found'> = {
+  found: 'found',
+  ok: 'found',
+  not_found: 'not_found',
+  none: 'not_found',
+  no_match: 'not_found',
+  no_matches: 'not_found',
+};
+
+export function parseSoldComp(json: JsonObject, query?: string): CompLookupResult {
+  const status = COMP_STATUSES[statusOf(json)];
+  const detail = detailOf(json);
+  const meta = { ...(query ? { query } : {}), ...(detail ? { detail } : {}) };
+  if (!status) return { status: 'error', ...meta, detail: `Unexpected status "${statusOf(json)}" from opencode` };
+  if (status === 'not_found') return { status: 'not_found', ...meta };
+
+  const rawUrl = optionalString(json['url']);
+  const link = rawUrl ? listingLink(rawUrl) : undefined;
+  if (!link || link.platform !== 'ebay') {
+    return { status: 'error', ...(query ? { query } : {}), detail: 'Comp link was not a valid eBay item URL' };
+  }
+
+  const problems: string[] = [];
+  const title = cleanTitle(optionalString(json['title']) ?? '');
+  if (!title) problems.push('no title');
+  const price = parsePrice(json['price']);
+  if (price === null) problems.push('no price');
+  if (problems.length > 0 || price === null) {
+    return { status: 'error', ...(query ? { query } : {}), detail: `Could not read the eBay comp: ${problems.join('; ')}` };
+  }
+
+  const comp: SoldComp = {
+    platform: 'ebay',
+    url: link.url,
+    platformItemId: link.platformItemId,
+    title,
+    price,
+  };
+  const soldAt = optionalString(json['soldAt']);
+  if (soldAt) comp.soldAt = soldAt.slice(0, 40);
+  const conditionText = optionalString(json['conditionText']);
+  if (conditionText) comp.conditionText = conditionText.slice(0, 100);
+  const condition =
+    parseCondition(json['condition']) ??
+    parseCondition(conditionText) ??
+    (/\b(used|pre-?owned|good)\b/i.test(`${conditionText ?? ''} ${String(json['condition'] ?? '')}`) ? 'Good' : null);
+  if (condition) comp.condition = condition;
+  const brand = optionalString(json['brand']);
+  if (brand && !/^(unbranded|no brand|generic|does not apply|n\/a)$/i.test(brand)) comp.brand = brand.slice(0, 100);
+  const categoryHint = optionalString(json['categoryHint']);
+  if (categoryHint) comp.categoryHint = categoryHint.slice(0, 200);
+  const shippingTier = parseShipping(json['shippingTier']);
+  if (shippingTier) comp.shippingTier = shippingTier;
+  const shippingNote = optionalString(json['shippingNote']);
+  if (shippingNote) comp.shippingNote = shippingNote.slice(0, 120);
+  const details = optionalString(json['details']);
+  if (details) comp.details = details.slice(0, 600);
+
+  return { status: 'found', comp, ...meta };
 }

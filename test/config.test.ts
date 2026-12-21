@@ -27,6 +27,7 @@ test('config defaults', () => {
   assert.deepEqual(config.platforms, ['ebay', 'mercari']);
   assert.equal(config.publishMode, 'draft');
   assert.equal(config.saleCheckIntervalMinutes, 20);
+  assert.equal(config.compTimeoutMs, 60_000);
   assert.equal(config.autoDelistDryRun, false);
   assert.match(config.dataDir, /data$/);
 });
@@ -41,6 +42,7 @@ test('config overrides', () => {
     AUTO_DELIST_DRY_RUN: 'true',
     OPENCODE_BIN: '/x/opencode',
     OPENCODE_DRAFT_MODEL: ' google/gemini-4-hydrogen , opencode/deepseek-v4.1-flash-free, , google/gemini-4-hydrogen, opencode/deepseek-v4.1-flash ',
+    OPENCODE_BROWSER_MODEL: 'google/gemini-3.8-flash, opencode/deepseek-v4.1-flash-free, opencode/deepseek-v4.1-flash',
   });
   assert.deepEqual(config.web, { port: 8080, host: '127.0.0.1', password: 'secret-web-password' });
   assert.equal(config.publishMode, 'live');
@@ -53,6 +55,12 @@ test('config overrides', () => {
     'opencode/deepseek-v4.1-flash',
   ]);
   assert.equal(config.draftModel, 'google/gemini-4-hydrogen');
+  assert.deepEqual(config.browserModels, [
+    'google/gemini-3.8-flash',
+    'opencode/deepseek-v4.1-flash-free',
+    'opencode/deepseek-v4.1-flash',
+  ]);
+  assert.equal(config.browserModel, 'google/gemini-3.8-flash');
 });
 
 test('config reports every problem at once, without echoing secrets', () => {

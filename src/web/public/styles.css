@@ -1071,6 +1071,36 @@ textarea {
 }
 
 /* Banners */
+.comp-inline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 4px;
+  font-size: 13px;
+}
+
+.comp-box {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.comp-title {
+  font-weight: 600;
+  font-size: 14px;
+  word-break: break-word;
+}
+
+.comp-url {
+  font-size: 13px;
+  word-break: break-all;
+}
+
 .notice-banner {
   padding: 10px 12px;
   border-radius: var(--radius-sm);

@@ -5,6 +5,7 @@ import { App } from './app.ts';
 import { OpencodeBrowser } from './browser.ts';
 import { ConfigError, loadConfig, loadEnvFile, PROJECT_ROOT } from './config.ts';
 import { OpencodeDraftWriter } from './draft.ts';
+import { findEbaySoldCompViaBrowse } from './ebay-comp.ts';
 import { GmailImapWatcher, ImapError } from './gmail-imap.ts';
 import { OpencodeCli } from './opencode.ts';
 import { formatReport, hasFailure, localChecks, runPreflight } from './preflight.ts';
@@ -118,7 +119,14 @@ async function main(): Promise<void> {
       queue,
       log,
       drafts: new OpencodeDraftWriter(runner, { models: config.draftModels, timeoutMs: config.draftTimeoutMs, platforms: config.platforms, log }),
-      browser: new OpencodeBrowser(runner, { model: config.browserModel, timeoutMs: config.browserTimeoutMs }),
+      browser: new OpencodeBrowser(runner, {
+        models: config.browserModels,
+        timeoutMs: config.browserTimeoutMs,
+        compTimeoutMs: config.compTimeoutMs,
+        minSiteGapMs: 2500,
+        compFinder: (item, note) => findEbaySoldCompViaBrowse(item, note, { timeoutMs: config.compTimeoutMs, log }),
+        log,
+      }),
       images: (url) => fetchRemoteImage(url),
       onUserMessage: (event) => void activity.record({ role: 'user', ...event }),
     },

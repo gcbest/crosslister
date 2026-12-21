@@ -36,8 +36,11 @@ export interface Config {
   /** Ordered draft models to try (first succeeds, or escalates to the next on failure). */
   draftModels: string[];
   draftModel?: string;
+  /** Ordered browser models to try (escalates only when safe, before any site mutation). */
+  browserModels: string[];
   browserModel?: string;
   draftTimeoutMs: number;
+  compTimeoutMs: number;
   browserTimeoutMs: number;
   dataDir: string;
   gmail?: GmailConfig;
@@ -133,6 +136,7 @@ export function loadConfig(env: Env = process.env): Config {
   }
 
   const draftModels = parseModelList(get('OPENCODE_DRAFT_MODEL'));
+  const browserModels = parseModelList(get('OPENCODE_BROWSER_MODEL'));
   const rawSaleCheckTimes = get('SALE_CHECK_TIMES');
   let saleCheckTimes: string[] = [];
   if (rawSaleCheckTimes) {
@@ -154,8 +158,10 @@ export function loadConfig(env: Env = process.env): Config {
     opencodeBin: get('OPENCODE_BIN') || defaultOpencodeBin(),
     draftModels,
     draftModel: draftModels[0],
-    browserModel: get('OPENCODE_BROWSER_MODEL') || undefined,
+    browserModels,
+    browserModel: browserModels[0],
     draftTimeoutMs: number('OPENCODE_DRAFT_TIMEOUT_SECONDS', 180, 10, 3600) * 1000,
+    compTimeoutMs: number('OPENCODE_COMP_TIMEOUT_SECONDS', 60, 10, 600) * 1000,
     browserTimeoutMs: number('OPENCODE_BROWSER_TIMEOUT_MINUTES', 20, 1, 120) * 60_000,
     dataDir: path.resolve(PROJECT_ROOT, get('DATA_DIR') || 'data'),
     gmail,

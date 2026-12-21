@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { MAX_STATUS_LENGTH, statusMessage } from '../src/messages.ts';
-import { DRAFT, makeListing, platform } from './helpers.ts';
+import { draftMessage, MAX_STATUS_LENGTH, statusMessage } from '../src/messages.ts';
+import { DRAFT, makeListing, platform, SOLD_COMP } from './helpers.ts';
 
 const many = (count: number, detail = '') =>
   Array.from({ length: count }, (_, i) =>
@@ -32,4 +32,11 @@ test('a single huge listing is cut to fit', () => {
   const text = statusMessage(many(2, 'x'.repeat(5000)), 0, 1000);
   assert.ok(text.length <= 1000, String(text.length));
   assert.match(text, /…\n\n…and 1 more$/);
+});
+
+test('draftMessage displays the eBay comp link when a comp was used', () => {
+  const withComp = draftMessage(DRAFT, 'draft', 'Draft', undefined, ['ebay', 'mercari'], SOLD_COMP);
+  assert.match(withComp, /eBay comp: Patagonia Better Sweater 1\/4 Zip Fleece Jacket Mens Navy L \(\$48 sold, 2026-12-18, Good\) https:\/\/www\.ebay\.com\/itm\/999999999999/);
+  const withoutComp = draftMessage(DRAFT, 'draft', 'Draft', undefined, ['ebay', 'mercari']);
+  assert.doesNotMatch(withoutComp, /eBay comp:/);
 });

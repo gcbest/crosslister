@@ -21,7 +21,7 @@ import {
 import type { JobQueue } from '../queue.ts';
 import type { ListingStore } from '../store.ts';
 import { CONDITIONS, SHIPPING_TIERS } from '../types.ts';
-import type { Draft, ImportState, Listing, ListingStatus, Logger, Platform, PlatformState, PublishMode } from '../types.ts';
+import type { Draft, ImportState, Listing, ListingStatus, Logger, Platform, PlatformState, PublishMode, SoldComp } from '../types.ts';
 import type { ActivityEntry, ActivityLog } from './activity.ts';
 import { AuthManager, isOriginAllowed } from './auth.ts';
 import { HttpError, parseMultipartUpload, readJsonBody } from './uploads.ts';
@@ -51,6 +51,7 @@ export interface WebListing {
   note: string;
   photos: WebPhoto[];
   draft: Draft | null;
+  comp?: SoldComp;
   status: ListingStatus;
   stage: string;
   open: boolean;
@@ -134,6 +135,7 @@ export function serializeListing(listing: Listing, preferredPlatforms: readonly 
       };
     }),
     draft: listing.draft,
+    ...(listing.comp ? { comp: listing.comp } : {}),
     status: listing.status,
     stage: listingStage(listing),
     open: isOpen(listing),

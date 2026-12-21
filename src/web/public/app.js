@@ -1014,6 +1014,22 @@ function renderDetailView(listingId) {
 
   const title = listing.draft?.title || listing.importFrom?.url || listing.note || 'Untitled item';
   const priceSummary = listing.draft ? formatDraftPrices(listing.draft, listing.trackedPlatforms) : '';
+  const hasCompLink = Boolean(listing.comp && /^https:\/\//i.test(listing.comp.url));
+  const headerComp = hasCompLink
+    ? el('div', { className: 'comp-inline' }, [
+        el('span', { className: 'pill pill-accent', text: 'eBay Comp' }),
+        el('span', {
+          className: 'muted',
+          text: `${formatPrice(listing.comp.price)} sold${listing.comp.soldAt ? ` · ${listing.comp.soldAt}` : ''}`,
+        }),
+        el('a', {
+          href: listing.comp.url,
+          target: '_blank',
+          rel: 'noopener noreferrer',
+          text: 'View comp ↗',
+        }),
+      ])
+    : null;
 
   const header = el('div', { className: 'card stack-sm' }, [
     el('div', { className: 'row-between' }, [
@@ -1025,6 +1041,7 @@ function renderDetailView(listingId) {
       priceSummary ? el('span', { className: 'price-text', text: priceSummary }) : null,
       el('span', { className: 'muted', text: `ID ${listing.id}` }),
     ]),
+    headerComp,
   ]);
 
   const platformsCard = renderPlatformsCard(listing);
@@ -1470,7 +1487,7 @@ function renderActionsCard(listing) {
     if (listing.status === 'drafting') {
       statusNote = listing.importFrom
         ? 'Importing listing details… Actions will appear once finished.'
-        : 'Generating draft from your photos… Actions will appear once ready.';
+        : 'Finding a recently sold eBay comp and generating draft from your photos… Actions will appear once ready.';
     } else if (listing.status === 'publishing') {
       statusNote = listing.cancelRequested
         ? 'Stopping after the current site finishes…'
@@ -1570,6 +1587,33 @@ function renderPhotosCard(listing) {
     ]),
     addInput,
     listing.photos.length > 0 ? grid : el('p', { className: 'muted', text: 'No photos saved yet.' }),
+  ]);
+}
+
+function renderCompBox(comp) {
+  if (!comp || !/^https:\/\//i.test(comp.url)) return null;
+  const metaParts = [`${formatPrice(comp.price)} sold`];
+  if (comp.soldAt) metaParts.push(comp.soldAt);
+  if (comp.condition) metaParts.push(comp.condition);
+  if (comp.shippingNote) metaParts.push(comp.shippingNote);
+
+  return el('div', { className: 'comp-box' }, [
+    el('div', { className: 'row-between' }, [
+      el('span', { className: 'pill pill-accent', text: 'eBay Sold Comp' }),
+      el('span', { className: 'muted', text: metaParts.join(' · ') }),
+    ]),
+    el('div', { className: 'comp-title', text: comp.title }),
+    el('a', {
+      className: 'comp-url',
+      href: comp.url,
+      target: '_blank',
+      rel: 'noopener noreferrer',
+      text: comp.url,
+    }),
+    el('div', {
+      className: 'muted',
+      text: 'Pulled from eBay sold listings; similar values are used on other sites.',
+    }),
   ]);
 }
 
@@ -1717,6 +1761,7 @@ function renderDraftEditorCard(listing) {
     },
     [
       el('div', { className: 'card-header' }, [el('h3', { text: 'Draft Details' })]),
+      renderCompBox(listing.comp),
       staleBanner,
       el('label', { className: 'field' }, [el('span', {}, ['Title', titleCount]), titleInput]),
       el('div', { className: 'grid-2' }, [

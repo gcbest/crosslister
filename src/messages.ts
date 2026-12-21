@@ -6,7 +6,7 @@ import {
   listingPlatforms,
   PLATFORM_NAMES,
 } from './platforms.ts';
-import type { Draft, Listing, Platform, PlatformState } from './types.ts';
+import type { Draft, Listing, Platform, PlatformState, SoldComp } from './types.ts';
 
 export function formatPrice(price: number): string {
   return `$${Number.isInteger(price) ? price : price.toFixed(2)}`;
@@ -31,12 +31,20 @@ export function listingTitle(listing: Listing): string {
   return listing.draft?.title ?? 'Untitled item';
 }
 
+export function formatCompLine(comp: SoldComp): string {
+  const details = [`${formatPrice(comp.price)} sold`];
+  if (comp.soldAt) details.push(comp.soldAt);
+  if (comp.condition) details.push(comp.condition);
+  return `eBay comp: ${comp.title} (${details.join(', ')}) ${comp.url}`;
+}
+
 export function draftMessage(
   draft: Draft,
   mode: string,
   heading = 'Draft',
   footer?: string,
   platforms: readonly Platform[] = DEFAULT_PLATFORMS,
+  comp?: SoldComp,
 ): string {
   const lines = [
     `${heading}:`,
@@ -47,6 +55,7 @@ export function draftMessage(
     `Category: ${draft.categoryHint}`,
     `Shipping: ${draft.shippingTier}`,
     `Flaws: ${draft.flaws ?? 'none'}`,
+    ...(comp ? [formatCompLine(comp)] : []),
     '',
     draft.description,
     '',

@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { test } from 'node:test';
 import { photoFilename } from '../src/photos.ts';
 import type { PublishResult } from '../src/types.ts';
-import { DRAFT, harness, makeListing, photoUpload, platform } from './helpers.ts';
+import { DRAFT, harness, makeListing, photoUpload, platform, SOLD_COMP } from './helpers.ts';
 
 const unlisted = (extra = {}) => makeListing({ status: 'review', mode: 'draft', platforms: { ebay: platform('pending'), mercari: platform('pending') }, ...extra });
 
@@ -21,7 +21,104 @@ test('photos become a draft', async (t) => {
   assert.equal(last.listingId, listing.id);
   assert.match(last.text, /Title: Patagonia/);
   assert.match(last.text, /Coats & Jackets/);
-  assert.deepEqual(h.browser.calls, [], 'nothing is published without a go');
+  assert.deepEqual(h.browser.calls, ['comp ebay'], 'only eBay comp lookup runs without a go');
+});
+
+test('drafting looks up an eBay sold comp, uses it for drafting, displays the link, and applies similar values to other sites', async (t) => {
+  const h = await harness(t, { platforms: ['mercari', 'etsy'], publishMode: 'draft' });
+  h.browser.onFindSoldComp = () => ({ status: 'found', comp: SOLD_COMP });
+  h.drafts.onCreate = async (comp) =>
+    comp
+      ? {
+          ...DRAFT,
+          title: 'Patagonia Better Sweater 1/4 Zip Fleece Jacket Mens Navy',
+          price: comp.price,
+          categoryHint: comp.categoryHint ?? DRAFT.categoryHint,
+        }
+      : { ...DRAFT, price: 30 };
+
+  const created = await h.app.createListingFromPhotos([photoUpload('front.jpg')], 'size large');
+  await h.app.idle();
+
+  // Even when only targeting Mercari and Etsy, comp lookup pulls strictly from eBay
+  assert.deepEqual(h.browser.calls, ['comp ebay']);
+  assert.equal(h.browser.compQueries.length, 1);
+  assert.equal(h.browser.compQueries[0]!.note, 'size large');
+
+  // Two draft calls: initial identification, then drafting with the eBay sold comp
+  assert.equal(h.drafts.created.length, 2);
+  assert.equal(h.drafts.created[0]!.comp, undefined);
+  assert.deepEqual(h.drafts.created[1]!.comp, SOLD_COMP);
+  assert.deepEqual(h.drafts.created[1]!.platforms, ['mercari', 'etsy']);
+
+  const listing = h.listing(created.id);
+  assert.equal(listing.status, 'review');
+  assert.deepEqual(listing.comp, SOLD_COMP);
+  assert.equal(listing.draft!.price, 48);
+  assert.equal(listing.draft!.categoryHint, SOLD_COMP.categoryHint);
+
+  const last = h.posts.items.at(-1)!;
+  assert.match(last.text, /eBay comp: Patagonia Better Sweater 1\/4 Zip Fleece Jacket Mens Navy L \(\$48 sold, 2026-12-18, Good\) https:\/\/www\.ebay\.com\/itm\/999999999999/);
+
+  // Publishing uses the comp-informed values on the other sites
+  const publishedDrafts: Record<string, { price: number; categoryHint: string }> = {};
+  h.browser.onPublish = (item, on) => {
+    publishedDrafts[on] = { price: item.draft!.price, categoryHint: item.draft!.categoryHint };
+    return { status: 'draft' };
+  };
+  await h.command('go', created.id);
+  assert.deepEqual(h.browser.calls, ['comp ebay', 'publish mercari draft', 'publish etsy draft']);
+  assert.deepEqual(publishedDrafts, {
+    mercari: { price: 48, categoryHint: SOLD_COMP.categoryHint! },
+    etsy: { price: 48, categoryHint: SOLD_COMP.categoryHint! },
+  });
+});
+
+test('comp lookup failures, needs_human, and refinement failures fall back cleanly to the initial draft', async (t) => {
+  // needs_human during eBay comp lookup still produces a reviewable draft and warns about Chrome
+  const human = await harness(t);
+  human.browser.onFindSoldComp = () => ({ status: 'needs_human', detail: 'CAPTCHA on eBay' });
+  const c1 = await human.app.createListingFromPhotos([photoUpload('a.jpg')]);
+  await human.app.idle();
+  assert.equal(human.listing(c1.id).status, 'review');
+  assert.equal(human.listing(c1.id).comp, undefined);
+  assert.match(human.posts.items.at(-1)!.text, /eBay comp lookup needs you in Chrome[\s\S]*CAPTCHA on eBay[\s\S]*Draft:/);
+
+  // Thrown error during comp lookup falls back cleanly
+  const errored = await harness(t);
+  errored.browser.onFindSoldComp = () => {
+    throw new Error('browser disconnected');
+  };
+  const c2 = await errored.app.createListingFromPhotos([photoUpload('a.jpg')]);
+  await errored.app.idle();
+  assert.equal(errored.listing(c2.id).status, 'review');
+  assert.equal(errored.listing(c2.id).comp, undefined);
+  assert.match(errored.posts.items.at(-1)!.text, /Could not look up an eBay sold comp \(browser disconnected\)/);
+
+  // If re-drafting with the comp fails, keeps the initial draft and reports the comp link
+  const refineFail = await harness(t);
+  refineFail.browser.onFindSoldComp = () => ({ status: 'found', comp: SOLD_COMP });
+  refineFail.drafts.onCreate = async (comp) => {
+    if (comp) throw new Error('rate limit');
+    return { ...DRAFT };
+  };
+  const c3 = await refineFail.app.createListingFromPhotos([photoUpload('a.jpg')]);
+  await refineFail.app.idle();
+  assert.equal(refineFail.listing(c3.id).status, 'review');
+  assert.equal(refineFail.listing(c3.id).draft!.title, DRAFT.title);
+  assert.equal(refineFail.listing(c3.id).comp, undefined);
+  assert.match(refineFail.posts.items.at(-1)!.text, /Found eBay comp \(https:\/\/www\.ebay\.com\/itm\/999999999999\), but could not apply it \(rate limit\)/);
+
+  // Multi-candidate vision selection records the chosen comp (and handles null when none match)
+  const secondComp = { ...SOLD_COMP, url: 'https://www.ebay.com/itm/888888888888', platformItemId: '888888888888', price: 42 };
+  const multi = await harness(t);
+  multi.browser.onFindSoldComp = () => ({ status: 'found', comp: SOLD_COMP, candidates: [SOLD_COMP, secondComp] });
+  multi.drafts.onCreateFromCandidates = async (candidates) => ({ draft: { ...DRAFT, price: candidates[1]!.price }, comp: candidates[1] });
+  const c4 = await multi.app.createListingFromPhotos([photoUpload('a.jpg')]);
+  await multi.app.idle();
+  assert.equal(multi.listing(c4.id).comp?.url, secondComp.url);
+  assert.equal(multi.listing(c4.id).draft?.price, 42);
+  assert.match(multi.posts.items.at(-1)!.text, /https:\/\/www\.ebay\.com\/itm\/888888888888/);
 });
 
 test('a failed draft can be retried', async (t) => {

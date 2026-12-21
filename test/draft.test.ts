@@ -1,10 +1,19 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { cleanTitle, createPrompt, OpencodeDraftWriter, parseCondition, parseShipping, validateDraft } from '../src/draft.ts';
+import {
+  cleanTitle,
+  createFromCandidatesPrompt,
+  createPrompt,
+  OpencodeDraftWriter,
+  parseCondition,
+  parseShipping,
+  validateDraft,
+  validateDraftWithSelection,
+} from '../src/draft.ts';
 import { findJsonObjects } from '../src/json.ts';
 import { OpencodeShutdownError } from '../src/opencode.ts';
 import type { OpencodeRequest, OpencodeRunner } from '../src/opencode.ts';
-import { DRAFT } from './helpers.ts';
+import { DRAFT, SOLD_COMP } from './helpers.ts';
 
 function runner(text: string) {
   const requests: OpencodeRequest[] = [];
@@ -141,4 +150,47 @@ test('escalation stops on shutdown or non-edit revise response, and summarizes w
     new OpencodeDraftWriter(allFailRunner, { models: ['m/1', 'm/2'], timeoutMs: 1000 }).create(['/p/1.jpg'], ''),
     /All draft models failed \(m\/1: m\/1 down -> m\/2: m\/2 down\)/,
   );
+});
+
+test('createPrompt and writer incorporate an eBay sold comp without leaking its URL', async () => {
+  const prompt = createPrompt('minor pilling', ['mercari', 'etsy'], SOLD_COMP);
+  assert.match(prompt, /Comparable recently sold eBay listing/);
+  assert.match(prompt, /"soldPriceUsd": 48/);
+  assert.match(prompt, /Patagonia Better Sweater 1\/4 Zip Fleece Jacket Mens Navy L/);
+  assert.match(prompt, /Mercari and Etsy/);
+  assert.match(prompt, /seller's note still wins/);
+  assert.match(prompt, /Never mention eBay, comparable listings, or URLs/);
+  assert.doesNotMatch(prompt, /999999999999/, 'comp URL and item ID are omitted so they are not pasted into descriptions');
+
+  const { writer, requests } = runner(JSON.stringify({ ...DRAFT, price: 46 }));
+  const draft = await writer.create(['/p/1.jpg'], 'minor pilling', SOLD_COMP, ['mercari', 'etsy']);
+  assert.equal(draft.price, 46);
+  assert.equal(requests[0]!.title, 'crosslister: draft with comp');
+  assert.match(requests[0]!.prompt, /Comparable recently sold eBay listing/);
+  assert.match(requests[0]!.prompt, /Mercari and Etsy/);
+});
+
+test('createFromCandidates lets the vision model pick the best matching verified comp without leaking URLs', async () => {
+  const secondComp = {
+    ...SOLD_COMP,
+    url: 'https://www.ebay.com/itm/888888888888',
+    platformItemId: '888888888888',
+    title: 'Patagonia Better Sweater Quarter Zip Navy',
+    price: 42,
+  };
+  const candidates = [SOLD_COMP, secondComp];
+  const prompt = createFromCandidatesPrompt('', ['ebay', 'mercari'], candidates);
+  assert.match(prompt, /Candidate recently sold eBay listings/);
+  assert.match(prompt, /"compNumber": 2/);
+  assert.match(prompt, /"selectedComp"/);
+  assert.doesNotMatch(prompt, /999999999999|888888888888/);
+
+  assert.equal(validateDraftWithSelection({ ...DRAFT, selectedComp: 2 }, candidates).comp?.url, secondComp.url);
+  assert.equal(validateDraftWithSelection({ ...DRAFT, selectedComp: null }, candidates).comp, undefined);
+  assert.equal(validateDraftWithSelection({ ...DRAFT, selectedComp: 99 }, candidates).comp, undefined);
+
+  const { writer } = runner(JSON.stringify({ ...DRAFT, price: 42, selectedComp: 2 }));
+  const picked = await writer.createFromCandidates(['/p/1.jpg'], '', candidates, ['ebay', 'mercari']);
+  assert.equal(picked.draft.price, 42);
+  assert.deepEqual(picked.comp, secondComp);
 });

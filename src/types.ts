@@ -32,6 +32,35 @@ export interface Draft {
   flaws?: string;
 }
 
+/** A recently sold comparable item found on eBay to guide drafting. */
+export interface SoldComp {
+  platform: 'ebay';
+  /** Canonical https eBay listing URL used as the comparable item. */
+  url: string;
+  platformItemId?: string;
+  title: string;
+  price: number;
+  soldAt?: string;
+  condition?: Condition;
+  conditionText?: string;
+  brand?: string;
+  categoryHint?: string;
+  shippingTier?: ShippingTier;
+  shippingNote?: string;
+  /** Short factual details or item specifics read from the comp page. */
+  details?: string;
+}
+
+/** Result of searching eBay for the closest matching recently sold comparable item. */
+export interface CompLookupResult {
+  status: 'found' | 'not_found' | 'needs_human' | 'error';
+  comp?: SoldComp;
+  /** Top verified recently sold eBay candidates (closest first) for vision-model confirmation. */
+  candidates?: SoldComp[];
+  query?: string;
+  detail?: string;
+}
+
 /** What the item costs on this site. */
 export function priceForPlatform(draft: Draft, platform: Platform): number {
   return draft.platformPrices?.[platform] ?? draft.price;
@@ -111,6 +140,8 @@ export interface Listing {
   note: string;
   photos: string[];
   draft: Draft | null;
+  /** Recently sold eBay comparable item used when generating the draft, if one was found. */
+  comp?: SoldComp;
   status: ListingStatus;
   mode: PublishMode;
   cancelRequested?: boolean;
@@ -180,11 +211,20 @@ export interface BrowserAgent {
   delist(listing: Listing, platform: Platform): Promise<DelistResult>;
   /** Reads one existing listing. Read-only: changes nothing on the site. */
   importListing(url: string, platform: Platform): Promise<ImportResult>;
+  /** Searches eBay recently sold listings for the closest matching comparable item. Read-only. */
+  findSoldComp(item: Draft, note?: string): Promise<CompLookupResult>;
 }
 
 /** Everything the app asks of a vision/text model. */
 export interface DraftWriter {
-  create(photos: string[], note: string): Promise<Draft>;
+  create(photos: string[], note: string, comp?: SoldComp, platforms?: readonly Platform[]): Promise<Draft>;
+  /** Picks the closest matching eBay sold comp from verified candidates and drafts the item in one pass. */
+  createFromCandidates?(
+    photos: string[],
+    note: string,
+    candidates: readonly SoldComp[],
+    platforms?: readonly Platform[],
+  ): Promise<{ draft: Draft; comp?: SoldComp }>;
   revise(draft: Draft, instruction: string, photos?: string[]): Promise<Draft>;
 }
 

@@ -65,7 +65,7 @@ export async function runPreflight(deps: PreflightDeps = {}): Promise<CheckResul
 
 /** Checks that need neither network services nor a valid configuration. Never throws, and never runs a model. */
 export async function localChecks(deps: PreflightDeps = {}): Promise<CheckResult[]> {
-  const checks = await Promise.all([checkOpencode(deps), checkDraftModel(deps), checkBrowse(deps)]);
+  const checks = await Promise.all([checkOpencode(deps), checkDraftModel(deps), checkBrowserModel(deps), checkBrowse(deps)]);
   return checks.flat();
 }
 
@@ -132,6 +132,11 @@ async function checkDraftModel(deps: PreflightDeps): Promise<CheckResult> {
       };
 }
 
+async function checkBrowserModel(deps: PreflightDeps): Promise<CheckResult[]> {
+  const models = parseModelList((deps.env ?? process.env)['OPENCODE_BROWSER_MODEL'] ?? '');
+  return models.length > 0 ? [{ name: 'Browser model', status: 'pass', detail: models.join(' -> ') }] : [];
+}
+
 async function checkBrowse(deps: PreflightDeps): Promise<CheckResult> {
   const name = 'OpenCode Browse';
   const bin = findBrowse(deps);
@@ -146,7 +151,11 @@ async function checkBrowse(deps: PreflightDeps): Promise<CheckResult> {
 }
 
 function findBrowse({ env = process.env, homeDir = homedir() }: PreflightDeps): string | undefined {
-  const folders = [...(env['PATH'] ?? '').split(path.delimiter).filter(Boolean), path.join(homeDir, '.opencode', 'bin')];
+  const folders = [
+    ...(env['PATH'] ?? '').split(path.delimiter).filter(Boolean),
+    path.join(homeDir, '.opencode', 'bin'),
+    path.join(homeDir, '.bun', 'bin'),
+  ];
   return folders.map((folder) => path.join(folder, 'browse')).find(isExecutable);
 }
 

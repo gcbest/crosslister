@@ -11,6 +11,7 @@ import {
 import type { PriceChange, ThreadCommand } from './commands.ts';
 import { cleanTitle, parseCondition, parsePrice, parseShipping } from './draft.ts';
 import { channelHelp, draftMessage, isOpen, listingStage, photoList, platformLines } from './messages.ts';
+import { OpencodeShutdownError } from './opencode.ts';
 import { nextPhotoIndex, savePhotoBuffers, savePhotos } from './photos.ts';
 import type { UploadedPhoto } from './photos.ts';
 import {
@@ -32,6 +33,7 @@ import type { ListingStore } from './store.ts';
 import { priceForPlatform } from './types.ts';
 import type {
   BrowserAgent,
+  CompLookupResult,
   Draft,
   DraftWriter,
   ImportResult,
@@ -42,6 +44,7 @@ import type {
   PlatformState,
   Poster,
   PublishMode,
+  SoldComp,
 } from './types.ts';
 import { itemIdFromUrl, normalizeItemId, normalizeUrl, platformUrl } from './urls.ts';
 
@@ -249,7 +252,10 @@ export class App {
     if (saved.failures.length > 0) {
       await this.#say(`Skipped ${saved.failures.length} photo(s):\n${saved.failures.join('\n')}`, id);
     }
-    await this.#say(`Got ${saved.photos.length} photo${saved.photos.length === 1 ? '' : 's'}. Drafting...`, id);
+    await this.#say(
+      `Got ${saved.photos.length} photo${saved.photos.length === 1 ? '' : 's'}. Looking up a recently sold eBay comp and drafting...`,
+      id,
+    );
     this.#run('draft', () => this.#draft(listing));
     return listing;
   }
@@ -515,7 +521,7 @@ export class App {
           : unfinished
             ? `Reply "update" to push changes to ${onSiteNames}, or "go" / "retry" for the rest.`
             : `Reply "update" to push these changes to ${onSiteNames}.`;
-      await this.#say(draftMessage(next, this.#options.publishMode, 'Updated draft', footer, this.#platforms), updated.id);
+      await this.#say(draftMessage(next, this.#options.publishMode, 'Updated draft', footer, this.#platforms, updated.comp), updated.id);
       result = { listing: updated };
     });
     return result;
@@ -710,17 +716,65 @@ export class App {
     try {
       const photos = listing.photos;
       if (photos.length === 0) throw new Error('No photos available to draft.');
-      const draft = await drafts.create(photos, listing.note);
+      const targets = listingPlatforms(listing, this.#platforms);
+      const initialDraft = await drafts.create(photos, listing.note, undefined, targets);
+      if (store.get(listing.id)?.status !== 'drafting') return; // closed meanwhile
+
+      const compResult = await this.#findSoldComp(listing.id, initialDraft, listing.note);
+      if (store.get(listing.id)?.status !== 'drafting') return;
+
+      let draft = initialDraft;
+      let comp: SoldComp | undefined;
+      let compNote: string | undefined;
+
+      if (compResult.status === 'found' && (compResult.comp || (compResult.candidates && compResult.candidates.length > 0))) {
+        try {
+          if (compResult.candidates && compResult.candidates.length > 0 && drafts.createFromCandidates) {
+            const picked = await drafts.createFromCandidates(photos, listing.note, compResult.candidates, targets);
+            draft = picked.draft;
+            comp = picked.comp;
+            if (!comp) {
+              compNote = 'No close recently sold eBay comp matched the photos; drafted from your photos and note.';
+            }
+          } else if (compResult.comp) {
+            draft = await drafts.create(photos, listing.note, compResult.comp, targets);
+            comp = compResult.comp;
+          }
+        } catch (error) {
+          if (error instanceof OpencodeShutdownError) throw error;
+          const reason = error instanceof Error ? error.message : String(error);
+          log(`draft ${listing.id}: comp refinement failed (${reason}); keeping initial draft`);
+          const urlHint = compResult.comp ? ` (${compResult.comp.url})` : '';
+          compNote = `Found eBay comp${urlHint}, but could not apply it (${reason}); drafted from your photos and note instead.`;
+        }
+      } else if (compResult.status === 'needs_human') {
+        const detail = compResult.detail ?? 'verification required';
+        compNote = `eBay comp lookup needs you in Chrome (the tab is still open): ${detail}. Drafted from your photos and note instead.`;
+      } else if (compResult.status === 'not_found') {
+        compNote = 'No close recently sold eBay comp was found; drafted from your photos and note.';
+      } else if (compResult.status === 'error') {
+        const detail = compResult.detail ?? 'lookup failed';
+        log(`comp ${listing.id}: ${detail}`);
+        compNote = `Could not look up an eBay sold comp (${detail}); drafted from your photos and note.`;
+      }
+
       const updated = await store.update(listing.id, (current) => {
         if (current.status !== 'drafting') return; // closed meanwhile
         current.draft = draft;
+        if (comp) current.comp = comp;
+        else delete current.comp;
         current.status = 'review';
       });
       if (updated.status !== 'review') return;
-      await this.#say(
-        draftMessage(draft, this.#options.publishMode, 'Draft', undefined, listingPlatforms(updated, this.#platforms)),
-        listing.id,
+      const body = draftMessage(
+        draft,
+        this.#options.publishMode,
+        'Draft',
+        undefined,
+        listingPlatforms(updated, this.#platforms),
+        comp,
       );
+      await this.#say(compNote ? `${compNote}\n\n${body}` : body, listing.id);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       log(`draft ${listing.id}: ${reason}`);
@@ -729,6 +783,34 @@ export class App {
       });
       if (updated.status !== 'error') return;
       await this.#say(`Could not draft this: ${reason}\nReply "retry" to try again.`, listing.id);
+    }
+  }
+
+  /** Searches eBay sold listings in the single browser queue; never blocks drafting on failure. */
+  async #findSoldComp(listingId: string, item: Draft, note: string): Promise<CompLookupResult> {
+    const { store, queue, browser, log } = this.#deps;
+    try {
+      const result = await queue.run(async () => {
+        if (store.get(listingId)?.status !== 'drafting') return undefined;
+        try {
+          return await browser.findSoldComp(item, note);
+        } catch (error) {
+          return {
+            status: 'error',
+            detail: error instanceof Error ? error.message : String(error),
+          } satisfies CompLookupResult;
+        }
+      });
+      if (!result) return { status: 'not_found' };
+      log(
+        `comp ebay ${listingId}: ${result.status}${result.comp ? ` (${result.comp.url})` : result.detail ? ` (${result.detail})` : ''}`,
+      );
+      return result;
+    } catch (error) {
+      return {
+        status: 'error',
+        detail: `did not run: ${error instanceof Error ? error.message : String(error)}`,
+      };
     }
   }
 
@@ -1068,7 +1150,7 @@ export class App {
       const updated = await this.#deps.store.update(listing.id, (current) => {
         current.status = 'drafting';
       });
-      await this.#say('Drafting again...', listing.id);
+      await this.#say('Looking up an eBay comp and drafting again...', listing.id);
       this.#run('retry draft', () => this.#draft(updated));
       return;
     }
@@ -1226,7 +1308,7 @@ export class App {
 
     if (problems.length > 0) {
       const head = photoPrefix ? `${photoPrefix}\n` : '';
-      return say(`${head}${problems.join('\n')}\n\n${draftMessage(draft, this.#options.publishMode, 'Draft', footer, this.#platforms)}`);
+      return say(`${head}${problems.join('\n')}\n\n${draftMessage(draft, this.#options.publishMode, 'Draft', footer, this.#platforms, currentListing.comp)}`);
     }
     if (command.update && !wantsAiEdit) {
       if (photoPrefix) await say(photoPrefix);
@@ -1248,7 +1330,7 @@ export class App {
     // An AI-made change is always shown before anything is published or pushed.
     if (editing) {
       const prefix = photoPrefix ? `${photoPrefix}\n\n` : '';
-      return say(`${prefix}${draftMessage(draft, this.#options.publishMode, 'Updated draft', footer, this.#platforms)}`);
+      return say(`${prefix}${draftMessage(draft, this.#options.publishMode, 'Updated draft', footer, this.#platforms, currentListing.comp)}`);
     }
     if (photosChanged) {
       const next = onSite.length > 0 ? `Reply "update" to sync the photos on ${onSiteNames}.` : 'These will be used when you reply "go".';

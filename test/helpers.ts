@@ -10,6 +10,7 @@ import type { DownloadedImage } from '../src/remote-images.ts';
 import { ListingStore } from '../src/store.ts';
 import type {
   BrowserAgent,
+  CompLookupResult,
   DelistResult,
   Draft,
   DraftWriter,
@@ -21,6 +22,7 @@ import type {
   PublishMode,
   PublishResult,
   SalesResult,
+  SoldComp,
   UpdateResult,
 } from '../src/types.ts';
 import { itemIdFromUrl } from '../src/urls.ts';
@@ -34,6 +36,22 @@ export const DRAFT: Draft = {
   categoryHint: 'Men > Coats & Jackets',
   shippingTier: 'medium',
   flaws: 'Slight scuff on back',
+};
+
+export const SOLD_COMP: SoldComp = {
+  platform: 'ebay',
+  url: 'https://www.ebay.com/itm/999999999999',
+  platformItemId: '999999999999',
+  title: 'Patagonia Better Sweater 1/4 Zip Fleece Jacket Mens Navy L',
+  price: 48,
+  soldAt: '2026-12-18',
+  condition: 'Good',
+  conditionText: 'Pre-owned',
+  brand: 'Patagonia',
+  categoryHint: "Clothing, Shoes & Accessories > Men > Men's Clothing > Coats, Jackets & Vests",
+  shippingTier: 'medium',
+  shippingNote: '$8.95 USPS Ground Advantage',
+  details: 'Size L, 100% polyester sweater-knit fleece, navy blue',
 };
 
 export function tempDir(t: TestContext): string {
@@ -81,15 +99,30 @@ export class FakePosts {
 }
 
 export class FakeDrafts implements DraftWriter {
-  created: { photos: string[]; note: string }[] = [];
+  created: { photos: string[]; note: string; comp?: SoldComp; candidates?: readonly SoldComp[]; platforms?: readonly Platform[] }[] = [];
   revised: string[] = [];
   revisedPhotos: string[][] = [];
-  onCreate: () => Promise<Draft> = async () => ({ ...DRAFT });
+  onCreate: (comp?: SoldComp, platforms?: readonly Platform[]) => Promise<Draft> = async () => ({ ...DRAFT });
+  onCreateFromCandidates?: (
+    candidates: readonly SoldComp[],
+    platforms?: readonly Platform[],
+  ) => Promise<{ draft: Draft; comp?: SoldComp }>;
   onRevise: (draft: Draft, instruction: string, photos?: string[]) => Promise<Draft> = async (draft) => ({ ...draft, title: 'Revised by AI' });
 
-  create(photos: string[], note: string): Promise<Draft> {
-    this.created.push({ photos, note });
-    return this.onCreate();
+  create(photos: string[], note: string, comp?: SoldComp, platforms?: readonly Platform[]): Promise<Draft> {
+    this.created.push({ photos, note, ...(comp ? { comp } : {}), ...(platforms ? { platforms } : {}) });
+    return this.onCreate(comp, platforms);
+  }
+  async createFromCandidates(
+    photos: string[],
+    note: string,
+    candidates: readonly SoldComp[],
+    platforms?: readonly Platform[],
+  ): Promise<{ draft: Draft; comp?: SoldComp }> {
+    this.created.push({ photos, note, candidates, ...(platforms ? { platforms } : {}) });
+    if (this.onCreateFromCandidates) return this.onCreateFromCandidates(candidates, platforms);
+    const chosen = candidates[0];
+    return { draft: await this.onCreate(chosen, platforms), ...(chosen ? { comp: chosen } : {}) };
   }
   revise(draft: Draft, instruction: string, photos: string[] = []): Promise<Draft> {
     this.revised.push(instruction);
@@ -100,6 +133,7 @@ export class FakeDrafts implements DraftWriter {
 
 export class FakeBrowser implements BrowserAgent {
   calls: string[] = [];
+  compQueries: { item: Draft; note: string }[] = [];
   updatedPhotos: { platform: Platform; photos: string[]; sync: PhotoSync | undefined }[] = [];
   concurrent = 0;
   maxConcurrent = 0;
@@ -117,6 +151,8 @@ export class FakeBrowser implements BrowserAgent {
   onDelist: (listing: Listing, on: Platform) => DelistResult | Promise<DelistResult> = () => ({ status: 'delisted' });
   /** By default the listing is live, with the details of DRAFT and two photos. */
   onImport: (url: string, on: Platform) => ImportResult | Promise<ImportResult> = (url, on) => importedListing(url, on);
+  /** By default returns not_found unless a test configures a comp. */
+  onFindSoldComp: (item: Draft, note: string) => CompLookupResult | Promise<CompLookupResult> = () => ({ status: 'not_found' });
 
   publish(listing: Listing, on: Platform, mode: PublishMode): Promise<PublishResult> {
     return this.#record(`publish ${on} ${mode}`, () => this.onPublish(listing, on, mode));
@@ -133,6 +169,10 @@ export class FakeBrowser implements BrowserAgent {
   }
   importListing(url: string, on: Platform): Promise<ImportResult> {
     return this.#record(`import ${on} ${url}`, () => this.onImport(url, on));
+  }
+  findSoldComp(item: Draft, note = ''): Promise<CompLookupResult> {
+    this.compQueries.push({ item, note });
+    return this.#record('comp ebay', () => this.onFindSoldComp(item, note));
   }
   async #record<T>(call: string, work: () => T | Promise<T>): Promise<T> {
     this.calls.push(call);

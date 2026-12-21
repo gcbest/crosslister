@@ -206,7 +206,7 @@ test('3-platform photo workflow: publish, per-site price, update, selective deli
   assert.match(h.posts.items.at(-1)!.text, /publish live on eBay, Mercari, and Etsy/);
 
   await h.command('etsy $52, go', created.id);
-  assert.deepEqual(h.browser.calls, ['publish ebay live', 'publish mercari live', 'publish etsy live']);
+  assert.deepEqual(h.browser.calls, ['comp ebay', 'publish ebay live', 'publish mercari live', 'publish etsy live']);
   assert.deepEqual(askedPrices, { ebay: 45, mercari: 45, etsy: 52 });
   assert.equal(h.listing(created.id).platforms.etsy?.status, 'published');
 
