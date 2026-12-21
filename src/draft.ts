@@ -1,8 +1,9 @@
 import { optionalString, parseLastJson } from './json.ts';
 import type { JsonObject } from './json.ts';
+import { OpencodeShutdownError } from './opencode.ts';
 import type { OpencodeRunner } from './opencode.ts';
 import { DEFAULT_PLATFORMS, formatPlatformList } from './platforms.ts';
-import type { Condition, Draft, DraftWriter, Platform, ShippingTier } from './types.ts';
+import type { Condition, Draft, DraftWriter, Logger, Platform, ShippingTier } from './types.ts';
 
 export const MAX_TITLE = 80;
 export const DRAFT_AGENT = 'crosslister-draft';
@@ -115,8 +116,11 @@ ${SCHEMA}`;
 
 export interface OpencodeDraftOptions {
   model?: string;
+  /** Ordered escalation list of models to try; overrides `model` when non-empty. */
+  models?: readonly string[];
   timeoutMs: number;
   platforms?: readonly Platform[];
+  log?: Logger;
 }
 
 export class OpencodeDraftWriter implements DraftWriter {
@@ -139,18 +143,52 @@ export class OpencodeDraftWriter implements DraftWriter {
   }
 
   revise(draft: Draft, instruction: string, photos: string[] = []): Promise<Draft> {
-    return this.#ask(revisePrompt(draft, instruction, photos.length > 0), 'crosslister: revise draft', photos);
+    return this.#ask(
+      revisePrompt(draft, instruction, photos.length > 0),
+      'crosslister: revise draft',
+      photos,
+      (error) => error instanceof Error && /^not an edit$/i.test(error.message),
+    );
   }
 
-  async #ask(prompt: string, title: string, files: string[] = []): Promise<Draft> {
-    const result = await this.#runner.run({
-      prompt,
-      title,
-      files,
-      agent: DRAFT_AGENT,
-      model: this.#options.model,
-      timeoutMs: this.#options.timeoutMs,
-    });
-    return parseLastJson(result.text, validateDraft);
+  #models(): (string | undefined)[] {
+    const list = (this.#options.models ?? []).map((model) => model.trim()).filter(Boolean);
+    if (list.length > 0) return list;
+    const single = this.#options.model?.trim();
+    return single ? [single] : [undefined];
+  }
+
+  async #ask(
+    prompt: string,
+    title: string,
+    files: string[] = [],
+    stopEscalating?: (error: unknown) => boolean,
+  ): Promise<Draft> {
+    const models = this.#models();
+    const failures: string[] = [];
+    let lastError: unknown;
+    for (let index = 0; index < models.length; index += 1) {
+      const model = models[index];
+      try {
+        const result = await this.#runner.run({
+          prompt,
+          title,
+          files,
+          agent: DRAFT_AGENT,
+          model,
+          timeoutMs: this.#options.timeoutMs,
+        });
+        return parseLastJson(result.text, validateDraft);
+      } catch (error) {
+        if (error instanceof OpencodeShutdownError || stopEscalating?.(error)) throw error;
+        lastError = error;
+        const message = error instanceof Error ? error.message : String(error);
+        failures.push(model ? `${model}: ${message}` : message);
+        const next = models[index + 1];
+        if (next) this.#options.log?.(`draft: ${model ?? 'default'} failed (${message}); escalating to ${next}`);
+      }
+    }
+    if (models.length <= 1) throw lastError;
+    throw new Error(`All draft models failed (${failures.join(' -> ')})`);
   }
 }

@@ -40,12 +40,19 @@ test('config overrides', () => {
     SALE_CHECK_INTERVAL_MINUTES: '0',
     AUTO_DELIST_DRY_RUN: 'true',
     OPENCODE_BIN: '/x/opencode',
+    OPENCODE_DRAFT_MODEL: ' google/gemini-4-hydrogen , opencode/deepseek-v4.1-flash-free, , google/gemini-4-hydrogen, opencode/deepseek-v4.1-flash ',
   });
   assert.deepEqual(config.web, { port: 8080, host: '127.0.0.1', password: 'secret-web-password' });
   assert.equal(config.publishMode, 'live');
   assert.equal(config.saleCheckIntervalMinutes, 0);
   assert.equal(config.autoDelistDryRun, true);
   assert.equal(config.opencodeBin, '/x/opencode');
+  assert.deepEqual(config.draftModels, [
+    'google/gemini-4-hydrogen',
+    'opencode/deepseek-v4.1-flash-free',
+    'opencode/deepseek-v4.1-flash',
+  ]);
+  assert.equal(config.draftModel, 'google/gemini-4-hydrogen');
 });
 
 test('config reports every problem at once, without echoing secrets', () => {
@@ -99,4 +106,12 @@ test('GMAIL_IMAP_PORT is only checked when Gmail is configured', () => {
   const gmail = { GMAIL_USER: 'seller@gmail.com', GMAIL_APP_PASSWORD: 'abcd' };
   assert.equal(loadConfig({ ...gmail, GMAIL_IMAP_PORT: '1993' }).gmail?.port, 1993);
   assert.throws(() => loadConfig({ ...gmail, GMAIL_IMAP_PORT: 'not-a-port' }), /GMAIL_IMAP_PORT/);
+});
+
+test('SALE_CHECK_TIMES parses 24h, 12h, and named daily times and rejects bad ones', () => {
+  assert.deepEqual(loadConfig({}).saleCheckTimes, []);
+  const parsed = loadConfig({ SALE_CHECK_TIMES: '4pm, 8am, midnight, 08:00' });
+  assert.deepEqual(parsed.saleCheckTimes, ['00:00', '08:00', '16:00']);
+  assert.deepEqual(loadConfig({ SALE_CHECK_TIMES: 'noon, 12:30am, 12:30pm, 23:45' }).saleCheckTimes, ['00:30', '12:00', '12:30', '23:45']);
+  assert.throws(() => loadConfig({ SALE_CHECK_TIMES: '08:00, 25:00, someday' }), /SALE_CHECK_TIMES[\s\S]*25:00[\s\S]*someday/);
 });

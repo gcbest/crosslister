@@ -25,7 +25,7 @@ node src/index.ts
 - On startup, the app prints clickable local (`http://localhost:3000`) and LAN (`http://192.168.x.x:3000`) URLs.
 - Open the LAN URL in Safari or Chrome on your phone (and tap **Add to Home Screen** for an app-like experience).
 - Set `PLATFORMS` in `.env` to choose which marketplaces to list on and in what order (default: `ebay,mercari`; built-in options include `ebay`, `mercari`, `etsy`).
-- Set `OPENCODE_DRAFT_MODEL` to a model that accepts images (see `opencode models`). opencode's default model may not.
+- Set `OPENCODE_DRAFT_MODEL` to a model that accepts images (see `opencode models`), or a comma-separated escalation list (e.g. free model first, falling back to paid on error). opencode's default model may not accept images.
 - **Remote access via Tailscale or `cloudflared`**:
   1. Set a strong `WEB_PASSWORD` in `.env` (protects all API, SSE, and photo routes with an HMAC-signed `HttpOnly` cookie and failed-login throttling). Optionally set `WEB_HOST=127.0.0.1` if you only want traffic to enter via a local tunnel.
   2. Access over Tailscale or run a Cloudflare Tunnel (`brew install cloudflared`):
@@ -94,7 +94,7 @@ Rather than polling Chrome every 20 minutes, you can watch Gmail over IMAP `IDLE
 1. Turn on 2-Step Verification on your Google account and create a 16-character App Password at [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords).
 2. *(Recommended)* Create a Gmail filter that applies a dedicated label (for example `crosslister-sold`) to marketplace sold emails so the app only ever watches that label.
 3. Set `GMAIL_USER`, `GMAIL_APP_PASSWORD`, and optionally `GMAIL_MAILBOX=crosslister-sold` (defaults to `INBOX`) in `.env`.
-4. Keep a slow fallback poll, for example `SALE_CHECK_INTERVAL_MINUTES=60`, as a safety net (`0` turns polling off entirely).
+4. Keep a slow fallback poll, for example `SALE_CHECK_INTERVAL_MINUTES=60` or fixed daily times like `SALE_CHECK_TIMES=00:00,08:00,16:00`, as a safety net (`SALE_CHECK_INTERVAL_MINUTES=0` with `SALE_CHECK_TIMES` empty turns polling off entirely).
 5. Run `npm run check` to verify the IMAP login and mailbox.
 
 The watcher opens the mailbox read-only (`EXAMINE` + `BODY.PEEK`), never marks messages as read, starts from the newest UID on first run so old emails are never replayed, and catches up on emails that arrived while disconnected.

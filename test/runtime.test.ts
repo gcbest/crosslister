@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { nextScheduledRun } from '../src/app.ts';
 import { ImapError } from '../src/gmail-imap.ts';
 import { startRuntime } from '../src/index.ts';
 import type { Runtime } from '../src/index.ts';
@@ -84,4 +85,59 @@ test('a fatal Gmail error warns once, until Gmail works again', async (t) => {
   await off.app.gmailFailed('bad password');
   assert.equal(off.posts.items.length, 1);
   assert.match(off.posts.items[0]!.text, /Sale checks are off[\s\S]*Check Sales/);
+
+  const scheduled = await harness(t, { saleCheckIntervalMinutes: 0, saleCheckTimes: ['00:00', '08:00', '16:00'] });
+  await scheduled.app.gmailFailed('bad password');
+  assert.match(scheduled.posts.items[0]!.text, /daily at 00:00, 08:00, 16:00/);
+});
+
+test('nextScheduledRun picks the earliest strictly future daily time and rolls over midnight', () => {
+  const times = ['00:00', '08:00', '16:00'];
+  const at0000 = nextScheduledRun(times, new Date(2026, 11, 21, 0, 0, 0, 0));
+  assert.deepEqual([at0000.getDate(), at0000.getHours(), at0000.getMinutes()], [21, 8, 0]);
+
+  const at0759 = nextScheduledRun(times, new Date(2026, 11, 21, 7, 59, 30, 0));
+  assert.deepEqual([at0759.getDate(), at0759.getHours(), at0759.getMinutes()], [21, 8, 0]);
+
+  const at0805 = nextScheduledRun(times, new Date(2026, 11, 21, 8, 5, 0, 0));
+  assert.deepEqual([at0805.getDate(), at0805.getHours(), at0805.getMinutes()], [21, 16, 0]);
+
+  const at2330 = nextScheduledRun(times, new Date(2026, 11, 21, 23, 30, 0, 0));
+  assert.deepEqual([at2330.getDate(), at2330.getHours(), at2330.getMinutes()], [22, 0, 0]);
+});
+
+test('App runs scheduled sale checks at wall-clock times', async (t) => {
+  let fakeNow = new Date(2026, 11, 21, 7, 59, 59, 980);
+  const h = await harness(t, {
+    saleCheckIntervalMinutes: 0,
+    saleCheckTimes: ['00:00', '08:00', '16:00'],
+    now: () => fakeNow,
+  });
+  await h.store.insert({
+    id: '2026-12-21-a1',
+    status: 'listed',
+    mode: 'live',
+    createdAt: fakeNow.toISOString(),
+    updatedAt: fakeNow.toISOString(),
+    photos: [],
+    note: '',
+    delistedFrom: [],
+    saleKeys: [],
+    draft: { title: 'Test Item', description: 'Nice', price: 20, condition: 'Good', categoryHint: 'Misc', shippingTier: 'small' },
+    platforms: {
+      ebay: {
+        status: 'published',
+        attempts: 1,
+        url: 'https://www.ebay.com/itm/123',
+        platformItemId: '123',
+        updatedAt: fakeNow.toISOString(),
+      },
+    },
+  });
+  h.app.start();
+  await new Promise((resolve) => setTimeout(resolve, 35));
+  fakeNow = new Date(2026, 11, 21, 8, 0, 0, 50);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  await h.app.idle();
+  assert.deepEqual(h.browser.calls, ['sales ebay']);
 });

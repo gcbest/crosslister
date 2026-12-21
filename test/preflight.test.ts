@@ -80,6 +80,12 @@ test('warnings do not fail the check', async (t) => {
   assert.match(formatReport(results), /WARN {2}Draft model: OPENCODE_DRAFT_MODEL is not set[\s\S]*WARN {2}OpenCode Browse: `browse` is not installed[\s\S]*Ready, with warnings/);
 });
 
+test('preflight formats comma-separated draft model escalation lists', async (t) => {
+  const result = await check(t, { env: { OPENCODE_DRAFT_MODEL: 'google/free, opencode/free, opencode/paid' } }, 'Draft model');
+  assert.equal(result.status, 'pass');
+  assert.equal(result.detail, 'google/free -> opencode/free -> opencode/paid');
+});
+
 test('Browse is found on the PATH or in ~/.opencode/bin, and must be connected', async (t) => {
   const bin = tempDir(t);
   writeFileSync(path.join(bin, 'browse'), '');

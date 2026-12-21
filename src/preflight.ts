@@ -3,7 +3,7 @@ import { accessSync, constants, existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { BROWSER_AGENT } from './browser.ts';
-import { defaultOpencodeBin, loadConfig, PROJECT_ROOT } from './config.ts';
+import { defaultOpencodeBin, loadConfig, parseModelList, PROJECT_ROOT } from './config.ts';
 import type { Config, Env, GmailConfig, WebConfig } from './config.ts';
 import { DRAFT_AGENT } from './draft.ts';
 import { verifyGmailImap } from './gmail-imap.ts';
@@ -122,9 +122,9 @@ function unloadedAgents(result: CommandResult): string[] | null {
 }
 
 async function checkDraftModel(deps: PreflightDeps): Promise<CheckResult> {
-  const model = (deps.env ?? process.env)['OPENCODE_DRAFT_MODEL']?.trim();
-  return model
-    ? { name: 'Draft model', status: 'pass', detail: model }
+  const models = parseModelList((deps.env ?? process.env)['OPENCODE_DRAFT_MODEL'] ?? '');
+  return models.length > 0
+    ? { name: 'Draft model', status: 'pass', detail: models.join(' -> ') }
     : {
         name: 'Draft model',
         status: 'warn',

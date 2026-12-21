@@ -50,10 +50,14 @@ export interface AppOptions {
   platforms?: readonly Platform[];
   publishMode: PublishMode;
   saleCheckIntervalMinutes: number;
+  /** Optional local daily wall-clock HH:MM times (overrides saleCheckIntervalMinutes when non-empty). */
+  saleCheckTimes?: readonly string[];
   dryRun: boolean;
   dataDir: string;
   /** How often owed delists are retried, whatever the sale-check interval. Default 5 minutes. */
   delistRetryMs?: number;
+  /** Clock override for testing scheduled sale-check times. */
+  now?: () => Date;
 }
 
 export interface UserMessageEvent {
@@ -90,11 +94,33 @@ export interface AppDeps {
 }
 
 const DELIST_RETRY_MS = 5 * 60_000;
+const SCHEDULE_POLL_CAP_MS = 60_000;
 const GMAIL_ALERT = 'gmail:fatal';
+
+/** Returns the earliest local Date strictly after `now` matching one of the `HH:MM` times. */
+export function nextScheduledRun(times: readonly string[], now: Date): Date {
+  let earliest: Date | null = null;
+  for (const time of times) {
+    const [hourStr, minuteStr] = time.split(':');
+    const hour = Number(hourStr);
+    const minute = Number(minuteStr);
+    if (!Number.isInteger(hour) || !Number.isInteger(minute)) continue;
+    for (const dayOffset of [0, 1]) {
+      const candidate = new Date(now.getFullYear(), now.getMonth(), now.getDate() + dayOffset, hour, minute, 0, 0);
+      if (candidate.getTime() > now.getTime() && (!earliest || candidate.getTime() < earliest.getTime())) {
+        earliest = candidate;
+      }
+    }
+  }
+  if (!earliest) throw new Error('No valid scheduled sale-check times');
+  return earliest;
+}
 
 export class App {
   readonly #options: AppOptions;
   readonly #platforms: readonly Platform[];
+  readonly #saleCheckTimes: readonly string[];
+  readonly #now: () => Date;
   readonly #deps: AppDeps;
   readonly #publisher: Publisher;
   readonly #sales: SalesMonitor;
@@ -102,12 +128,15 @@ export class App {
   readonly #locks = new Map<string, Promise<void>>();
   readonly #background = new Set<Promise<void>>();
   #timer: NodeJS.Timeout | undefined;
+  #scheduleTimer: NodeJS.Timeout | undefined;
   #delistTimer: NodeJS.Timeout | undefined;
   #stopped = false;
 
   constructor(options: AppOptions, deps: AppDeps) {
     this.#options = options;
     this.#platforms = options.platforms && options.platforms.length > 0 ? [...options.platforms] : [...DEFAULT_PLATFORMS];
+    this.#saleCheckTimes = [...(options.saleCheckTimes ?? [])];
+    this.#now = options.now ?? (() => new Date());
     this.#deps = deps;
     this.#images = deps.images ?? ((url) => fetchRemoteImage(url));
     const shared = { store: deps.store, queue: deps.queue, browser: deps.browser, post: deps.post, log: deps.log, platforms: this.#platforms };
@@ -117,17 +146,38 @@ export class App {
 
   /** Call after `recover()`. Starts the timers and finishes any delist a restart cut short. */
   start(): void {
-    const minutes = this.#options.saleCheckIntervalMinutes;
-    if (minutes > 0) this.#timer = setInterval(() => this.#run('sale check', () => this.#sales.tick()), minutes * 60_000);
+    if (this.#saleCheckTimes.length > 0) {
+      this.#armSchedule(nextScheduledRun(this.#saleCheckTimes, this.#now()));
+    } else {
+      const minutes = this.#options.saleCheckIntervalMinutes;
+      if (minutes > 0) this.#timer = setInterval(() => this.#run('sale check', () => this.#sales.tick()), minutes * 60_000);
+    }
     // Its own timer, so failed delists are retried even with sale checks turned off.
     const retry = () => this.#run('delist retry', () => this.#sales.retryFailedDelists());
     this.#delistTimer = setInterval(retry, this.#options.delistRetryMs ?? DELIST_RETRY_MS);
     retry();
   }
 
+  #armSchedule(target: Date): void {
+    if (this.#stopped) return;
+    const waitMs = Math.max(0, target.getTime() - this.#now().getTime());
+    const delay = Math.min(waitMs, SCHEDULE_POLL_CAP_MS);
+    this.#scheduleTimer = setTimeout(() => {
+      if (this.#stopped) return;
+      const now = this.#now();
+      if (now.getTime() >= target.getTime()) {
+        this.#run('sale check', () => this.#sales.tick());
+        this.#armSchedule(nextScheduledRun(this.#saleCheckTimes, now));
+      } else {
+        this.#armSchedule(target);
+      }
+    }, delay);
+  }
+
   stop(): void {
     this.#stopped = true;
     clearInterval(this.#timer);
+    clearTimeout(this.#scheduleTimer);
     clearInterval(this.#delistTimer);
   }
 
@@ -150,6 +200,10 @@ export class App {
 
   get saleCheckIntervalMinutes(): number {
     return this.#options.saleCheckIntervalMinutes;
+  }
+
+  get saleCheckTimes(): readonly string[] {
+    return this.#saleCheckTimes;
   }
 
   /** Triggers an immediate sale check across live listings. */
@@ -552,7 +606,11 @@ export class App {
     if (this.#stopped || !(await store.addAlert(GMAIL_ALERT))) return;
     const minutes = this.#options.saleCheckIntervalMinutes;
     const fallback =
-      minutes > 0 ? `Sales are still checked every ${minutes} min.` : 'Sale checks are off, so click "Check Sales" to look for sales.';
+      this.#saleCheckTimes.length > 0
+        ? `Sales are still checked daily at ${this.#saleCheckTimes.join(', ')}.`
+        : minutes > 0
+          ? `Sales are still checked every ${minutes} min.`
+          : 'Sale checks are off, so click "Check Sales" to look for sales.';
     try {
       await this.#deps.post(
         `Gmail sale-email watch stopped: ${detail}\n` +

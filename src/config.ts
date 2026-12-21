@@ -29,8 +29,12 @@ export interface Config {
   platforms: Platform[];
   publishMode: PublishMode;
   saleCheckIntervalMinutes: number;
+  /** Optional local wall-clock HH:MM times to run daily sale checks (overrides interval when non-empty). */
+  saleCheckTimes: string[];
   autoDelistDryRun: boolean;
   opencodeBin: string;
+  /** Ordered draft models to try (first succeeds, or escalates to the next on failure). */
+  draftModels: string[];
   draftModel?: string;
   browserModel?: string;
   draftTimeoutMs: number;
@@ -128,14 +132,28 @@ export function loadConfig(env: Env = process.env): Config {
     }
   }
 
+  const draftModels = parseModelList(get('OPENCODE_DRAFT_MODEL'));
+  const rawSaleCheckTimes = get('SALE_CHECK_TIMES');
+  let saleCheckTimes: string[] = [];
+  if (rawSaleCheckTimes) {
+    const parsedTimes = parseSaleCheckTimes(rawSaleCheckTimes);
+    if (parsedTimes.invalid.length > 0) {
+      problems.push(`SALE_CHECK_TIMES contains invalid time(s): ${parsedTimes.invalid.join(', ')} (use HH:MM, e.g. 00:00,08:00,16:00)`);
+    } else {
+      saleCheckTimes = parsedTimes.times;
+    }
+  }
+
   const config: Config = {
     web,
     platforms,
     publishMode: choice('PUBLISH_MODE', ['draft', 'live'], 'draft'),
     saleCheckIntervalMinutes: number('SALE_CHECK_INTERVAL_MINUTES', 20, 0, 1440),
+    saleCheckTimes,
     autoDelistDryRun: choice('AUTO_DELIST_DRY_RUN', ['true', 'false'], 'false') === 'true',
     opencodeBin: get('OPENCODE_BIN') || defaultOpencodeBin(),
-    draftModel: get('OPENCODE_DRAFT_MODEL') || undefined,
+    draftModels,
+    draftModel: draftModels[0],
     browserModel: get('OPENCODE_BROWSER_MODEL') || undefined,
     draftTimeoutMs: number('OPENCODE_DRAFT_TIMEOUT_SECONDS', 180, 10, 3600) * 1000,
     browserTimeoutMs: number('OPENCODE_BROWSER_TIMEOUT_MINUTES', 20, 1, 120) * 60_000,
@@ -144,6 +162,52 @@ export function loadConfig(env: Env = process.env): Config {
   };
   if (problems.length > 0) throw new ConfigError(`Invalid configuration:\n- ${problems.join('\n- ')}`);
   return config;
+}
+
+export function parseSaleCheckTimes(raw: string): { times: string[]; invalid: string[] } {
+  const seen = new Set<string>();
+  const invalid: string[] = [];
+  for (const part of raw.split(',')) {
+    const token = part.trim().toLowerCase();
+    if (!token) continue;
+    const normalized = normalizeTimeToken(token);
+    if (!normalized) invalid.push(part.trim());
+    else seen.add(normalized);
+  }
+  return { times: [...seen].sort(), invalid };
+}
+
+function normalizeTimeToken(token: string): string | null {
+  if (token === 'midnight') return '00:00';
+  if (token === 'noon') return '12:00';
+  const ampm = /^(\d{1,2})(?::(\d{2}))?\s*(am|pm)$/.exec(token);
+  if (ampm) {
+    const rawHour = Number(ampm[1]);
+    const minute = ampm[2] ? Number(ampm[2]) : 0;
+    if (rawHour < 1 || rawHour > 12 || minute < 0 || minute > 59) return null;
+    const hour = ampm[3] === 'am' ? (rawHour === 12 ? 0 : rawHour) : rawHour === 12 ? 12 : rawHour + 12;
+    return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+  }
+  const h24 = /^(\d{1,2}):(\d{2})$/.exec(token);
+  if (h24) {
+    const hour = Number(h24[1]);
+    const minute = Number(h24[2]);
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+    return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+  }
+  return null;
+}
+
+export function parseModelList(raw: string): string[] {
+  const seen = new Set<string>();
+  const models: string[] = [];
+  for (const part of raw.split(',')) {
+    const model = part.trim();
+    if (!model || seen.has(model)) continue;
+    seen.add(model);
+    models.push(model);
+  }
+  return models;
 }
 
 export function defaultOpencodeBin(): string {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { cleanTitle, createPrompt, OpencodeDraftWriter, parseCondition, parseShipping, validateDraft } from '../src/draft.ts';
 import { findJsonObjects } from '../src/json.ts';
+import { OpencodeShutdownError } from '../src/opencode.ts';
 import type { OpencodeRequest, OpencodeRunner } from '../src/opencode.ts';
 import { DRAFT } from './helpers.ts';
 
@@ -79,4 +80,65 @@ test('validation rejects what it cannot fix', () => {
     ['categoryHint', undefined, /categoryHint/], ['shippingTier', 'drone', /shippingTier/],
   ];
   for (const [field, value, pattern] of bad) assert.throws(() => validateDraft({ ...DRAFT, [field]: value }), pattern, `${field}=${String(value)}`);
+});
+
+test('escalates through configured draft models until one succeeds', async () => {
+  const attempted: (string | undefined)[] = [];
+  const logs: string[] = [];
+  const fake: OpencodeRunner = {
+    run: async (request) => {
+      attempted.push(request.model);
+      if (request.model === 'google/free') throw new Error('429 rate limited');
+      if (request.model === 'opencode/free') return { text: '{"error":"cannot see photos"}', completedTools: [] };
+      return { text: JSON.stringify(DRAFT), completedTools: [] };
+    },
+  };
+  const writer = new OpencodeDraftWriter(fake, {
+    models: ['google/free', 'opencode/free', 'opencode/paid'],
+    timeoutMs: 1000,
+    log: (message) => logs.push(message),
+  });
+  assert.deepEqual(await writer.create(['/p/1.jpg'], ''), DRAFT);
+  assert.deepEqual(attempted, ['google/free', 'opencode/free', 'opencode/paid']);
+  assert.equal(logs.length, 2);
+  assert.match(logs[0]!, /google\/free failed \(429 rate limited\); escalating to opencode\/free/);
+  assert.match(logs[1]!, /opencode\/free failed \(cannot see photos\); escalating to opencode\/paid/);
+});
+
+test('escalation stops on shutdown or non-edit revise response, and summarizes when all models fail', async () => {
+  const attempted: (string | undefined)[] = [];
+  const shutdownRunner: OpencodeRunner = {
+    run: async (request) => {
+      attempted.push(request.model);
+      throw new OpencodeShutdownError('stopping');
+    },
+  };
+  await assert.rejects(
+    new OpencodeDraftWriter(shutdownRunner, { models: ['m/1', 'm/2'], timeoutMs: 1000 }).create(['/p/1.jpg'], ''),
+    OpencodeShutdownError,
+  );
+  assert.deepEqual(attempted, ['m/1']);
+
+  const reviseAttempted: (string | undefined)[] = [];
+  const notAnEditRunner: OpencodeRunner = {
+    run: async (request) => {
+      reviseAttempted.push(request.model);
+      return { text: '{"error":"not an edit"}', completedTools: [] };
+    },
+  };
+  await assert.rejects(
+    new OpencodeDraftWriter(notAnEditRunner, { models: ['m/1', 'm/2'], timeoutMs: 1000 }).revise(DRAFT, 'thanks'),
+    /not an edit/,
+  );
+  assert.deepEqual(reviseAttempted, ['m/1']);
+
+  const allFailRunner: OpencodeRunner = {
+    run: async (request) => {
+      throw new Error(`${request.model} down`);
+    },
+  };
+  await assert.rejects(
+    new OpencodeDraftWriter(allFailRunner, { models: ['m/1', 'm/2'], timeoutMs: 1000 }).create(['/p/1.jpg'], ''),
+    /All draft models failed \(m\/1: m\/1 down -> m\/2: m\/2 down\)/,
+  );
 });

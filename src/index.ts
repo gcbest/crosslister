@@ -106,6 +106,7 @@ async function main(): Promise<void> {
       platforms: config.platforms,
       publishMode: config.publishMode,
       saleCheckIntervalMinutes: config.saleCheckIntervalMinutes,
+      saleCheckTimes: config.saleCheckTimes,
       dryRun: config.autoDelistDryRun,
       dataDir: config.dataDir,
     },
@@ -116,7 +117,7 @@ async function main(): Promise<void> {
       store,
       queue,
       log,
-      drafts: new OpencodeDraftWriter(runner, { model: config.draftModel, timeoutMs: config.draftTimeoutMs, platforms: config.platforms }),
+      drafts: new OpencodeDraftWriter(runner, { models: config.draftModels, timeoutMs: config.draftTimeoutMs, platforms: config.platforms, log }),
       browser: new OpencodeBrowser(runner, { model: config.browserModel, timeoutMs: config.browserTimeoutMs }),
       images: (url) => fetchRemoteImage(url),
       onUserMessage: (event) => void activity.record({ role: 'user', ...event }),
@@ -169,7 +170,12 @@ async function main(): Promise<void> {
     for (const { status, name, detail } of results) if (status !== 'pass') log(`${status.toUpperCase()} ${name}: ${detail}`);
   });
 
-  const checks = config.saleCheckIntervalMinutes > 0 ? `every ${config.saleCheckIntervalMinutes} min` : 'off';
+  const checks =
+    config.saleCheckTimes.length > 0
+      ? `daily at ${config.saleCheckTimes.join(', ')}`
+      : config.saleCheckIntervalMinutes > 0
+        ? `every ${config.saleCheckIntervalMinutes} min`
+        : 'off';
   const gmailNote = config.gmail ? ` Gmail watch: ${config.gmail.mailbox} (IMAP IDLE, starting in the background).` : '';
   await startRuntime({ app, web, gmail, log });
   const urls = web.urls;

@@ -74,6 +74,7 @@ export interface WebStateSnapshot {
     publishMode: PublishMode;
     dryRun: boolean;
     saleCheckIntervalMinutes: number;
+    saleCheckTimes?: readonly string[];
     gmailEnabled: boolean;
     authEnabled: boolean;
     conditions: readonly string[];
@@ -291,6 +292,7 @@ export class WebServer {
         publishMode: app.publishMode,
         dryRun: app.dryRun,
         saleCheckIntervalMinutes: app.saleCheckIntervalMinutes,
+        saleCheckTimes: app.saleCheckTimes ?? [],
         gmailEnabled: this.#options.gmailEnabled,
         authEnabled: this.#auth.enabled,
         conditions: CONDITIONS,
