@@ -49,7 +49,7 @@ test('launchd install, status and uninstall', { skip: process.platform !== 'darw
   assert.equal(script, 'src/index.ts');
   assert.equal(value.Label, 'com.slack-crosslister');
   assert.equal(value.WorkingDirectory, repo);
-  assert.equal(value.EnvironmentVariables.PATH, `${home}/.opencode/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`);
+  assert.equal(value.EnvironmentVariables.PATH, `${home}/.opencode/bin:${home}/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`);
   assert.equal(value.RunAtLoad, true);
   assert.deepEqual(value.KeepAlive, { SuccessfulExit: false });
   assert.equal(value.StandardOutPath, path.join(repo, 'data', 'app.log'));
