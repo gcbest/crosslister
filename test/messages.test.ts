@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { draftMessage, MAX_STATUS_LENGTH, statusMessage } from '../src/messages.ts';
+import { draftMessage, listingStage, MAX_STATUS_LENGTH, statusMessage } from '../src/messages.ts';
 import { DRAFT, makeListing, platform, SOLD_COMP } from './helpers.ts';
 
 const many = (count: number, detail = '') =>
@@ -39,4 +39,30 @@ test('draftMessage displays the eBay comp link when a comp was used', () => {
   assert.match(withComp, /eBay comp: Patagonia Better Sweater 1\/4 Zip Fleece Jacket Mens Navy L \(\$48 sold, 2026-12-18, Good\) https:\/\/www\.ebay\.com\/itm\/999999999999/);
   const withoutComp = draftMessage(DRAFT, 'draft', 'Draft', undefined, ['ebay', 'mercari']);
   assert.doesNotMatch(withoutComp, /eBay comp:/);
+});
+
+test('listingStage reports draft completed until a platform goes live', () => {
+  const allDraft = makeListing({
+    status: 'listed',
+    platforms: { ebay: platform('draft'), mercari: platform('draft') },
+  });
+  const partialDraft = makeListing({
+    status: 'listed',
+    platforms: { ebay: platform('draft'), mercari: platform('pending') },
+  });
+  const mixedLive = makeListing({
+    status: 'listed',
+    platforms: { ebay: platform('published'), mercari: platform('draft') },
+  });
+  const allLive = makeListing({
+    status: 'listed',
+    platforms: { ebay: platform('published'), mercari: platform('published') },
+  });
+
+  assert.equal(listingStage(allDraft), 'draft completed');
+  assert.equal(listingStage(partialDraft), 'draft completed');
+  assert.equal(listingStage(mixedLive), 'listed');
+  assert.equal(listingStage(allLive), 'listed');
+  assert.match(statusMessage([allDraft], 0), /- draft completed\n/);
+  assert.match(statusMessage([mixedLive], 0), /- listed\n/);
 });

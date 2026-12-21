@@ -233,6 +233,7 @@ function statusPillClass(status) {
     case 'listed':
       return 'pill-ok';
     case 'draft':
+    case 'draft completed':
     case 'review':
       return 'pill-accent';
     case 'drafting':
@@ -273,6 +274,7 @@ function stageLabel(stage) {
     importing: 'Importing…',
     review: 'Review',
     publishing: 'Publishing…',
+    'draft completed': 'Draft Completed',
     listed: 'Listed',
     sold: 'Sold',
     delisted: 'Delisted',

@@ -98,9 +98,20 @@ export function platformLines(listing: Listing, preferredOrder?: readonly Platfo
     .join('\n');
 }
 
-/** The listing's status as the user thinks of it: an imported item is "importing", not "drafting". */
+/**
+ * The listing's status as the user thinks of it:
+ * - an imported item is "importing", not "drafting"
+ * - a listing with only saved drafts (nothing live yet) is "draft completed", not "listed"
+ */
 export function listingStage(listing: Listing): string {
-  return listing.status === 'drafting' && listing.importFrom ? 'importing' : listing.status;
+  if (listing.status === 'drafting' && listing.importFrom) return 'importing';
+  if (listing.status === 'listed') {
+    const platforms = listingPlatforms(listing);
+    const hasLive = platforms.some((platform) => listing.platforms[platform]?.status === 'published');
+    const hasDraft = platforms.some((platform) => listing.platforms[platform]?.status === 'draft');
+    if (!hasLive && hasDraft) return 'draft completed';
+  }
+  return listing.status;
 }
 
 /** Listings the user may still want to act on. */

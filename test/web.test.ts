@@ -533,6 +533,8 @@ test('multi-site selection works for photo upload, link import, and publishing t
   assert.equal(h.store.get(created.id)!.platforms.ebay?.status, 'draft');
   assert.equal(h.store.get(created.id)!.platforms.etsy?.status, 'draft');
   assert.equal(h.store.get(created.id)!.platforms.mercari, undefined);
+  const afterDraft = ((await (await fetch(`${h.baseUrl}/api/listings/${created.id}`)).json()) as { listing: WebListing }).listing;
+  assert.equal(afterDraft.stage, 'draft completed');
 
   // 3. Publish Live across previously-untracked Mercari + promote eBay draft in one request
   h.browser.calls = [];
@@ -547,6 +549,11 @@ test('multi-site selection works for photo upload, link import, and publishing t
   assert.equal(h.store.get(created.id)!.platforms.ebay?.status, 'published');
   assert.equal(h.store.get(created.id)!.platforms.mercari?.status, 'published');
   assert.equal(h.store.get(created.id)!.platforms.etsy?.status, 'draft');
+  const afterLive = ((await (await fetch(`${h.baseUrl}/api/listings/${created.id}`)).json()) as { listing: WebListing }).listing;
+  assert.equal(afterLive.stage, 'listed');
+
+  const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
+  assert.match(js, /'draft completed': 'Draft Completed'/);
 
   // 4. Structured link import targets + mode + review work alongside inline edits
   h.browser.calls = [];
