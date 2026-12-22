@@ -46,6 +46,17 @@ export interface BrowseClientOptions {
   log?: Logger;
 }
 
+export interface BrowseSnapshotOptions {
+  within?: string;
+  find?: string;
+  context?: number;
+  maxItems?: number;
+  interactive?: boolean;
+  compact?: boolean;
+  depth?: number;
+  mode?: 'compact' | 'aria';
+}
+
 export class BrowseClient {
   readonly #bin: string;
   readonly #run: BrowseCommandRunner;
@@ -97,10 +108,11 @@ export class BrowseClient {
 
   async snapshot(
     tab: number | string,
-    opts: { within?: string; query?: string; maxChars?: number } = {},
+    opts: BrowseSnapshotOptions = {},
     timeoutMs?: number,
   ): Promise<string> {
-    const stdout = await this.#exec('snapshot', { tab, ...opts }, timeoutMs);
+    const payload = { tab, ...opts, maxItems: opts.maxItems ?? 200 };
+    const stdout = await this.#exec('snapshot', payload, timeoutMs);
     // `browse snapshot` usually prints raw outline text; unwrap JSON if wrapped.
     const trimmed = stdout.trim();
     if (trimmed.startsWith('{')) {
@@ -289,10 +301,14 @@ export function findSectionNodes(
   const idx = nodes.findIndex((node) => roles.includes(node.role) && anchorName.test(node.name));
   if (idx === -1) return [];
   const anchor = nodes[idx]!;
+  const isContainer = ['group', 'dialog', 'radiogroup', 'listbox'].includes(anchor.role);
   const section: SnapshotNode[] = [];
   for (let i = idx + 1; i < nodes.length; i += 1) {
     const node = nodes[i]!;
-    if (node.indent <= anchor.indent && (node.role === 'heading' || node.role === 'group' || node.role === 'dialog')) {
+    if (
+      node.indent <= anchor.indent &&
+      (isContainer || node.role === 'heading' || node.role === 'group' || node.role === 'dialog')
+    ) {
       break;
     }
     section.push(node);

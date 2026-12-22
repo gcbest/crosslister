@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { findNode, findSectionNodes, parseSnapshot } from '../src/browse-client.ts';
+import { BrowseClient, findNode, findSectionNodes, parseSnapshot } from '../src/browse-client.ts';
 import { publishEbayWithDecisions, publishMercariWithDecisions } from '../src/decision-publisher.ts';
 import type { BrowseCommandRunner } from '../src/ebay-comp.ts';
 import { DecisionsRateLimitError } from '../src/gemini-decisions.ts';
@@ -363,4 +363,537 @@ test('free-tier 429 rate limit or retry attempt falls back cleanly to browser ag
   assert.equal(fallback.outcome, 'fallback');
   assert.equal(fallback.draftUrl, 'https://www.ebay.com/lstng?draftId=9999&mode=AddItem');
   assert.match(fallback.reason, /Quota exceeded/i);
+});
+
+test('BrowseClient.snapshot defaults to maxItems 200, forwards find/context/interactive, and findSectionNodes stops at container boundaries', async () => {
+  const seen: Record<string, unknown>[] = [];
+  const client = new BrowseClient({
+    bin: '/fake/browse',
+    run: async (_bin, args) => {
+      seen.push(JSON.parse(args[2] ?? '{}') as Record<string, unknown>);
+      return { code: 0, stdout: '- button "Ok" [ref=e1]', stderr: '' };
+    },
+  });
+
+  await client.snapshot(7);
+  await client.snapshot(7, { find: 'Item price', context: 3, interactive: true, maxItems: 100 });
+
+  assert.equal(seen[0]?.['maxItems'], 200);
+  assert.equal(seen[1]?.['find'], 'Item price');
+  assert.equal(seen[1]?.['context'], 3);
+  assert.equal(seen[1]?.['interactive'], true);
+  assert.equal(seen[1]?.['maxItems'], 100);
+
+  const tree = parseSnapshot(
+    [
+      '  - group "Required"',
+      '    - button "Brand" [ref=e1]',
+      '    - button "Kleenex" [ref=e2 expanded=false]',
+      '  - button "Outside Group" [ref=e3]',
+      '  - dialog "Category"',
+      '    - button "Inside Dialog" [ref=e4]',
+      '  - button "After Dialog" [ref=e5]',
+    ].join('\n'),
+  );
+  assert.deepEqual(
+    findSectionNodes(tree, 'group', /^required$/i).map((n) => n.name),
+    ['Brand', 'Kleenex'],
+  );
+  assert.deepEqual(
+    findSectionNodes(tree, 'dialog', /category/i).map((n) => n.name),
+    ['Inside Dialog'],
+  );
+});
+
+test('publishEbayWithDecisions handles real >100-line editor, nested Additional (optional), paired specifics, flaws in Condition description, and find fallback', async () => {
+  const fillerLines = Array.from({ length: 42 }, (_, i) => `        - button "Optional field ${i + 1}" [ref=e${500 + i} expanded=false]`);
+  const fullEditorLines = [
+    '- heading "Complete your listing" [level=1]',
+    '  - heading "Photos & Video" [level=2]',
+    '    - button "Add" [ref=e241]',
+    '  - heading "Title" [level=2]',
+    '    - textbox "Item title" [ref=e256]',
+    '  - heading "Item specifics" [level=2]',
+    '    - group "Required" [10 controls]',
+    '      - heading "Required" [level=3]',
+    '      - button "Brand" [ref=e260]',
+    '      - button "Brand" [ref=e261 expanded=false]',
+    '        - button "Kleenex" [ref=e261a]',
+    '      - button "Type" [ref=e262]',
+    '      - button "Tissue Box" [ref=e263 expanded=false]',
+    '      - group "Additional (optional)" [36 controls]',
+    '        - heading "Additional (optional)" [level=3]',
+    ...fillerLines,
+    '      - button "Show more" [ref=e282 expanded=false]',
+    '  - heading "Condition" [level=2]',
+    '    - heading "Item condition" [level=3]',
+    '      - button "Used Item condition" [ref=e283]',
+    '      - textbox "Condition description" [ref=e285]',
+    '  - heading "Description" [level=2]',
+    '    - iframe "Description" [ref=e290]',
+    '      - textbox "Description" [ref=e291]',
+    '  - heading "Pricing" [level=2]',
+    '    - button "Format Buy It Now" [ref=e294 expanded=false]',
+    '    - textbox "Item price" [ref=e295]',
+    ...Array.from({ length: 45 }, (_, i) => `    - button "Extra row ${i + 1}" [ref=e${700 + i}]`),
+    '  - heading "List it for free." [level=2]',
+    '    - button "List it" [ref=e334]',
+    '    - button "Save for later" [ref=e335]',
+  ];
+  assert.ok(fullEditorLines.length > 100);
+  assert.ok(fullEditorLines.findIndex((l) => l.includes('Item price')) > 50);
+  assert.ok(fullEditorLines.findIndex((l) => l.includes('Save for later')) > 100);
+
+  let saved = false;
+  let brandFilled = false;
+  let omitTailInFullSnap = true;
+  const filled: { ref?: string; value?: string }[] = [];
+  const clicked: string[] = [];
+  const snapshotPayloads: Record<string, unknown>[] = [];
+
+  const runner: BrowseCommandRunner = async (_bin, args) => {
+    const cmd = args[0]!;
+    const payload = JSON.parse(args[2] ?? '{}') as Record<string, unknown>;
+    if (cmd === 'navigate') {
+      return { code: 0, stdout: JSON.stringify({ tab: 505, url: 'https://www.ebay.com/lstng?draftId=5304621266202&mode=AddItem', title: 'eBay' }), stderr: '' };
+    }
+    if (cmd === 'eval') {
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          value: saved
+            ? { url: 'https://www.ebay.com/sh/lst/drafts', title: 'Drafts', bodySnippet: 'Draft saved' }
+            : { url: 'https://www.ebay.com/lstng?draftId=5304621266202&mode=AddItem', title: 'Complete your listing', bodySnippet: 'Editor' },
+        }),
+        stderr: '',
+      };
+    }
+    if (cmd === 'snapshot') {
+      snapshotPayloads.push(payload);
+      if (saved) return { code: 0, stdout: '- heading "Drafts" [level=1]', stderr: '' };
+      if (typeof payload['find'] === 'string') {
+        const needle = payload['find'].toLowerCase();
+        const matches = fullEditorLines.filter((l) => l.toLowerCase().includes(needle));
+        return { code: 0, stdout: matches.join('\n'), stderr: '' };
+      }
+      const lines = fullEditorLines.map((l) =>
+        brandFilled && l.includes('ref=e261 expanded=false') ? '      - button "Kleenex" [ref=e261 expanded=false]' : l,
+      );
+      if (omitTailInFullSnap) {
+        return {
+          code: 0,
+          stdout: lines.filter((l) => !l.includes('Item price') && !l.includes('Save for later')).join('\n'),
+          stderr: '',
+        };
+      }
+      return { code: 0, stdout: lines.join('\n'), stderr: '' };
+    }
+    if (cmd === 'fill') {
+      filled.push({ ref: payload['ref'] as string | undefined, value: payload['value'] as string | undefined });
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    }
+    if (cmd === 'click') {
+      const ref = String(payload['ref'] ?? '');
+      clicked.push(ref);
+      if (ref === 'e261a') brandFilled = true;
+      if (ref === 'e335') saved = true;
+      return { code: 0, stdout: JSON.stringify({ clicked: ref }), stderr: '' };
+    }
+    return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+  };
+
+  let decisionCalls = 0;
+  const kleenex = freshListing({
+    draft: {
+      title: 'Kleenex Facial Tissue Cube Box Tropical Toucan Bird Print Colorful',
+      description: '',
+      price: 7,
+      condition: 'Good',
+      categoryHint: 'Home > Household Supplies > Facial Tissues',
+      shippingTier: 'small',
+      brand: 'Kleenex',
+      flaws: 'Box is opened and in use',
+    },
+  });
+
+  const outcome = await publishEbayWithDecisions(kleenex, 'draft', ['/tmp/01.jpg'], {
+    decisions: fakeDecisions({
+      batchDecide: async (input, choices, nouls) => {
+        decisionCalls += 1;
+        return fakeDecisions().batchDecide(input, choices, nouls);
+      },
+    }),
+    bin: '/fake/browse',
+    run: runner,
+    includeCoverPhoto: false,
+    settleDelayMs: 0,
+  });
+
+  assert.equal(outcome.outcome, 'done');
+  assert.equal(outcome.result.status, 'draft');
+  assert.equal(outcome.result.url, 'https://www.ebay.com/lstng?draftId=5304621266202&mode=AddItem');
+  assert.equal(decisionCalls, 0, 'exact Brand quick-pick clicked directly and Additional (optional) ignored');
+  assert.ok(clicked.includes('e261a'), 'clicked Kleenex quick-pick chip');
+  assert.ok(!clicked.some((ref) => /^e5\d\d$/.test(ref)), 'never clicked optional specifics');
+  assert.deepEqual(filled.find((f) => f.ref === 'e285')?.value, 'Box is opened and in use');
+  assert.equal(filled.find((f) => f.ref === 'e291'), undefined, 'left Description blank in draft mode');
+  assert.deepEqual(filled.find((f) => f.ref === 'e295')?.value, '7');
+  assert.ok(clicked.includes('e335'), 'clicked Save for later via focused find fallback');
+  assert.ok(snapshotPayloads.some((p) => p['find'] === 'Item price'));
+  assert.ok(snapshotPayloads.some((p) => p['find'] === 'Save for later'));
+  assert.ok(snapshotPayloads.every((p) => typeof p['maxItems'] === 'number'));
+});
+
+test('publishMercariWithDecisions uses category search past line 57, refreshes brand after category change, handles Got it overlay and unnamed carrier radios', async () => {
+  let categoryPicked = false;
+  let dialog: 'none' | 'category' | 'shipping_weight' | 'shipping_carriers' = 'none';
+  let searchQuery = '';
+  let gotItPending = true;
+  let shippingNeedsReclick = true;
+  let shippingUpdated = false;
+  let smartOn = false;
+  let saved = false;
+  const searchTermsTried: string[] = [];
+  let carrierOptionsSeen: string[] = [];
+  const clicked: string[] = [];
+
+  const baseFormLines = () => [
+    '- heading "List an item" [level=1]',
+    '  - button "Cover photo thumbnail" [ref=e24]',
+    '  - textbox "Title" [ref=e2]',
+    '  - textbox "Description" [ref=e3]',
+    categoryPicked
+      ? '  - button "Other > Daily & travel items > Household supplies" [ref=e199]'
+      : '  - button "Home > Home decor > Home decor accents" [ref=e26]',
+    '  - textbox "Select brand" [ref=e5]',
+    ...(categoryPicked
+      ? ['  - checkbox "Kleenex" [ref=e200 checked]', '  - checkbox "No brand / Not sure" [ref=e33 unchecked]']
+      : ['  - checkbox "Target" [ref=e28 unchecked]', '  - checkbox "No brand / Not sure" [ref=e33 unchecked]']),
+    '  - radiogroup "Condition"',
+    '    - radio "New New with tags." [ref=e6 unchecked]',
+    '    - radio "Good Gently used." [ref=e8 unchecked]',
+    shippingUpdated
+      ? '  - textbox "SelectShipping" [ref=e14 readonly value="USPS Ground Advantage"]'
+      : '  - textbox "SelectShipping" [ref=e14 readonly value="UPS Ground Saver"]',
+    shippingUpdated
+      ? '  - p "Up to 1 lb | 1 - 7 days | Buyer pays $7.99"'
+      : '  - p "Up to 2 lb | 2 - 8 days | Buyer pays $8.49"',
+    '  - textbox "(min $1/max $2000)" [ref=e22]',
+    smartOn ? '  - button "ON" [ref=e29]' : '  - button "OFF" [ref=e29]',
+    '  - button "Save draft" [ref=e18]',
+    '  - button "List" [ref=e19]',
+  ];
+
+  const runner: BrowseCommandRunner = async (_bin, args) => {
+    const cmd = args[0]!;
+    const payload = JSON.parse(args[2] ?? '{}') as Record<string, unknown>;
+    if (cmd === 'navigate') {
+      return { code: 0, stdout: JSON.stringify({ tab: 606, url: 'https://www.mercari.com/sell/', title: 'Mercari' }), stderr: '' };
+    }
+    if (cmd === 'eval') {
+      const expr = String(payload['expression'] ?? '');
+      if (expr.includes('/sell/draft/')) {
+        return { code: 0, stdout: JSON.stringify({ value: 'https://www.mercari.com/sell/draft/kleenex123/' }), stderr: '' };
+      }
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          value: saved
+            ? { url: 'https://www.mercari.com/mypage/listings/draft/action-required/', title: 'Drafts', bodySnippet: 'Kleenex Facial Tissue' }
+            : { url: 'https://www.mercari.com/sell/', title: 'List an item', bodySnippet: 'Product info' },
+        }),
+        stderr: '',
+      };
+    }
+    if (cmd === 'snapshot') {
+      if (saved) {
+        return { code: 0, stdout: '- link "Kleenex Facial Tissue Cube Box (Edit)" [ref=e253]', stderr: '' };
+      }
+      const lines = baseFormLines();
+      if (dialog === 'category') {
+        lines.push('  - dialog');
+        lines.push('    - button "Close" [ref=e38]');
+        lines.push('    - searchbox "Search categories" [ref=e39]');
+        if (/household/i.test(searchQuery)) {
+          lines.push('    - button "Clear input" [ref=e64]');
+          lines.push('    - button "Home > Cleaning supplies > Household cleaners" [ref=e79]');
+          lines.push('    - button "Other > Daily & travel items > Household supplies" [ref=e80]');
+        } else if (searchQuery) {
+          lines.push('    - button "Clear input" [ref=e64]');
+          lines.push('    - p "No results found"');
+        } else {
+          lines.push('    - button "Home" [ref=e92]');
+          lines.push('    - button "Other" [ref=e98]');
+        }
+      } else if (dialog === 'shipping_weight') {
+        lines.push('  - dialog "Shipping"');
+        lines.push('    - textbox "0" [ref=e216]');
+        lines.push('    - textbox "0" [ref=e217]');
+        lines.push('    - radio "Yes" [ref=e219 unchecked]');
+        lines.push('    - button "Next" [ref=e221]');
+      } else if (dialog === 'shipping_carriers') {
+        lines.push('  - dialog "Shipping"');
+        lines.push('    - radio [ref=e229 unchecked]');
+        lines.push('    - p "USPS Ground Advantage"');
+        lines.push('    - heading "$7.99 $8.99 | 1 - 7 days" [level=5]');
+        lines.push('    - radio [ref=e230 unchecked]');
+        lines.push('    - p "UPS Ground Saver"');
+        lines.push('    - heading "$8.09 $9.79 | 2 - 8 days" [level=5]');
+        lines.push('    - button "Save" [ref=e239]');
+      } else if (!gotItPending && !shippingNeedsReclick) {
+        // nothing extra
+      }
+      if (gotItPending && clicked.includes('e14')) {
+        lines.push('  - button "Got it" [ref=e210]');
+      }
+      return { code: 0, stdout: lines.join('\n'), stderr: '' };
+    }
+    if (cmd === 'fill') {
+      if (payload['ref'] === 'e39') {
+        searchQuery = String(payload['value'] ?? '');
+        searchTermsTried.push(searchQuery);
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    }
+    if (cmd === 'click') {
+      const ref = String(payload['ref'] ?? '');
+      clicked.push(ref);
+      if (ref === 'e26') {
+        dialog = 'category';
+        searchQuery = '';
+      } else if (ref === 'e80') {
+        categoryPicked = true;
+        dialog = 'none';
+      } else if (ref === 'e14') {
+        if (gotItPending) {
+          // first click shows Got it overlay
+        } else if (shippingNeedsReclick) {
+          shippingNeedsReclick = false;
+          dialog = 'shipping_weight';
+        }
+      } else if (ref === 'e210') {
+        gotItPending = false;
+      } else if (ref === 'e221') {
+        dialog = 'shipping_carriers';
+      } else if (ref === 'e239') {
+        shippingUpdated = true;
+        dialog = 'none';
+      } else if (ref === 'e18') {
+        saved = true;
+      }
+      return { code: 0, stdout: JSON.stringify({ clicked: ref }), stderr: '' };
+    }
+    return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+  };
+
+  const decisions = fakeDecisions({
+    batchDecide: async (_input, choices, nouls = []) => {
+      const choiceOut: BatchDecisionResult['choices'] = {};
+      for (const spec of choices) {
+        if (spec.id === 'carrier') carrierOptionsSeen = [...spec.options];
+        const idx = spec.options.findIndex((o) =>
+          spec.id === 'category_search'
+            ? /household supplies/i.test(o)
+            : spec.id === 'carrier'
+              ? /USPS Ground Advantage/i.test(o)
+              : /good/i.test(o),
+        );
+        choiceOut[spec.id] = {
+          selected: idx >= 0 ? spec.options[idx]! : null,
+          selectedIndex: idx >= 0 ? idx : null,
+          confidence: idx >= 0 ? 0.92 : 0.3,
+          probability: idx >= 0 ? 0.92 : 0.3,
+        };
+      }
+      const noulOut: BatchDecisionResult['nouls'] = {};
+      for (const spec of nouls) {
+        const reject = spec.id === 'category_ok' || (spec.id === 'shipping_ok' && !shippingUpdated);
+        noulOut[spec.id] = { yes: !reject, probability: reject ? 0.1 : 0.95, confidence: 0.95 };
+      }
+      return { choices: choiceOut, nouls: noulOut };
+    },
+  });
+
+  const kleenex = freshListing({
+    draft: {
+      title: 'Kleenex Facial Tissue Cube Box Tropical Toucan Bird Print Colorful',
+      description: '',
+      price: 7,
+      condition: 'Good',
+      categoryHint: 'Home > Household Supplies > Facial Tissues',
+      shippingTier: 'small',
+      brand: 'Kleenex',
+    },
+  });
+
+  const outcome = await publishMercariWithDecisions(kleenex, 'draft', ['/tmp/01.jpg'], {
+    decisions,
+    bin: '/fake/browse',
+    run: runner,
+    includeCoverPhoto: false,
+    settleDelayMs: 0,
+  });
+
+  assert.equal(outcome.outcome, 'done');
+  assert.equal(outcome.result.status, 'draft');
+  assert.equal(outcome.result.url, 'https://www.mercari.com/sell/draft/kleenex123/');
+  assert.deepEqual(searchTermsTried.slice(0, 2), ['Facial Tissues', 'Household Supplies']);
+  assert.ok(clicked.includes('e80'), 'picked Household supplies from category search');
+  assert.ok(!clicked.includes('e200'), 'did not re-click already-checked Kleenex checkbox');
+  assert.ok(clicked.includes('e210'), 'dismissed Got it overlay');
+  assert.ok(clicked.includes('e229'), 'clicked USPS Ground Advantage radio');
+  assert.deepEqual(carrierOptionsSeen, [
+    'USPS Ground Advantage — $7.99 $8.99 | 1 - 7 days',
+    'UPS Ground Saver — $8.09 $9.79 | 2 - 8 days',
+  ]);
+  assert.equal(clicked.filter((r) => r === 'e14').length, 2, 're-clicked SelectShipping after Got it dismissed');
+});
+
+test('publishMercariWithDecisions backtracks once when category search returns no results and first branch has low confidence', async () => {
+  let view: 'form' | 'root' | 'home' | 'other' | 'daily' | 'done' = 'form';
+  const clicked: string[] = [];
+  let saved = false;
+  let clearedSearch = false;
+
+  const runner: BrowseCommandRunner = async (_bin, args) => {
+    const cmd = args[0]!;
+    const payload = JSON.parse(args[2] ?? '{}') as Record<string, unknown>;
+    if (cmd === 'navigate') {
+      return { code: 0, stdout: JSON.stringify({ tab: 707, url: 'https://www.mercari.com/sell/', title: 'Mercari' }), stderr: '' };
+    }
+    if (cmd === 'eval') {
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          value: saved
+            ? { url: 'https://www.mercari.com/mypage/listings/draft/ready-to-list/', title: 'Drafts', bodySnippet: 'Kleenex' }
+            : { url: 'https://www.mercari.com/sell/', title: 'List an item', bodySnippet: 'Form' },
+        }),
+        stderr: '',
+      };
+    }
+    if (cmd === 'snapshot') {
+      if (saved) return { code: 0, stdout: '- link "Kleenex Facial Tissue Cube Box (Edit)" [ref=e253]', stderr: '' };
+      const lines = [
+        '- button "Cover photo thumbnail" [ref=e24]',
+        '- textbox "Title" [ref=e2]',
+        view === 'done'
+          ? '- button "Other > Daily & travel items > Household supplies" [ref=e199]'
+          : '- button "Home > Home decor > Home decor accents" [ref=e26]',
+        '- checkbox "No brand / Not sure" [ref=e33 unchecked]',
+        '- radiogroup "Condition"',
+        '  - radio "Good Gently used." [ref=e8 unchecked]',
+        '- textbox "SelectShipping" [ref=e14 readonly value="USPS Ground Advantage"]',
+        '- p "Up to 1 lb | 1 - 7 days | Buyer pays $7.48"',
+        '- textbox "(min $1/max $2000)" [ref=e22]',
+        '- button "Save draft" [ref=e18]',
+      ];
+      if (view === 'root') {
+        lines.push('- dialog');
+        lines.push('  - button "Close" [ref=e38]');
+        lines.push('  - searchbox "Search categories" [ref=e39]');
+        if (!clearedSearch) {
+          lines.push('  - button "Clear input" [ref=e64]');
+          lines.push('  - p "No results found"');
+        } else {
+          lines.push('  - button "Home" [ref=e92]');
+          lines.push('  - button "Other" [ref=e98]');
+        }
+      } else if (view === 'home') {
+        lines.push('- dialog');
+        lines.push('  - button "Back" [ref=e103]');
+        lines.push('  - button "Kitchen Bakeware" [ref=e105]');
+        lines.push('  - button "Bedding" [ref=e130]');
+      } else if (view === 'other') {
+        lines.push('- dialog');
+        lines.push('  - button "Back" [ref=e180]');
+        lines.push('  - button "Daily & travel items" [ref=e181]');
+        lines.push('  - button "Automotive" [ref=e182]');
+      } else if (view === 'daily') {
+        lines.push('- dialog');
+        lines.push('  - button "Back" [ref=e180]');
+        lines.push('  - button "Household supplies" [ref=e191]');
+      }
+      return { code: 0, stdout: lines.join('\n'), stderr: '' };
+    }
+    if (cmd === 'click') {
+      const ref = String(payload['ref'] ?? '');
+      clicked.push(ref);
+      if (ref === 'e26') view = 'root';
+      else if (ref === 'e64') clearedSearch = true;
+      else if (ref === 'e92') view = 'home';
+      else if (ref === 'e103') view = 'root';
+      else if (ref === 'e98') view = 'other';
+      else if (ref === 'e181') view = 'daily';
+      else if (ref === 'e191') view = 'done';
+      else if (ref === 'e18') saved = true;
+      return { code: 0, stdout: JSON.stringify({ clicked: ref }), stderr: '' };
+    }
+    return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+  };
+
+  const decisions = fakeDecisions({
+    batchDecide: async (_input, choices, nouls = []) => {
+      const choiceOut: BatchDecisionResult['choices'] = {};
+      for (const spec of choices) {
+        if (spec.id === 'category_step') {
+          if (spec.options.includes('Home')) {
+            const idx = spec.options.indexOf('Home');
+            choiceOut[spec.id] = { selected: 'Home', selectedIndex: idx, confidence: 0.72, probability: 0.72 };
+          } else if (spec.options.includes('Kitchen Bakeware')) {
+            choiceOut[spec.id] = { selected: null, selectedIndex: null, confidence: 0.9, probability: 0.9 };
+          } else {
+            const idx = Math.max(0, spec.options.findIndex((o) => /other|daily|household/i.test(o)));
+            choiceOut[spec.id] = {
+              selected: spec.options[idx] ?? null,
+              selectedIndex: spec.options[idx] ? idx : null,
+              confidence: 0.93,
+              probability: 0.93,
+            };
+          }
+        } else {
+          const idx = Math.max(0, spec.options.findIndex((o) => /good/i.test(o)));
+          choiceOut[spec.id] = {
+            selected: spec.options[idx] ?? null,
+            selectedIndex: spec.options[idx] ? idx : null,
+            confidence: 0.94,
+            probability: 0.94,
+          };
+        }
+      }
+      const noulOut: BatchDecisionResult['nouls'] = {};
+      for (const spec of nouls) {
+        const reject = spec.id === 'category_ok';
+        noulOut[spec.id] = { yes: !reject, probability: reject ? 0.1 : 0.95, confidence: 0.95 };
+      }
+      return { choices: choiceOut, nouls: noulOut };
+    },
+  });
+
+  const kleenex = freshListing({
+    draft: {
+      title: 'Kleenex Facial Tissue Cube Box',
+      description: '',
+      price: 7,
+      condition: 'Good',
+      categoryHint: 'Home > Household Supplies > Facial Tissues',
+      shippingTier: 'small',
+    },
+  });
+
+  const outcome = await publishMercariWithDecisions(kleenex, 'draft', ['/tmp/01.jpg'], {
+    decisions,
+    bin: '/fake/browse',
+    run: runner,
+    includeCoverPhoto: false,
+    settleDelayMs: 0,
+  });
+
+  assert.equal(outcome.outcome, 'done');
+  assert.equal(outcome.result.status, 'draft');
+  assert.ok(clicked.includes('e64'), 'cleared failed search to restore All Categories');
+  assert.ok(clicked.includes('e92'), 'tried Home branch first');
+  assert.ok(clicked.includes('e103'), 'backtracked out of Home');
+  assert.ok(clicked.includes('e98'), 'selected Other after backtracking');
+  assert.ok(clicked.includes('e191'), 'selected Household supplies leaf');
 });

@@ -117,6 +117,21 @@ async function sleep(ms: number): Promise<void> {
   if (ms > 0) await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function findNodeOrSearch(
+  browse: BrowseClient,
+  tab: number | string,
+  snap: readonly SnapshotNode[],
+  role: string | readonly string[],
+  namePattern: RegExp,
+  findText: string,
+  opts?: { requireRef?: boolean; allowDisabled?: boolean },
+): Promise<SnapshotNode | undefined> {
+  const found = findNode(snap, role, namePattern, opts);
+  if (found) return found;
+  const focused = parseSnapshot(await browse.snapshot(tab, { find: findText, context: 3, maxItems: 100 }));
+  return findNode(focused, role, namePattern, opts);
+}
+
 interface PageMeta {
   url: string;
   title: string;
@@ -313,44 +328,8 @@ export async function publishMercariWithDecisions(
       await browse.click(tab, { ref: chosenCond.ref });
     }
 
-    // 5. Handle Brand.
-    if (draft.brand) {
-      const brandPick = batch.choices['suggested_brand'];
-      if (brandPick && brandPick.selectedIndex !== null && brandPick.confidence >= minConfidence) {
-        const box = suggestedBrandBoxes[brandPick.selectedIndex]!;
-        if (!box.checked && box.ref) await browse.click(tab, { ref: box.ref });
-      } else {
-        const brandInput = findNode(snap, 'textbox', /select brand/i);
-        if (brandInput?.ref) {
-          await browse.fill(tab, { ref: brandInput.ref, value: draft.brand });
-          await sleep(settleMs);
-          const brandSnap = parseSnapshot(await browse.snapshot(tab));
-          const brandOpts = findAllNodes(brandSnap, 'option');
-          if (brandOpts.length > 0) {
-            const brandRes = await options.decisions.batchDecide(itemInput, [
-              {
-                id: 'brand_option',
-                instructions: `Pick the autocomplete brand option that best matches "${draft.brand}", or none if unrelated.`,
-                options: brandOpts.map((n) => n.name),
-                noneOption: { label: 'No match', description: 'None of these options match the item brand.' },
-              },
-            ]);
-            const picked = brandRes.choices['brand_option'];
-            if (picked && picked.selectedIndex !== null && picked.confidence >= minConfidence) {
-              await browse.click(tab, { ref: brandOpts[picked.selectedIndex]!.ref! });
-            } else {
-              const noBrand = findNode(brandSnap, 'checkbox', /no brand/i);
-              if (noBrand?.ref && !noBrand.checked) await browse.click(tab, { ref: noBrand.ref });
-            }
-          }
-        }
-      }
-    } else {
-      const noBrand = findNode(snap, 'checkbox', /no brand/i);
-      if (noBrand?.ref && !noBrand.checked) await browse.click(tab, { ref: noBrand.ref });
-    }
-
-    // 6. Handle Category if missing or rejected by Gemini Decision 2.
+    // 5. Handle Category before Brand when missing or rejected by Gemini Decision 2.
+    let categoryChanged = false;
     if (!categoryButton || (batch.nouls['category_ok'] && !batch.nouls['category_ok'].yes)) {
       const catTrigger = categoryButton ?? findNode(snap, ['button', 'combobox'], /category/i);
       if (!catTrigger?.ref) {
@@ -362,19 +341,63 @@ export async function publishMercariWithDecisions(
       if (!pickedCategory) {
         return { outcome: 'fallback', reason: 'Could not confidently select Mercari category' };
       }
+      categoryChanged = true;
+      await sleep(Math.min(settleMs, 800));
+      snap = parseSnapshot(await browse.snapshot(tab));
+    }
+
+    // 6. Handle Brand (re-evaluated against refreshed suggestions if category changed).
+    if (draft.brand) {
+      const brandLower = draft.brand.trim().toLowerCase();
+      if (categoryChanged) {
+        const freshBrandBoxes = findAllNodes(snap, 'checkbox').filter(
+          (n) => !/select\s*all|free\s*shipping|smart\s*pricing/i.test(n.name) && n.name.length > 0,
+        );
+        const exactMatch = freshBrandBoxes.find((n) => n.name.trim().toLowerCase() === brandLower);
+        if (exactMatch) {
+          if (!exactMatch.checked && exactMatch.ref) await browse.click(tab, { ref: exactMatch.ref });
+        } else {
+          await searchMercariBrandAutocomplete(browse, tab, snap, options.decisions, itemInput, draft.brand, minConfidence, settleMs);
+        }
+      } else {
+        const exactChecked = suggestedBrandBoxes.find(
+          (n) => n.checked && n.name.trim().toLowerCase() === brandLower,
+        );
+        const brandPick = batch.choices['suggested_brand'];
+        if (exactChecked) {
+          // Already selected.
+        } else if (brandPick && brandPick.selectedIndex !== null && brandPick.confidence >= minConfidence) {
+          const box = suggestedBrandBoxes[brandPick.selectedIndex]!;
+          if (!box.checked && box.ref) await browse.click(tab, { ref: box.ref });
+        } else {
+          await searchMercariBrandAutocomplete(browse, tab, snap, options.decisions, itemInput, draft.brand, minConfidence, settleMs);
+        }
+      }
+    } else {
+      const noBrand = findNode(snap, 'checkbox', /no brand/i);
+      if (noBrand?.ref && !noBrand.checked) await browse.click(tab, { ref: noBrand.ref });
     }
 
     // Refresh snapshot after brand/category.
     await sleep(Math.min(settleMs, 800));
     snap = parseSnapshot(await browse.snapshot(tab));
 
-    // 7. Handle Shipping if not selected or rejected.
+    // 7. Handle Shipping if not selected or rejected (re-check if category changed).
     const latestShippingBox = findNode(snap, 'textbox', /selectshipping/i);
-    const needsShipping =
-      !shippingSelected ||
-      !latestShippingBox?.value ||
-      /add title and category/i.test(latestShippingBox.value) ||
-      (batch.nouls['shipping_ok'] && !batch.nouls['shipping_ok'].yes);
+    const latestShippingMetaLine = snap.find((n) => n.role === 'p' && /\b(up to|lb|oz|buyer pays)\b/i.test(n.name))?.name ?? '';
+    const latestShippingSelected =
+      Boolean(latestShippingBox?.value) && !/add title and category/i.test(latestShippingBox?.value ?? '');
+    let shippingRejected = Boolean(batch.nouls['shipping_ok'] && !batch.nouls['shipping_ok'].yes);
+    if (categoryChanged && latestShippingSelected) {
+      const recheck = await options.decisions.batchDecide(itemInput, [], [
+        {
+          id: 'shipping_ok',
+          instructions: `Mercari auto-selected shipping "${latestShippingBox!.value}${latestShippingMetaLine ? ` (${latestShippingMetaLine})` : ''}". Is this an appropriate standard prepaid shipping option for shippingTier "${draft.shippingTier}" (${shippingTierDescription(draft.shippingTier)})?`,
+        },
+      ]);
+      shippingRejected = Boolean(recheck.nouls['shipping_ok'] && !recheck.nouls['shipping_ok'].yes);
+    }
+    const needsShipping = !latestShippingSelected || shippingRejected;
     if (needsShipping && latestShippingBox?.ref) {
       const ok = await configureMercariShipping(browse, tab, latestShippingBox.ref, options.decisions, itemInput, draft, minConfidence, settleMs);
       if (!ok) {
@@ -451,7 +474,23 @@ export async function publishMercariWithDecisions(
       const titleSnippet = draft.title.slice(0, 24);
       const savedRow = postSnap.find((n) => n.name.includes(titleSnippet));
       if (onDraftsPage || savedRow) {
-        const draftUrl = postMeta.url && postMeta.url !== MERCARI_SELL_URL ? postMeta.url : undefined;
+        let draftUrl = postMeta.url && postMeta.url !== MERCARI_SELL_URL ? postMeta.url : undefined;
+        if (/\/mypage\/listings\/draft/i.test(postMeta.url)) {
+          const foundDraftHref = await browse
+            .eval<string | null>(
+              tab,
+              `(() => {
+                const snippet = ${JSON.stringify(titleSnippet.toLowerCase())};
+                const links = [...document.querySelectorAll('a[href*="/sell/draft/"]')];
+                const match = links.find((a) => (a.textContent || '').toLowerCase().includes(snippet));
+                return match?.href ?? null;
+              })()`,
+            )
+            .catch(() => null);
+          if (typeof foundDraftHref === 'string' && foundDraftHref.includes('/sell/draft/')) {
+            draftUrl = foundDraftHref;
+          }
+        }
         return {
           outcome: 'done',
           result: {
@@ -529,6 +568,90 @@ export async function publishMercariWithDecisions(
   }
 }
 
+async function searchMercariBrandAutocomplete(
+  browse: BrowseClient,
+  tab: number | string,
+  snap: readonly SnapshotNode[],
+  decisions: DecisionsClient,
+  itemInput: DecisionInputPart[],
+  brand: string,
+  minConfidence: number,
+  settleMs: number,
+): Promise<void> {
+  const brandInput = findNode(snap, 'textbox', /select brand/i);
+  if (!brandInput?.ref) return;
+  await browse.fill(tab, { ref: brandInput.ref, value: brand });
+  await sleep(settleMs);
+  const brandSnap = parseSnapshot(await browse.snapshot(tab));
+  const brandOpts = findAllNodes(brandSnap, 'option');
+  if (brandOpts.length > 0) {
+    const brandRes = await decisions.batchDecide(itemInput, [
+      {
+        id: 'brand_option',
+        instructions: `Pick the autocomplete brand option that best matches "${brand}", or none if unrelated.`,
+        options: brandOpts.map((n) => n.name),
+        noneOption: { label: 'No match', description: 'None of these options match the item brand.' },
+      },
+    ]);
+    const picked = brandRes.choices['brand_option'];
+    if (picked && picked.selectedIndex !== null && picked.confidence >= minConfidence) {
+      await browse.click(tab, { ref: brandOpts[picked.selectedIndex]!.ref! });
+      return;
+    }
+  }
+  const noBrand = findNode(brandSnap, 'checkbox', /no brand/i);
+  if (noBrand?.ref && !noBrand.checked) await browse.click(tab, { ref: noBrand.ref });
+}
+
+const CATEGORY_SEARCH_STOP_WORDS = new Set([
+  'home',
+  'other',
+  'items',
+  'supplies',
+  'accessories',
+  'goods',
+  'products',
+  'men',
+  'women',
+  'kids',
+  'vintage',
+  'collectibles',
+  'general',
+  'misc',
+  'miscellaneous',
+  'and',
+  'the',
+  'for',
+]);
+
+function mercariCategorySearchTerms(draft: Draft): string[] {
+  const parts = draft.categoryHint
+    .split(/[>\/|]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const candidates: string[] = [];
+  if (parts.length > 0) candidates.push(parts[parts.length - 1]!);
+  if (parts.length > 1) candidates.push(parts[parts.length - 2]!);
+  for (let i = parts.length - 1; i >= 0; i -= 1) {
+    const words = parts[i]!.match(/[\p{L}\p{N}]+/gu) ?? [];
+    for (const word of words) {
+      if (word.length >= 4 && !CATEGORY_SEARCH_STOP_WORDS.has(word.toLowerCase())) {
+        candidates.push(word);
+      }
+    }
+  }
+  const seen = new Set<string>();
+  const terms: string[] = [];
+  for (const term of candidates) {
+    const key = term.toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    terms.push(term);
+    if (terms.length >= 4) break;
+  }
+  return terms;
+}
+
 async function walkMercariCategoryPicker(
   browse: BrowseClient,
   tab: number | string,
@@ -538,24 +661,112 @@ async function walkMercariCategoryPicker(
   minConfidence: number,
   settleMs: number,
 ): Promise<boolean> {
-  for (let depth = 0; depth < 4; depth += 1) {
-    const snap = parseSnapshot(await browse.snapshot(tab));
-    const dialogNodes = findSectionNodes(snap, 'dialog', /.*/);
-    const scope = dialogNodes.length > 0 ? dialogNodes : snap;
-    const options = findAllNodes(scope, ['button', 'option', 'listitem']).filter(
-      (n) => Boolean(n.ref) && n.name.length > 1 && !/^(close|back|cancel|done|save|clear|skip)/i.test(n.name),
+  let snap = parseSnapshot(await browse.snapshot(tab));
+  let dialogNodes = findSectionNodes(snap, 'dialog', /.*/);
+  let scope = dialogNodes.length > 0 ? dialogNodes : snap;
+
+  // Phase 1: Use the built-in category searchbox when available.
+  let searchBox = findNode(scope, 'searchbox', /search categor/i) ?? findNode(scope, 'searchbox', /.*/);
+  if (searchBox?.ref) {
+    let enteredSubmenu = false;
+    for (const term of mercariCategorySearchTerms(draft)) {
+      if (!searchBox?.ref) break;
+      await browse.fill(tab, { ref: searchBox.ref, value: term });
+      await sleep(Math.min(settleMs, 800));
+      snap = parseSnapshot(await browse.snapshot(tab));
+      dialogNodes = findSectionNodes(snap, 'dialog', /.*/);
+      scope = dialogNodes.length > 0 ? dialogNodes : snap;
+      searchBox = findNode(scope, 'searchbox', /search categor/i) ?? findNode(scope, 'searchbox', /.*/);
+      const results = findAllNodes(scope, ['button', 'option', 'listitem']).filter(
+        (n) => Boolean(n.ref) && n.name.length > 1 && !/^(close|back|cancel|done|save|clear|skip)/i.test(n.name),
+      );
+      if (results.length === 0) continue;
+      const res = await decisions.batchDecide(itemInput, [
+        {
+          id: 'category_search',
+          instructions: `Choose the Mercari category search result that best matches "${draft.title}" (categoryHint: "${draft.categoryHint}"), or none if unrelated.`,
+          options: results.map((n) => n.name),
+          noneOption: { label: 'None match', description: 'None of these search results fit the item.' },
+        },
+      ]);
+      const pick = res.choices['category_search'];
+      if (pick && pick.selectedIndex !== null && pick.confidence >= minConfidence) {
+        await browse.click(tab, { ref: results[pick.selectedIndex]!.ref! });
+        await sleep(Math.min(settleMs, 800));
+        const after = parseSnapshot(await browse.snapshot(tab));
+        if (!findNode(after, 'dialog', /.*/, { requireRef: false })) return true;
+        enteredSubmenu = true;
+        break;
+      }
+    }
+    if (!enteredSubmenu) {
+      const clearBtn = findNode(scope, 'button', /^clear/i);
+      if (clearBtn?.ref) {
+        await browse.click(tab, { ref: clearBtn.ref }).catch(() => undefined);
+      } else if (searchBox?.ref) {
+        await browse.fill(tab, { ref: searchBox.ref, value: '' }).catch(() => undefined);
+      }
+      await sleep(Math.min(settleMs, 600));
+    }
+  }
+
+  // Phase 2: Tree walk with 1-step backtracking.
+  const visitedDeadEnds = new Set<string>();
+  let backtracked = false;
+  let lastBranch: string | null = null;
+  for (let depth = 0; depth < 6; depth += 1) {
+    const stepSnap = parseSnapshot(await browse.snapshot(tab));
+    const stepDialog = findSectionNodes(stepSnap, 'dialog', /.*/);
+    const stepScope = stepDialog.length > 0 ? stepDialog : stepSnap;
+    const backBtn = findNode(stepScope, 'button', /^back$/i);
+    const options = findAllNodes(stepScope, ['button', 'option', 'listitem']).filter(
+      (n) =>
+        Boolean(n.ref) &&
+        n.name.length > 1 &&
+        !/^(close|back|cancel|done|save|clear|skip)/i.test(n.name) &&
+        !visitedDeadEnds.has(n.name.trim().toLowerCase()),
     );
-    if (options.length === 0) return depth > 0;
+    if (options.length === 0) {
+      if (backBtn?.ref && !backtracked && lastBranch) {
+        visitedDeadEnds.add(lastBranch);
+        lastBranch = null;
+        backtracked = true;
+        await browse.click(tab, { ref: backBtn.ref });
+        await sleep(Math.min(settleMs, 800));
+        continue;
+      }
+      return depth > 0 && !findNode(stepSnap, 'dialog', /.*/, { requireRef: false });
+    }
     const res = await decisions.batchDecide(itemInput, [
       {
         id: 'category_step',
         instructions: `Choose the Mercari category option that best matches "${draft.title}" (categoryHint: "${draft.categoryHint}").`,
         options: options.map((n) => n.name),
+        ...(backBtn?.ref
+          ? {
+              noneOption: {
+                label: 'None match; go back',
+                description: 'None of these options fit the item; backtrack to parent category.',
+              },
+            }
+          : {}),
       },
     ]);
     const pick = res.choices['category_step'];
-    if (!pick || pick.selectedIndex === null || pick.confidence < minConfidence) return false;
-    await browse.click(tab, { ref: options[pick.selectedIndex]!.ref! });
+    if (!pick || pick.selectedIndex === null || pick.confidence < minConfidence) {
+      if (backBtn?.ref && !backtracked && lastBranch) {
+        visitedDeadEnds.add(lastBranch);
+        lastBranch = null;
+        backtracked = true;
+        await browse.click(tab, { ref: backBtn.ref });
+        await sleep(Math.min(settleMs, 800));
+        continue;
+      }
+      return false;
+    }
+    const chosen = options[pick.selectedIndex]!;
+    lastBranch = chosen.name.trim().toLowerCase();
+    await browse.click(tab, { ref: chosen.ref! });
     await sleep(Math.min(settleMs, 800));
     const after = parseSnapshot(await browse.snapshot(tab));
     if (!findNode(after, 'dialog', /.*/, { requireRef: false })) return true;
@@ -587,8 +798,21 @@ async function configureMercariShipping(
     snap = parseSnapshot(await browse.snapshot(tab));
   }
 
+  // If clicking SelectShipping only dismissed an overlay, click it again to open the modal.
+  if (!findNode(snap, 'dialog', /.*/, { requireRef: false })) {
+    const reopen = findNode(snap, 'textbox', /selectshipping/i);
+    if (reopen?.ref) {
+      await browse.click(tab, { ref: reopen.ref });
+      await sleep(settleMs);
+      snap = parseSnapshot(await browse.snapshot(tab));
+    }
+  }
+
+  let dialogNodes = findSectionNodes(snap, 'dialog', /.*/);
+  let scope = dialogNodes.length > 0 ? dialogNodes : snap;
+
   // Fill weight inputs if Mercari asks for lbs/oz (typically two numeric textboxes with "0").
-  const weightBoxes = findAllNodes(snap, 'textbox').filter((n) => /^(0|lb|lbs|oz|weight|pound|ounce)/i.test(n.name));
+  const weightBoxes = findAllNodes(scope, 'textbox').filter((n) => /^(0|lb|lbs|oz|weight|pound|ounce)/i.test(n.name));
   if (weightBoxes.length >= 2) {
     const w = defaultWeightForTier(draft.shippingTier);
     await browse.fill(tab, {
@@ -597,38 +821,66 @@ async function configureMercariShipping(
         { ref: weightBoxes[1]!.ref!, value: w.oz },
       ],
     });
-    // Select buyer pays shipping ("Yes" / buyer pays) if shown.
-    const yesRadio = findNode(snap, 'radio', /^yes$/i);
+    // Select shoebox / buyer pays ("Yes") if shown.
+    const yesRadio = findNode(scope, 'radio', /^yes$/i);
     if (yesRadio?.ref && !yesRadio.checked) await browse.click(tab, { ref: yesRadio.ref });
-    const nextBtn = findNode(snap, 'button', /^next$/i);
+    const nextBtn = findNode(scope, 'button', /^next$/i);
     if (nextBtn?.ref) {
       await browse.click(tab, { ref: nextBtn.ref });
       await sleep(settleMs);
       snap = parseSnapshot(await browse.snapshot(tab));
+      dialogNodes = findSectionNodes(snap, 'dialog', /.*/);
+      scope = dialogNodes.length > 0 ? dialogNodes : snap;
     }
   }
 
-  const carrierRadios = findAllNodes(snap, 'radio').filter((n) => !/^(mercariShipping|shipOnYourOwn|new|like new|good|fair|poor)$/i.test(n.name));
+  const carrierRadios: { node: SnapshotNode; label: string }[] = [];
+  for (let i = 0; i < scope.length; i += 1) {
+    const node = scope[i]!;
+    if (node.role !== 'radio' || !node.ref || node.disabled) continue;
+    if (/^(mercariShipping|shipOnYourOwn|yes|no|new|like new|good|fair|poor)$/i.test(node.name)) continue;
+    let label = node.name;
+    if (!label) {
+      const labelParts: string[] = [];
+      for (let j = i + 1; j < scope.length && labelParts.length < 3; j += 1) {
+        const next = scope[j]!;
+        if (next.role === 'radio' || next.role === 'button') break;
+        if ((next.role === 'p' || next.role === 'heading') && next.name) {
+          labelParts.push(next.name);
+        }
+      }
+      label = labelParts.join(' — ') || `Carrier option ${carrierRadios.length + 1}`;
+    }
+    carrierRadios.push({ node, label });
+  }
+
   if (carrierRadios.length > 1) {
-    const namedRadios = carrierRadios.map((n, idx) => n.name || `Carrier option ${idx + 1}`);
     const res = await decisions.batchDecide(itemInput, [
       {
         id: 'carrier',
         instructions: `Pick the best standard carrier option for shippingTier "${draft.shippingTier}" (${shippingTierDescription(draft.shippingTier)}).`,
-        options: namedRadios,
+        options: carrierRadios.map((c) => c.label),
       },
     ]);
     const pick = res.choices['carrier'];
     if (pick && pick.selectedIndex !== null && pick.confidence >= minConfidence) {
-      await browse.click(tab, { ref: carrierRadios[pick.selectedIndex]!.ref! });
+      await browse.click(tab, { ref: carrierRadios[pick.selectedIndex]!.node.ref! });
     } else {
-      await browse.click(tab, { ref: carrierRadios[0]!.ref! });
+      await browse.click(tab, { ref: carrierRadios[0]!.node.ref! });
     }
+    await sleep(Math.min(settleMs, 400));
   } else if (carrierRadios.length === 1) {
-    await browse.click(tab, { ref: carrierRadios[0]!.ref! });
+    await browse.click(tab, { ref: carrierRadios[0]!.node.ref! });
+    await sleep(Math.min(settleMs, 400));
   }
 
-  const saveBtn = findNode(snap, 'button', /^save$/i);
+  let saveBtn = findNode(scope, 'button', /^save$/i);
+  if (!saveBtn?.ref) {
+    snap = parseSnapshot(await browse.snapshot(tab));
+    dialogNodes = findSectionNodes(snap, 'dialog', /.*/);
+    scope = dialogNodes.length > 0 ? dialogNodes : snap;
+    saveBtn = findNode(scope, 'button', /^save$/i);
+  }
   if (!saveBtn?.ref) return false;
   await browse.click(tab, { ref: saveBtn.ref });
   await sleep(settleMs);
@@ -840,21 +1092,37 @@ export async function publishEbayWithDecisions(
     // Refresh snapshot after specifics.
     snap = parseSnapshot(await browse.snapshot(tab));
 
-    // Step 6: Optional Description / Condition description (skip empty description).
-    const descText = composeDescription(draft);
-    if (descText) {
-      const descBox = findNode(snap, 'textbox', /^description$/i);
+    // Step 6: Condition description (flaws) and optional Description (leave blank in draft mode when undrafted).
+    const flawsText = draft.flaws?.trim() ?? '';
+    let filledConditionDesc = false;
+    if (flawsText) {
+      const condDescBox = await findNodeOrSearch(browse, tab, snap, 'textbox', /condition description/i, 'Condition description');
+      if (condDescBox?.ref) {
+        await browse.fill(tab, { ref: condDescBox.ref, value: flawsText }).catch(() => undefined);
+        filledConditionDesc = true;
+      }
+    }
+    const rawDesc = draft.description.trim();
+    const descToFill = rawDesc
+      ? filledConditionDesc
+        ? rawDesc
+        : composeDescription(draft)
+      : mode === 'live' && !filledConditionDesc
+        ? flawsText || draft.title
+        : '';
+    if (descToFill) {
+      const descBox = await findNodeOrSearch(browse, tab, snap, 'textbox', /^description$/i, 'Description');
       if (descBox?.ref) {
-        await browse.fill(tab, { ref: descBox.ref, value: descText }).catch(() => undefined);
+        await browse.fill(tab, { ref: descBox.ref, value: descToFill }).catch(() => undefined);
       }
     }
 
     // Step 7: Verify Buy It Now format and fill Item price.
-    const formatBtn = findNode(snap, 'button', /^format\b/i, { requireRef: false });
+    const formatBtn = await findNodeOrSearch(browse, tab, snap, 'button', /^format\b/i, 'Format', { requireRef: false });
     if (formatBtn && !/buy it now/i.test(formatBtn.name)) {
       return { outcome: 'fallback', reason: `eBay listing format is "${formatBtn.name}" instead of Buy It Now`, draftUrl };
     }
-    const priceBox = findNode(snap, 'textbox', /item price/i);
+    const priceBox = await findNodeOrSearch(browse, tab, snap, 'textbox', /item price/i, 'Item price');
     if (!priceBox?.ref) {
       return { outcome: 'fallback', reason: 'eBay Item price textbox not found', draftUrl };
     }
@@ -864,8 +1132,13 @@ export async function publishEbayWithDecisions(
 
     // Step 8: Fill standard package weight if weight boxes are present and empty.
     snap = parseSnapshot(await browse.snapshot(tab));
-    const lbsBox = findNode(snap, 'textbox', /weight in pounds/i);
-    const ozBox = findNode(snap, 'textbox', /weight in ounces/i);
+    let lbsBox = findNode(snap, 'textbox', /weight in pounds/i);
+    let ozBox = findNode(snap, 'textbox', /weight in ounces/i);
+    if (!lbsBox) {
+      const weightSnap = parseSnapshot(await browse.snapshot(tab, { find: 'Enter weight in', context: 2, maxItems: 60 }));
+      lbsBox = findNode(weightSnap, 'textbox', /weight in pounds/i);
+      ozBox = findNode(weightSnap, 'textbox', /weight in ounces/i);
+    }
     if (lbsBox?.ref && !lbsBox.value) {
       const w = defaultWeightForTier(draft.shippingTier);
       const weightFields: { ref: string; value: string }[] = [{ ref: lbsBox.ref, value: w.lbs }];
@@ -875,11 +1148,19 @@ export async function publishEbayWithDecisions(
 
     // Step 9: Submit ("Save for later" or "List it").
     snap = parseSnapshot(await browse.snapshot(tab));
-    const submitBtn = findNode(snap, 'button', mode === 'live' ? /^list it$/i : /^save for later$/i);
+    const submitLabel = mode === 'live' ? 'List it' : 'Save for later';
+    const submitBtn = await findNodeOrSearch(
+      browse,
+      tab,
+      snap,
+      'button',
+      mode === 'live' ? /^list it$/i : /^save for later$/i,
+      submitLabel,
+    );
     if (!submitBtn?.ref) {
       return {
         outcome: 'fallback',
-        reason: `eBay ${mode === 'live' ? 'List it' : 'Save for later'} button not found`,
+        reason: `eBay ${submitLabel} button not found`,
         draftUrl,
       };
     }
@@ -999,6 +1280,68 @@ export async function publishEbayWithDecisions(
   }
 }
 
+interface UnfilledEbaySpecific {
+  label: string;
+  ref: string;
+  quickPicks: SnapshotNode[];
+}
+
+function normalizeLabel(text: string): string {
+  return text.toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+function extractUnfilledEbayRequired(snap: readonly SnapshotNode[]): UnfilledEbaySpecific[] {
+  const rawRequired = findSectionNodes(snap, 'group', /^required$/i);
+  if (rawRequired.length === 0) return [];
+
+  // Exclude nested group "Additional (optional)" (and any nested group/heading matching additional|optional).
+  const requiredNodes: SnapshotNode[] = [];
+  for (const node of rawRequired) {
+    if (node.role === 'group') break;
+    if (node.role === 'heading' && /additional|optional/i.test(node.name)) break;
+    requiredNodes.push(node);
+  }
+
+  const unfilled: UnfilledEbaySpecific[] = [];
+  for (let i = 0; i < requiredNodes.length; i += 1) {
+    const node = requiredNodes[i]!;
+    if (node.role !== 'button' || !node.ref || node.disabled) continue;
+    if (/^(help|show more)\b/i.test(node.name)) continue;
+
+    // Layout 1: paired label button + value/dropdown button at the same indent (real eBay editor).
+    const next = requiredNodes[i + 1];
+    if (node.expanded === undefined && next && next.role === 'button' && next.indent === node.indent && next.expanded !== undefined) {
+      const label = node.name.trim();
+      const value = next.name.trim();
+      const quickPicks: SnapshotNode[] = [];
+      let j = i + 2;
+      while (j < requiredNodes.length && requiredNodes[j]!.indent > next.indent) {
+        const child = requiredNodes[j]!;
+        if (child.role === 'button' && child.ref && !child.disabled && child.name.length > 0) {
+          quickPicks.push(child);
+        }
+        j += 1;
+      }
+      i = j - 1;
+      if (!next.ref || next.disabled) continue;
+      const isPlaceholder =
+        normalizeLabel(value) === normalizeLabel(label) ||
+        /^(?:—|-|select|choose|add|required|enter)\b/i.test(value);
+      if (isPlaceholder) {
+        unfilled.push({ label, ref: next.ref, quickPicks });
+      }
+      continue;
+    }
+
+    // Layout 2: single button like "Brand — Required".
+    if (/(?:^|\s)(?:—|-|select|add|required|enter)\b/i.test(node.name)) {
+      const label = node.name.replace(/\s*(?:—|-|required|select).*$/i, '').trim() || node.name;
+      unfilled.push({ label, ref: node.ref, quickPicks: [] });
+    }
+  }
+  return unfilled;
+}
+
 async function fillEbayRequiredSpecifics(
   browse: BrowseClient,
   tab: number | string,
@@ -1009,24 +1352,48 @@ async function fillEbayRequiredSpecifics(
   minConfidence: number,
   settleMs: number,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
-  const requiredNodes = findSectionNodes(initialSnap, 'group', /^required$/i);
-  if (requiredNodes.length === 0) return { ok: true };
-
-  // Find unfilled required buttons (eBay renders required specifics as buttons like "Brand - Required" or "Type —").
-  const unfilled = requiredNodes.filter(
-    (n) =>
-      n.role === 'button' &&
-      Boolean(n.ref) &&
-      !n.disabled &&
-      /(?:^|\s)(?:—|-|select|add|required|enter)\b/i.test(n.name) &&
-      !/^help\b/i.test(n.name),
-  );
-  if (unfilled.length === 0) return { ok: true };
+  const attempted = new Set<string>();
+  let currentSnap = initialSnap;
 
   // Limit iterations so we never loop endlessly on a dynamic form.
-  for (const field of unfilled.slice(0, 8)) {
-    const label = field.name.replace(/\s*(?:—|-|required|select).*$/i, '').trim() || field.name;
-    await browse.click(tab, { ref: field.ref! });
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const field = extractUnfilledEbayRequired(currentSnap).find((f) => !attempted.has(normalizeLabel(f.label)));
+    if (!field) return { ok: true };
+    attempted.add(normalizeLabel(field.label));
+
+    // Use quick-pick suggestion chips nested directly under the dropdown when available.
+    if (field.quickPicks.length > 0) {
+      if (/^brand$/i.test(field.label) && draft.brand) {
+        const brandLower = normalizeLabel(draft.brand);
+        const exactChip = field.quickPicks.find((c) => normalizeLabel(c.name) === brandLower);
+        if (exactChip?.ref) {
+          await browse.click(tab, { ref: exactChip.ref });
+          await sleep(Math.min(settleMs, 500));
+          currentSnap = parseSnapshot(await browse.snapshot(tab));
+          continue;
+        }
+      }
+      const chipRes = await decisions.batchDecide(itemInput, [
+        {
+          id: 'specific_chip',
+          instructions: `Pick a quick-pick value for the required eBay Item Specific "${field.label}" if one accurately matches the item facts/photo; otherwise choose "Open full dropdown".`,
+          options: field.quickPicks.map((c) => c.name),
+          noneOption: {
+            label: 'Open full dropdown',
+            description: 'None of these quick-pick chips fit; inspect the full dropdown list instead.',
+          },
+        },
+      ]);
+      const chipPick = chipRes.choices['specific_chip'];
+      if (chipPick && chipPick.selectedIndex !== null && chipPick.confidence >= minConfidence) {
+        await browse.click(tab, { ref: field.quickPicks[chipPick.selectedIndex]!.ref! });
+        await sleep(Math.min(settleMs, 500));
+        currentSnap = parseSnapshot(await browse.snapshot(tab));
+        continue;
+      }
+    }
+
+    await browse.click(tab, { ref: field.ref });
     await sleep(Math.min(settleMs, 700));
     const menuSnap = parseSnapshot(await browse.snapshot(tab));
 
@@ -1039,7 +1406,7 @@ async function fillEbayRequiredSpecifics(
       const choiceRes = await decisions.batchDecide(itemInput, [
         {
           id: 'specific',
-          instructions: `Choose the most accurate value for the required eBay Item Specific "${label}" based strictly on the item facts/photo. If not determinable, pick a neutral option like "Does not apply" or "Unbranded" if available, otherwise pick none.`,
+          instructions: `Choose the most accurate value for the required eBay Item Specific "${field.label}" based strictly on the item facts/photo. If not determinable, pick a neutral option like "Does not apply" or "Unbranded" if available, otherwise pick none.`,
           options: menuOptions.map((n) => n.name),
           noneOption: {
             label: 'Cannot answer',
@@ -1051,25 +1418,27 @@ async function fillEbayRequiredSpecifics(
       if (pick && pick.selectedIndex !== null && pick.confidence >= minConfidence) {
         await browse.click(tab, { ref: menuOptions[pick.selectedIndex]!.ref! });
         await sleep(Math.min(settleMs, 500));
+        currentSnap = parseSnapshot(await browse.snapshot(tab));
         continue;
       }
       await browse.press(tab, { key: 'Escape' }).catch(() => undefined);
-      return { ok: false, reason: `Required eBay field "${label}" could not be answered confidently` };
+      return { ok: false, reason: `Required eBay field "${field.label}" could not be answered confidently` };
     }
 
     // If a Brand textbox opened, fill draft.brand or "Unbranded".
-    if (/^brand$/i.test(label)) {
+    if (/^brand$/i.test(field.label)) {
       const box = findNode(menuSnap, 'textbox', /brand|search|enter/i);
       if (box?.ref) {
         await browse.fill(tab, { ref: box.ref, value: draft.brand ?? 'Unbranded' });
         await browse.press(tab, { ref: box.ref, key: 'Enter' }).catch(() => undefined);
         await sleep(Math.min(settleMs, 500));
+        currentSnap = parseSnapshot(await browse.snapshot(tab));
         continue;
       }
     }
 
     await browse.press(tab, { key: 'Escape' }).catch(() => undefined);
-    return { ok: false, reason: `Required eBay field "${label}" had an unsupported control` };
+    return { ok: false, reason: `Required eBay field "${field.label}" had an unsupported control` };
   }
 
   return { ok: true };
