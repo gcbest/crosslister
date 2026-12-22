@@ -10,6 +10,7 @@ import { ListingStore } from '../src/store.ts';
 import type { Listing } from '../src/types.ts';
 import { ActivityLog } from '../src/web/activity.ts';
 import { AuthManager } from '../src/web/auth.ts';
+import { filterListingsByQuery, matchesListingSearch, tokenizeSearchQuery } from '../src/web/search.ts';
 import { discoverUrls, WebServer } from '../src/web/server.ts';
 import type { WebListing } from '../src/web/server.ts';
 import { detectImageType } from '../src/web/uploads.ts';
@@ -753,4 +754,122 @@ test('Web API supports adding photos while drafting and deleting listings from t
   assert.match(js, /function openDeleteListingModal/);
   assert.match(js, /Delete from List/);
   assert.match(js, /Drafting in progress — you can still add more photos now\./);
+});
+
+test('keyword search filters listings via API and ships search UI in the Web bundle', async (t) => {
+  assert.deepEqual(tokenizeSearchQuery('  Patagonia   NAVY  '), ['patagonia', 'navy']);
+  assert.deepEqual(tokenizeSearchQuery('   '), []);
+
+  const now = '2026-12-22T10:00:00.000Z';
+  const fleece = makeListing({
+    id: 'item-fleece',
+    note: 'Closet shelf bin 2',
+    status: 'listed',
+    createdAt: '2026-12-22T10:03:00.000Z',
+    draft: {
+      title: 'Patagonia Better Sweater Fleece Jacket Men M Navy',
+      description: 'Warm quarter-zip pullover in navy blue.',
+      price: 48,
+      platformPrices: { ebay: 52 },
+      condition: 'Good',
+      brand: 'Patagonia',
+      categoryHint: 'Outerwear',
+      shippingTier: 'medium',
+      flaws: 'Light pilling on cuffs',
+    },
+    platforms: {
+      ebay: { status: 'published', attempts: 1, url: 'https://www.ebay.com/itm/111', updatedAt: now },
+      mercari: { status: 'needs_human', attempts: 1, detail: 'Verify shipping', updatedAt: now },
+    },
+  });
+
+  const mug = makeListing({
+    id: 'item-mug',
+    note: 'Kitchen box',
+    status: 'listed',
+    createdAt: '2026-12-22T10:02:00.000Z',
+    draft: {
+      title: 'Vintage Ceramic Coffee Mug Handmade',
+      description: 'Speckled stoneware mug with wide handle.',
+      price: 22,
+      condition: 'Like New',
+      brand: 'Heath Ceramics',
+      categoryHint: 'Home & Kitchen',
+      shippingTier: 'small',
+    },
+    platforms: {
+      etsy: { status: 'draft', attempts: 1, updatedAt: now },
+    },
+  });
+
+  const soldSneakers = makeListing({
+    id: 'item-sneakers',
+    note: 'Garage rack',
+    status: 'sold',
+    soldOn: 'ebay',
+    createdAt: '2026-12-22T10:01:00.000Z',
+    draft: {
+      title: 'Nike Air Max 90 Running Shoes Size 10',
+      description: 'Clean white and red sneakers.',
+      price: 95,
+      condition: 'Good',
+      brand: 'Nike',
+      categoryHint: 'Athletic Shoes',
+      shippingTier: 'heavy',
+    },
+    platforms: {
+      ebay: { status: 'sold', attempts: 1, updatedAt: now },
+      mercari: { status: 'delisted', attempts: 1, updatedAt: now },
+    },
+  });
+
+  const h = await webHarness(t, { listings: [fleece, mug, soldSneakers] });
+
+  const searchApi = async (query?: string): Promise<string[]> => {
+    const suffix = query === undefined ? '' : `?q=${encodeURIComponent(query)}`;
+    const res = await fetch(`${h.baseUrl}/api/listings${suffix}`);
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { listings: WebListing[] };
+    return body.listings.map((item) => item.id);
+  };
+
+  // Blank or missing query returns all listings
+  assert.deepEqual(await searchApi(), ['item-fleece', 'item-mug', 'item-sneakers']);
+  assert.deepEqual(await searchApi('   '), ['item-fleece', 'item-mug', 'item-sneakers']);
+
+  // Single keyword matches title, brand, note, flaws, price, platform, and stage/status
+  assert.deepEqual(await searchApi('patagonia'), ['item-fleece']);
+  assert.deepEqual(await searchApi('stoneware'), ['item-mug']);
+  assert.deepEqual(await searchApi('garage'), ['item-sneakers']);
+  assert.deepEqual(await searchApi('pilling'), ['item-fleece']);
+  assert.deepEqual(await searchApi('$52'), ['item-fleece']);
+  assert.deepEqual(await searchApi('etsy'), ['item-mug']);
+  assert.deepEqual(await searchApi('draft completed'), ['item-mug']);
+  assert.deepEqual(await searchApi('needs you'), ['item-fleece']);
+  assert.deepEqual(await searchApi('sold'), ['item-sneakers']);
+
+  // Multi-keyword AND matching works in any order and is case-insensitive
+  assert.deepEqual(await searchApi('NAVY jacket ebay'), ['item-fleece']);
+  assert.deepEqual(await searchApi('nike shoes 95'), ['item-sneakers']);
+  assert.deepEqual(await searchApi('patagonia mug'), []);
+
+  // Direct helper parity check
+  const allListings = ((await (await fetch(`${h.baseUrl}/api/listings`)).json()) as { listings: WebListing[] }).listings;
+  assert.equal(matchesListingSearch(allListings[0]!, 'outerwear $48'), true);
+  assert.deepEqual(
+    filterListingsByQuery(allListings, 'heath kitchen').map((item) => item.id),
+    ['item-mug'],
+  );
+
+  // Web UI assets include keyword search controls and styling
+  const css = await (await fetch(`${h.baseUrl}/styles.css`)).text();
+  assert.match(css, /\.search-bar/);
+  assert.match(css, /\.search-input/);
+  assert.match(css, /\.search-clear/);
+
+  const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
+  assert.match(js, /id: 'listing-search-input'/);
+  assert.match(js, /function matchesListingSearch/);
+  assert.match(js, /function populateHomeListRegion/);
+  assert.match(js, /Clear search/);
 });

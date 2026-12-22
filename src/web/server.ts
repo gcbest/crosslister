@@ -24,6 +24,7 @@ import { CONDITIONS, SHIPPING_TIERS } from '../types.ts';
 import type { Draft, ImportState, Listing, ListingStatus, Logger, Platform, PlatformState, PublishMode, SoldComp } from '../types.ts';
 import type { ActivityEntry, ActivityLog } from './activity.ts';
 import { AuthManager, isOriginAllowed } from './auth.ts';
+import { filterListingsByQuery } from './search.ts';
 import { HttpError, parseMultipartUpload, readJsonBody } from './uploads.ts';
 import type { MultipartLimits } from './uploads.ts';
 
@@ -376,13 +377,13 @@ export class WebServer {
       if (!this.#auth.isAuthenticated(req)) {
         return this.#sendJson(res, 401, { error: 'Authentication required.' });
       }
-      return this.#handleApi(req, res, method, pathname);
+      return this.#handleApi(req, res, method, pathname, url);
     }
 
     this.#sendJson(res, 404, { error: 'Not found.' });
   }
 
-  async #handleApi(req: IncomingMessage, res: ServerResponse, method: string, pathname: string): Promise<void> {
+  async #handleApi(req: IncomingMessage, res: ServerResponse, method: string, pathname: string, url: URL): Promise<void> {
     if (pathname === '/api/state' && method === 'GET') {
       return this.#sendJson(res, 200, this.#snapshot());
     }
@@ -397,7 +398,9 @@ export class WebServer {
     }
 
     if (pathname === '/api/listings' && method === 'GET') {
-      return this.#sendJson(res, 200, { listings: this.#serializedListings() });
+      const query = url.searchParams.get('q') ?? '';
+      const listings = filterListingsByQuery(this.#serializedListings(), query);
+      return this.#sendJson(res, 200, { listings });
     }
 
     if (pathname === '/api/listings' && method === 'POST') {

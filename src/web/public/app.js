@@ -8,6 +8,7 @@ const state = {
   queueSize: 0,
   activity: [],
   homeTab: 'open', // 'open' | 'all' | 'activity'
+  searchQuery: '',
   createTab: 'photos', // 'photos' | 'link'
   createFiles: [], // { file, previewUrl }
   createPhotoNote: '',
@@ -284,6 +285,77 @@ function stageLabel(stage) {
   return map[stage] || stage;
 }
 
+function tokenizeSearchQuery(query) {
+  return String(query || '')
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function listingSearchText(listing) {
+  const parts = [
+    listing.id,
+    listing.note,
+    listing.status,
+    listing.stage,
+    stageLabel(listing.stage),
+  ];
+
+  if (listing.importFrom) {
+    parts.push(listing.importFrom.url, listing.importFrom.platform, platformName(listing.importFrom.platform));
+  }
+
+  if (listing.comp) {
+    parts.push(listing.comp.title, listing.comp.brand, listing.comp.categoryHint);
+  }
+
+  if (listing.draft) {
+    const { draft } = listing;
+    parts.push(
+      draft.title,
+      draft.description,
+      draft.brand,
+      draft.categoryHint,
+      draft.condition,
+      draft.shippingTier,
+      draft.flaws,
+      String(draft.price),
+      formatPrice(draft.price),
+    );
+    if (draft.platformPrices) {
+      for (const price of Object.values(draft.platformPrices)) {
+        if (typeof price === 'number' && Number.isFinite(price)) {
+          parts.push(String(price), formatPrice(price));
+        }
+      }
+    }
+  }
+
+  for (const platform of listing.trackedPlatforms || []) {
+    const pState = listing.platforms?.[platform];
+    const status = pState?.status || 'pending';
+    parts.push(
+      platform,
+      platformName(platform),
+      status,
+      platformStatusLabel(status),
+      pState?.url,
+      pState?.platformItemId,
+      pState?.detail,
+    );
+  }
+
+  return parts.filter(Boolean).join(' ').toLowerCase();
+}
+
+function matchesListingSearch(listing, query) {
+  const tokens = tokenizeSearchQuery(query);
+  if (tokens.length === 0) return true;
+  const haystack = listingSearchText(listing);
+  return tokens.every((token) => haystack.includes(token));
+}
+
 function route() {
   const hash = location.hash || '#/';
   if (hash === '#/new') return { name: 'new' };
@@ -519,6 +591,9 @@ function svgIcon(kind, className = '') {
     add('path', { d: 'M10 11v6' });
     add('path', { d: 'M14 11v6' });
     add('path', { d: 'M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2' });
+  } else if (kind === 'search') {
+    add('circle', { cx: '11', cy: '11', r: '7' });
+    add('line', { x1: '21', y1: '21', x2: '16.65', y2: '16.65' });
   }
   return svg;
 }
@@ -1063,7 +1138,111 @@ function render() {
   }
 }
 
+function populateHomeListRegion(container, searchInput, clearBtn) {
+  const openListings = state.listings.filter((l) => l.open);
+  const baseItems = state.homeTab === 'open' ? openListings : state.listings;
+  const trimmedQuery = state.searchQuery.trim();
+  const items = trimmedQuery ? baseItems.filter((l) => matchesListingSearch(l, trimmedQuery)) : baseItems;
+
+  const clearSearch = () => {
+    state.searchQuery = '';
+    if (searchInput) searchInput.value = '';
+    if (clearBtn) clearBtn.classList.add('hidden');
+    populateHomeListRegion(container, searchInput, clearBtn);
+    if (searchInput) searchInput.focus();
+  };
+
+  if (trimmedQuery) {
+    const allMatches = state.homeTab === 'open' ? state.listings.filter((l) => matchesListingSearch(l, trimmedQuery)) : items;
+    const scopeLabel = state.homeTab === 'open' ? 'open listing' : 'listing';
+    const plural = baseItems.length === 1 ? '' : 's';
+
+    if (items.length === 0) {
+      const actions = [
+        state.homeTab === 'open' && allMatches.length > 0
+          ? el('button', {
+              type: 'button',
+              className: 'btn btn-primary btn-sm',
+              text: `Show ${allMatches.length} match${allMatches.length === 1 ? '' : 'es'} in All`,
+              onClick: () => {
+                state.homeTab = 'all';
+                renderHomeView();
+              },
+            })
+          : null,
+        el('button', {
+          type: 'button',
+          className: 'btn btn-secondary btn-sm',
+          text: 'Clear search',
+          onClick: clearSearch,
+        }),
+      ];
+      container.replaceChildren(
+        el('div', { className: 'card empty-state stack' }, [
+          el('p', {
+            text: `No ${state.homeTab === 'open' ? 'open ' : ''}listings match "${trimmedQuery}".`,
+          }),
+          el('div', { className: 'row', style: 'justify-content:center' }, actions),
+        ]),
+      );
+      return;
+    }
+
+    const meta = el('div', { className: 'search-meta' }, [
+      el('span', {
+        className: 'muted',
+        text: `Showing ${items.length} of ${baseItems.length} ${scopeLabel}${plural} for "${trimmedQuery}"`,
+      }),
+      state.homeTab === 'open' && allMatches.length > items.length
+        ? el('button', {
+            type: 'button',
+            className: 'btn btn-ghost btn-xs search-meta-action',
+            text: `Show all ${allMatches.length} in All`,
+            onClick: () => {
+              state.homeTab = 'all';
+              renderHomeView();
+            },
+          })
+        : null,
+    ]);
+
+    const list = el('div', { className: 'stack-sm' });
+    for (const listing of items) list.append(renderListingCard(listing));
+    container.replaceChildren(meta, list);
+    return;
+  }
+
+  if (items.length === 0) {
+    container.replaceChildren(
+      el('div', { className: 'card empty-state stack' }, [
+        el('p', {
+          text:
+            state.homeTab === 'open'
+              ? 'No open listings right now. Snap photos or paste an existing listing link to start.'
+              : 'No listings yet.',
+        }),
+        el('button', {
+          type: 'button',
+          className: 'btn btn-primary',
+          text: '+ New Listing',
+          onClick: () => navigate('#/new'),
+        }),
+      ]),
+    );
+    return;
+  }
+
+  const list = el('div', { className: 'stack-sm' });
+  for (const listing of items) list.append(renderListingCard(listing));
+  container.replaceChildren(list);
+}
+
 function renderHomeView() {
+  const prevActive = document.activeElement;
+  const wasSearchFocused = Boolean(prevActive && prevActive.id === 'listing-search-input');
+  const prevSelectionStart = wasSearchFocused ? prevActive.selectionStart : null;
+  const prevSelectionEnd = wasSearchFocused ? prevActive.selectionEnd : null;
+
   const openListings = state.listings.filter((l) => l.open);
   const summary = el('div', { className: 'summary-bar' }, [
     el('span', { className: 'pill pill-accent', text: `${openListings.length} Open` }),
@@ -1109,36 +1288,73 @@ function renderHomeView() {
   ]);
 
   const nodes = [summary, tabs];
+  let searchInput = null;
 
   if (state.homeTab === 'activity') {
     nodes.push(renderActivityCard(null));
   } else {
-    const items = state.homeTab === 'open' ? openListings : state.listings;
-    if (items.length === 0) {
-      nodes.push(
-        el('div', { className: 'card empty-state stack' }, [
-          el('p', {
-            text:
-              state.homeTab === 'open'
-                ? 'No open listings right now. Snap photos or paste an existing listing link to start.'
-                : 'No listings yet.',
-          }),
-          el('button', {
-            type: 'button',
-            className: 'btn btn-primary',
-            text: '+ New Listing',
-            onClick: () => navigate('#/new'),
-          }),
-        ]),
-      );
-    } else {
-      const list = el('div', { className: 'stack-sm' });
-      for (const listing of items) list.append(renderListingCard(listing));
-      nodes.push(list);
-    }
+    const listRegion = el('div', { id: 'home-list-region', className: 'stack-sm' });
+    const clearBtn = el('button', {
+      id: 'listing-search-clear',
+      type: 'button',
+      className: `search-clear${state.searchQuery ? '' : ' hidden'}`,
+      'aria-label': 'Clear search',
+      title: 'Clear search',
+      text: '×',
+      onClick: () => {
+        state.searchQuery = '';
+        searchInput.value = '';
+        clearBtn.classList.add('hidden');
+        populateHomeListRegion(listRegion, searchInput, clearBtn);
+        searchInput.focus();
+      },
+    });
+    searchInput = el('input', {
+      id: 'listing-search-input',
+      type: 'search',
+      className: 'search-input',
+      value: state.searchQuery,
+      placeholder: 'Search by keyword (title, brand, note, site…)',
+      autocomplete: 'off',
+      spellcheck: 'false',
+      'aria-label': 'Search listings by keyword',
+      onInput: () => {
+        state.searchQuery = searchInput.value;
+        clearBtn.classList.toggle('hidden', !state.searchQuery);
+        populateHomeListRegion(listRegion, searchInput, clearBtn);
+      },
+      onKeydown: (event) => {
+        if (event.key === 'Escape' && state.searchQuery) {
+          event.preventDefault();
+          state.searchQuery = '';
+          searchInput.value = '';
+          clearBtn.classList.add('hidden');
+          populateHomeListRegion(listRegion, searchInput, clearBtn);
+        }
+      },
+    });
+    const searchBar = el('div', { className: 'search-bar' }, [
+      svgIcon('search', 'search-icon'),
+      searchInput,
+      clearBtn,
+    ]);
+
+    populateHomeListRegion(listRegion, searchInput, clearBtn);
+    nodes.push(searchBar, listRegion);
   }
 
   mainContent.replaceChildren(...nodes);
+
+  if (wasSearchFocused && searchInput) {
+    searchInput.focus();
+    if (typeof prevSelectionStart === 'number' && typeof prevSelectionEnd === 'number') {
+      try {
+        searchInput.setSelectionRange(prevSelectionStart, prevSelectionEnd);
+      } catch {
+        // ignore if input type does not support setSelectionRange
+      }
+    }
+  }
 }
 
 function isListingDeletable(listing) {
