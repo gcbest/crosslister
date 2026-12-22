@@ -78,15 +78,137 @@ function el(tag, attrs = {}, children = []) {
   return node;
 }
 
+const EBAY_HOST_RE = /(?:^|\.)(ebay\.(?:com\.au|co\.uk|com|ca|de|fr|it|es|ie|nl|pl|at|ch))$/i;
+
+function isIosDevice() {
+  const ua = navigator.userAgent || '';
+  if (/iPhone|iPad|iPod/i.test(ua)) return true;
+  return /Macintosh/i.test(ua) && (navigator.maxTouchPoints || 0) > 1;
+}
+
+function isAndroidDevice() {
+  return /android/i.test(navigator.userAgent || '');
+}
+
+function isMobileDevice() {
+  return isIosDevice() || isAndroidDevice();
+}
+
+function androidIntentUrl(httpsUrl, androidPackage, fallbackUrl) {
+  if (!androidPackage) return httpsUrl;
+  let target;
+  try {
+    target = new URL(httpsUrl);
+  } catch {
+    return httpsUrl;
+  }
+  if (target.protocol !== 'https:') return httpsUrl;
+  let fallback = httpsUrl;
+  if (fallbackUrl) {
+    try {
+      const fb = new URL(fallbackUrl);
+      if (fb.protocol === 'https:') fallback = fb.href;
+    } catch {
+      // Keep httpsUrl as fallback
+    }
+  }
+  return `intent://${target.host}${target.pathname}${target.search}${target.hash}#Intent;scheme=https;package=${androidPackage};S.browser_fallback_url=${encodeURIComponent(fallback)};end`;
+}
+
+function draftAppHref(platform, appUrl, webFallbackUrl) {
+  const spec = platformSpec(platform);
+  if (isAndroidDevice() && spec?.androidPackage) {
+    return androidIntentUrl(appUrl, spec.androidPackage, webFallbackUrl || appUrl);
+  }
+  return appUrl;
+}
+
+function platformDraftLabel(id) {
+  return platformSpec(id)?.draftLabel || `Open ${platformName(id)} drafts`;
+}
+
+function renderDraftAppLink(platform, appUrl, webFallbackUrl, { inline = false } = {}) {
+  const attrs = {
+    href: draftAppHref(platform, appUrl, appUrl),
+    className: inline ? 'app-deep-link app-deep-link-inline' : 'app-deep-link',
+    text: `${platformDraftLabel(platform)} ↗`,
+  };
+  if (!isMobileDevice()) {
+    attrs.target = '_blank';
+    attrs.rel = 'noopener noreferrer';
+  }
+  return el('a', attrs);
+}
+
+function detectDraftLinkInText(rawUrl, precedingText = '') {
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || url.port) return null;
+  const host = url.hostname.toLowerCase().replace(/\.$/, '');
+  const pathname = url.pathname;
+
+  const ebayMatch = EBAY_HOST_RE.exec(host);
+  if (ebayMatch) {
+    const wwwHost = `www.${ebayMatch[1].toLowerCase()}`;
+    if (
+      ((pathname === '/lstng' || pathname === '/sl/list') && url.searchParams.get('draftId')?.trim()) ||
+      /^\/(?:sh\/lst\/drafts|mys\/drafts)\/?$/i.test(pathname)
+    ) {
+      const draftsUrl = `https://${wwwHost}/mys/drafts`;
+      return { platform: 'ebay', appUrl: draftsUrl, webFallbackUrl: draftsUrl };
+    }
+  }
+
+  if (/(?:^|\.)mercari\.com$/i.test(host)) {
+    if (
+      /^\/(?:sell\/draft\/|mypage\/listings\/draft)/i.test(pathname) ||
+      (pathname === '/' && /mercari:\s*draft saved\s*$/i.test(precedingText))
+    ) {
+      const draftsUrl = 'https://www.mercari.com/mypage/listings/draft/';
+      return { platform: 'mercari', appUrl: draftsUrl, webFallbackUrl: draftsUrl };
+    }
+  }
+
+  if (/(?:^|\.)etsy\.com$/i.test(host)) {
+    const editMatch = /^\/your\/shops\/[^/]+\/listing-editor\/edit\/(\d{7,})\/?$/i.exec(pathname);
+    if (editMatch) {
+      return {
+        platform: 'etsy',
+        appUrl: `https://www.etsy.com/your/shops/me/listing-editor/edit/${editMatch[1]}`,
+        webFallbackUrl: rawUrl,
+      };
+    }
+    if (/^\/your\/shops\/[^/]+\/tools\/listings\/state:draft\/?$/i.test(pathname)) {
+      return {
+        platform: 'etsy',
+        appUrl: 'https://www.etsy.com/your/shops/me/tools/listings/state:draft',
+        webFallbackUrl: rawUrl,
+      };
+    }
+  }
+
+  return null;
+}
+
 function linkifiedText(text) {
   const frag = document.createDocumentFragment();
   const re = /(https?:\/\/[^\s)<>]+)/g;
   let last = 0;
   for (const match of text.matchAll(re)) {
     const start = match.index ?? 0;
+    const preceding = text.slice(Math.max(0, start - 64), start);
     if (start > last) frag.append(document.createTextNode(text.slice(last, start)));
     const url = match[0];
-    frag.append(el('a', { href: url, target: '_blank', rel: 'noopener noreferrer', text: url }));
+    const detected = detectDraftLinkInText(url, preceding);
+    if (detected) {
+      frag.append(renderDraftAppLink(detected.platform, detected.appUrl, detected.webFallbackUrl, { inline: true }));
+    } else {
+      frag.append(el('a', { href: url, target: '_blank', rel: 'noopener noreferrer', text: url }));
+    }
     last = start + url.length;
   }
   if (last < text.length) frag.append(document.createTextNode(text.slice(last)));
@@ -2222,11 +2344,15 @@ function renderPlatformsCard(listing) {
     list.append(
       el('div', { className: `platform-card${isChecked ? ' selected' : ''}` }, [
         headerRow,
-        pState?.url
+        pState?.status === 'draft' && pState.appUrl
           ? el('div', { className: 'platform-detail' }, [
-              el('a', { href: pState.url, target: '_blank', rel: 'noopener noreferrer', text: pState.url }),
+              renderDraftAppLink(platform, pState.appUrl, pState.url),
             ])
-          : null,
+          : pState?.url
+            ? el('div', { className: 'platform-detail' }, [
+                el('a', { href: pState.url, target: '_blank', rel: 'noopener noreferrer', text: pState.url }),
+              ])
+            : null,
         pState?.detail ? el('div', { className: 'platform-detail', text: pState.detail }) : null,
         pState?.update
           ? el('div', {

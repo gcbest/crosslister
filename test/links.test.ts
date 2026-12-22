@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { applyDraftEdits, parseLinkMessage } from '../src/commands.ts';
-import { findListingLinks, listingLink } from '../src/urls.ts';
+import { draftAppUrl, findListingLinks, listingLink } from '../src/urls.ts';
 import { DRAFT } from './helpers.ts';
 
 test('listing links: eBay /itm/ on any eBay site, Mercari /item/m..., query strings dropped', () => {
@@ -123,4 +123,63 @@ test('inline edits in a link message', () => {
   const { flaws, ...withoutFlaws } = DRAFT;
   assert.deepEqual(edited.draft, { ...withoutFlaws, price: 40, shippingTier: 'heavy', condition: 'Like New' });
   assert.deepEqual(edited.errors, []);
+});
+
+test('draftAppUrl links eBay and Mercari to draft homepages and Etsy to the Seller app', () => {
+  // eBay: always points to /mys/drafts on normalized www.<ebay-domain>
+  assert.equal(
+    draftAppUrl('ebay', 'https://www.ebay.com/lstng?draftId=5303589219600&mode=AddItem'),
+    'https://www.ebay.com/mys/drafts',
+  );
+  assert.equal(
+    draftAppUrl('ebay', 'https://m.ebay.com/lstng?draftId=5303589219600&ul_noapp=1'),
+    'https://www.ebay.com/mys/drafts',
+  );
+  assert.equal(
+    draftAppUrl('ebay', 'https://ebay.com/lstng?draftId=12345'),
+    'https://www.ebay.com/mys/drafts',
+  );
+  assert.equal(
+    draftAppUrl('ebay', 'https://ebay.co.uk/lstng?draftId=12345'),
+    'https://www.ebay.co.uk/mys/drafts',
+  );
+  assert.equal(draftAppUrl('ebay', 'https://www.ebay.com/sh/lst/drafts'), 'https://www.ebay.com/mys/drafts');
+  assert.equal(draftAppUrl('ebay'), 'https://www.ebay.com/mys/drafts');
+  assert.equal(
+    draftAppUrl('ebay', 'https://ebay.com.evil.example/lstng?draftId=12345'),
+    'https://www.ebay.com/mys/drafts',
+  );
+
+  // Mercari: always points to the drafts homepage
+  assert.equal(
+    draftAppUrl('mercari', 'https://www.mercari.com/sell/draft/abc123/'),
+    'https://www.mercari.com/mypage/listings/draft/',
+  );
+  assert.equal(
+    draftAppUrl('mercari', 'https://www.mercari.com/mypage/listings/draft/'),
+    'https://www.mercari.com/mypage/listings/draft/',
+  );
+  assert.equal(draftAppUrl('mercari'), 'https://www.mercari.com/mypage/listings/draft/');
+
+  // Etsy: Seller app listing-editor/edit/{id} on www.etsy.com, or state:draft fallback
+  assert.equal(
+    draftAppUrl('etsy', 'https://www.etsy.com/your/shops/me/listing-editor/edit/4646413735'),
+    'https://www.etsy.com/your/shops/me/listing-editor/edit/4646413735',
+  );
+  assert.equal(
+    draftAppUrl('etsy', 'https://etsy.com/listing/4646413735/vintage-bear'),
+    'https://www.etsy.com/your/shops/me/listing-editor/edit/4646413735',
+  );
+  assert.equal(
+    draftAppUrl('etsy', 'https://www.etsy.com/your/shops/me/tools/listings', '4646413735'),
+    'https://www.etsy.com/your/shops/me/listing-editor/edit/4646413735',
+  );
+  assert.equal(
+    draftAppUrl('etsy', 'https://www.etsy.com/your/shops/me/tools/listings'),
+    'https://www.etsy.com/your/shops/me/tools/listings/state:draft',
+  );
+  assert.equal(
+    draftAppUrl('etsy', 'https://etsy.com.evil.example/listing/4646413735/fake'),
+    'https://www.etsy.com/your/shops/me/tools/listings/state:draft',
+  );
 });

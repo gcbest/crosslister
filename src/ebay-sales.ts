@@ -1,4 +1,5 @@
 import {
+  computeBrowseNavTimeouts,
   detectSecurityGate,
   findBrowseBin,
   formatCommandFailure,
@@ -11,10 +12,10 @@ import type { ActiveListingItem, ActiveListingsResult, Logger, SalesResult, Sold
 import { listingLink, normalizeItemId, platformUrl } from './urls.ts';
 
 const EBAY_ALLOWED_ORIGINS = ['ebay.com', '*.ebay.com', 'www.ebay.com'];
-const DEFAULT_SALES_TIMEOUT_MS = 45_000;
+const DEFAULT_SALES_TIMEOUT_MS = 60_000;
 const PER_CALL_TIMEOUT_MS = 20_000;
 const CLOSE_TIMEOUT_MS = 10_000;
-const HYDRATE_POLL_ATTEMPTS = 3;
+const HYDRATE_POLL_ATTEMPTS = 5;
 const HYDRATE_POLL_DELAY_MS = 1200;
 const MAX_SOLD_ITEMS = 50;
 const LOOKBACK_DAYS = 31; // 30 days + 1-day timezone margin
@@ -271,12 +272,14 @@ export async function checkEbaySalesViaBrowse(options: BrowseEbaySalesOptions = 
   let keepTabOpen = false;
 
   try {
+    const { browseTimeoutMs, procTimeoutMs } = computeBrowseNavTimeouts(deadline - Date.now());
     const navPayload = {
       url: EBAY_ALL_ORDERS_URL,
       group: 'ebay-sales',
       allowedOrigins: EBAY_ALLOWED_ORIGINS,
+      timeout: browseTimeoutMs,
     };
-    const navRes = await run(bin, ['navigate', '--json', JSON.stringify(navPayload)], remaining());
+    const navRes = await run(bin, ['navigate', '--json', JSON.stringify(navPayload)], procTimeoutMs);
     if (navRes.code !== 0) {
       const err = formatCommandFailure(navRes);
       if (/not connected|no browser|disconnected|not paired/i.test(err)) {
@@ -482,6 +485,7 @@ export async function listEbayActiveListingsViaBrowse(options: BrowseEbaySalesOp
   let keepTabOpen = false;
 
   try {
+    const { browseTimeoutMs, procTimeoutMs } = computeBrowseNavTimeouts(deadline - Date.now());
     const navRes = await run(
       bin,
       [
@@ -491,9 +495,10 @@ export async function listEbayActiveListingsViaBrowse(options: BrowseEbaySalesOp
           url: EBAY_ACTIVE_LISTINGS_URL,
           group: 'ebay-active',
           allowedOrigins: EBAY_ALLOWED_ORIGINS,
+          timeout: browseTimeoutMs,
         }),
       ],
-      remaining(),
+      procTimeoutMs,
     );
     if (navRes.code !== 0) {
       const err = formatCommandFailure(navRes);
@@ -565,10 +570,11 @@ export async function listEbayActiveListingsViaBrowse(options: BrowseEbaySalesOp
       if (!nextHref || nextHref === currentUrl || nextHref === page.url || visited.has(nextHref)) break;
       if (pageIdx + 1 >= MAX_ACTIVE_PAGES) break;
 
+      const nextTimeouts = computeBrowseNavTimeouts(deadline - Date.now());
       const nextNav = await run(
         bin,
-        ['navigate', '--json', JSON.stringify({ tab: tabId, url: nextHref })],
-        remaining(),
+        ['navigate', '--json', JSON.stringify({ tab: tabId, url: nextHref, timeout: nextTimeouts.browseTimeoutMs })],
+        nextTimeouts.procTimeoutMs,
       );
       if (nextNav.code !== 0) {
         return { status: 'error', items: [], detail: `eBay active listings next page failed (${formatCommandFailure(nextNav)})` };

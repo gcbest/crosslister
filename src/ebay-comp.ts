@@ -291,6 +291,21 @@ export function normalizeEbaySearchCards(
 }
 
 /**
+ * Computes aligned `browse navigate` internal timeout and child-process kill timeout so
+ * `browse` can emit `{ tab, pending: true }` before `execFile` terminates it.
+ */
+export function computeBrowseNavTimeouts(
+  budgetMs: number,
+  maxBrowseTimeoutMs = 25_000,
+  maxProcTimeoutMs = 35_000,
+): { browseTimeoutMs: number; procTimeoutMs: number } {
+  const procTimeoutMs = Math.max(2_000, Math.min(maxProcTimeoutMs, budgetMs));
+  const buffer = Math.min(8_000, Math.floor(procTimeoutMs / 2));
+  const browseTimeoutMs = Math.max(1_000, Math.min(maxBrowseTimeoutMs, procTimeoutMs - buffer));
+  return { browseTimeoutMs, procTimeoutMs };
+}
+
+/**
  * Searches eBay Sold & Completed directly through OpenCode Browse's CLI (zero LLM calls, ~2–4s).
  * Returns top verified eBay sold candidates so the vision model can select the closest match.
  */
@@ -334,13 +349,14 @@ export async function findEbaySoldCompViaBrowse(
       const query = queries[i]!;
       usedQuery = query;
       const searchUrl = ebaySoldSearchUrl(query);
+      const { browseTimeoutMs, procTimeoutMs } = computeBrowseNavTimeouts(deadline - Date.now());
       const navPayload =
         tabId === undefined
-          ? { url: searchUrl, group: 'ebay-comp', allowedOrigins: EBAY_ALLOWED_ORIGINS }
-          : { tab: tabId, url: searchUrl };
+          ? { url: searchUrl, group: 'ebay-comp', allowedOrigins: EBAY_ALLOWED_ORIGINS, timeout: browseTimeoutMs }
+          : { tab: tabId, url: searchUrl, timeout: browseTimeoutMs };
 
       lastEbayNavAt = Date.now();
-      const navRes = await run(bin, ['navigate', '--json', JSON.stringify(navPayload)], remaining());
+      const navRes = await run(bin, ['navigate', '--json', JSON.stringify(navPayload)], procTimeoutMs);
       if (navRes.code !== 0) {
         const err = formatCommandFailure(navRes);
         if (/not connected|no browser|disconnected|not paired/i.test(err)) {

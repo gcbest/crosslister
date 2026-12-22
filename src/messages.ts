@@ -7,6 +7,7 @@ import {
   PLATFORM_NAMES,
 } from './platforms.ts';
 import type { Draft, Listing, Platform, PlatformState, SoldComp } from './types.ts';
+import { draftAppUrl } from './urls.ts';
 
 export function formatPrice(price: number): string {
   return `$${Number.isInteger(price) ? price : price.toFixed(2)}`;
@@ -81,7 +82,8 @@ export function platformLine(platform: Platform, state: PlatformState): string {
     delisted: 'delisted',
   };
   let line = `${PLATFORM_NAMES[platform]}: ${labels[state.status]}`;
-  if (state.url) line += ` ${state.url}`;
+  const displayUrl = state.status === 'draft' ? draftAppUrl(platform, state.url, state.platformItemId) : state.url;
+  if (displayUrl) line += ` ${displayUrl}`;
   if (state.detail) line += ` (${state.detail})`;
   if (state.update) {
     const updateLabels = { queued: 'update queued', updating: 'updating', needs_human: 'update needs you', error: 'update failed' };

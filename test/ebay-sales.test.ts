@@ -385,11 +385,13 @@ test('EXTRACT_EBAY_ACTIVE_EXPRESSION scopes strictly to grid-table rows and skip
 
 test('listEbayActiveListingsViaBrowse paginates, closes tab, and handles empty state and security gate', async () => {
   const navUrls: string[] = [];
+  const navTimeouts: { browseTimeout: unknown; procTimeout: number }[] = [];
   let closed = false;
-  const run: BrowseCommandRunner = async (_bin, args) => {
-    const payload = JSON.parse(args[2]!) as { url?: string; action?: string };
+  const run: BrowseCommandRunner = async (_bin, args, timeoutMs) => {
+    const payload = JSON.parse(args[2]!) as { url?: string; action?: string; timeout?: unknown };
     if (args[0] === 'navigate') {
       navUrls.push(payload.url!);
+      navTimeouts.push({ browseTimeout: payload.timeout, procTimeout: timeoutMs });
       return { code: 0, stdout: JSON.stringify({ tab: 801 }), stderr: '' };
     }
     if (args[0] === 'eval') {
@@ -428,6 +430,10 @@ test('listEbayActiveListingsViaBrowse paginates, closes tab, and handles empty s
   assert.equal(closed, true);
   assert.equal(res.items.length, 2);
   assert.equal(navUrls.length, 2);
+  for (const t of navTimeouts) {
+    assert.equal(typeof t.browseTimeout, 'number');
+    assert.ok((t.browseTimeout as number) < t.procTimeout);
+  }
 
   // Empty state
   const emptyRun: BrowseCommandRunner = async (_bin, args) => {
@@ -458,4 +464,69 @@ test('listEbayActiveListingsViaBrowse paginates, closes tab, and handles empty s
   };
   assert.equal((await listEbayActiveListingsViaBrowse({ bin: '/usr/local/bin/browse', run: gateRun })).status, 'needs_human');
   assert.deepEqual(gateCalls, ['navigate', 'eval']);
+});
+
+test('checkEbaySalesViaBrowse aligns navigate timeout below process timeout and recovers from pending navigation', async () => {
+  let navBrowseTimeout: unknown;
+  let navProcTimeout = 0;
+  let evalCount = 0;
+  let closed = false;
+  const run: BrowseCommandRunner = async (_bin, args, timeoutMs) => {
+    if (args[0] === 'navigate') {
+      const payload = JSON.parse(args[2]!) as { timeout?: unknown };
+      navBrowseTimeout = payload.timeout;
+      navProcTimeout = timeoutMs;
+      return { code: 0, stdout: JSON.stringify({ tab: 901, pending: true }), stderr: '' };
+    }
+    if (args[0] === 'eval') {
+      evalCount += 1;
+      if (evalCount === 1) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            value: { url: EBAY_ALL_ORDERS_URL, title: 'Orders', bodySnippet: '', hasOrdersTable: false, hasEmptyState: false, rows: [] },
+          }),
+          stderr: '',
+        };
+      }
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          value: {
+            url: EBAY_ALL_ORDERS_URL,
+            title: 'Orders — eBay Seller Hub',
+            bodySnippet: 'All orders (1)',
+            hasOrdersTable: true,
+            hasEmptyState: false,
+            rows: [
+              {
+                status: 'Shipped',
+                rowText: 'Shipped Dec 21',
+                dateText: 'Dec 21',
+                items: [{ href: 'https://www.ebay.com/itm/198712791371', title: 'Little Tikes Balls' }],
+              },
+            ],
+          },
+        }),
+        stderr: '',
+      };
+    }
+    if (args[0] === 'tabs') {
+      closed = true;
+      return { code: 0, stdout: '{}', stderr: '' };
+    }
+    throw new Error(`Unexpected ${args[0]}`);
+  };
+
+  const res = await checkEbaySalesViaBrowse({
+    bin: '/usr/local/bin/browse',
+    run,
+    now: () => new Date('2026-12-22T05:00:00Z'),
+  });
+  assert.equal(typeof navBrowseTimeout, 'number');
+  assert.ok((navBrowseTimeout as number) < navProcTimeout, 'browse navigate timeout must be strictly below process timeout');
+  assert.equal(res.status, 'ok');
+  assert.equal(res.items.length, 1);
+  assert.equal(evalCount, 2);
+  assert.equal(closed, true);
 });

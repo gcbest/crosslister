@@ -30,6 +30,16 @@ export interface PlatformSpec {
     /** Human description (including URL) of where to inspect recent sales. */
     readonly sold: string;
   };
+  readonly app: {
+    /** Human-readable native mobile app name (e.g. "eBay app", "Mercari app", "Etsy Seller app"). */
+    readonly name: string;
+    /** Label shown for draft links in the Web UI. */
+    readonly draftLabel: string;
+    /** Verified Android package name from /.well-known/assetlinks.json for intent:// deep links. */
+    readonly androidPackage: string;
+    /** Builds the URL used to open a saved draft (app Universal Link or drafts homepage). */
+    readonly draftAppUrl: (webUrl?: string, platformItemId?: string) => string;
+  };
   readonly prompts: {
     /** Instruction for taking down a listing or draft. */
     readonly delistAction: string;
@@ -75,6 +85,25 @@ export const EBAY_DOMAINS = [
   'ebay.co.uk',
 ] as const;
 
+const EBAY_DOMAINS_BY_LENGTH = [...EBAY_DOMAINS].sort((a, b) => b.length - a.length);
+
+function parseHttpsUrlForDomains(
+  domains: readonly string[],
+  value: string | undefined,
+): { url: URL; matchedDomain: string } | undefined {
+  if (!value) return undefined;
+  let url: URL;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    return undefined;
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || url.port) return undefined;
+  const host = url.hostname.toLowerCase().replace(/\.$/, '');
+  const matchedDomain = domains.find((domain) => host === domain || host.endsWith(`.${domain}`));
+  return matchedDomain ? { url, matchedDomain } : undefined;
+}
+
 export const PLATFORM_REGISTRY = {
   ebay: {
     id: 'ebay',
@@ -95,6 +124,16 @@ export const PLATFORM_REGISTRY = {
       sell: 'https://www.ebay.com/sl/sell',
       selling: 'https://www.ebay.com/sh/lst/active',
       sold: 'the Seller Hub orders / sold view (https://www.ebay.com/sh/ord?filter=status%3AALL_ORDERS)',
+    },
+    app: {
+      name: 'eBay app',
+      draftLabel: 'Open eBay drafts',
+      androidPackage: 'com.ebay.mobile',
+      draftAppUrl(webUrl?: string): string {
+        const parsed = parseHttpsUrlForDomains(EBAY_DOMAINS_BY_LENGTH, webUrl);
+        const wwwHost = `www.${parsed?.matchedDomain ?? 'ebay.com'}`;
+        return `https://${wwwHost}/mys/drafts`;
+      },
     },
     prompts: {
       delistAction: 'end the listing early (reason: the item is no longer available), or delete it if it is only a draft',
@@ -123,6 +162,14 @@ export const PLATFORM_REGISTRY = {
       sell: 'https://www.mercari.com/sell/',
       selling: 'https://www.mercari.com/mypage/listings/',
       sold: 'the In progress and Sold tabs of your listings (https://www.mercari.com/mypage/listings/)',
+    },
+    app: {
+      name: 'Mercari app',
+      draftLabel: 'Open Mercari drafts',
+      androidPackage: 'com.mercariapp.mercari',
+      draftAppUrl(): string {
+        return 'https://www.mercari.com/mypage/listings/draft/';
+      },
     },
     prompts: {
       delistAction: 'deactivate the listing, or delete it if deactivating is not offered or it is only a draft',
@@ -155,6 +202,21 @@ export const PLATFORM_REGISTRY = {
       sell: 'https://www.etsy.com/your/shops/me/tools/listings/create',
       selling: 'https://www.etsy.com/your/shops/me/tools/listings',
       sold: 'the Shop Manager Orders & Shipping page (https://www.etsy.com/your/orders/sold)',
+    },
+    app: {
+      name: 'Etsy Seller app',
+      draftLabel: 'Open in Etsy Seller app',
+      androidPackage: 'com.etsy.butter.sell_on_etsy',
+      draftAppUrl(webUrl?: string, platformItemId?: string): string {
+        const parsed = parseHttpsUrlForDomains(['etsy.com'], webUrl);
+        const urlMatch = parsed
+          ? /\/(?:your\/shops\/[^/]+\/listing-editor\/edit|listing)\/(\d{7,})/i.exec(parsed.url.pathname)
+          : null;
+        const fallbackId = platformItemId?.trim();
+        const listingId = urlMatch?.[1] ?? (fallbackId && /^\d{7,}$/.test(fallbackId) ? fallbackId : undefined);
+        if (listingId) return `https://www.etsy.com/your/shops/me/listing-editor/edit/${listingId}`;
+        return 'https://www.etsy.com/your/shops/me/tools/listings/state:draft';
+      },
     },
     prompts: {
       delistAction: 'deactivate the listing, or delete it if it is only a draft',

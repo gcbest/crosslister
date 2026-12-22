@@ -1088,6 +1088,36 @@ textarea {
   word-break: break-word;
 }
 
+.app-deep-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+  font-size: 13px;
+  text-decoration: none;
+  transition: opacity 0.12s ease, transform 0.08s ease;
+}
+
+.app-deep-link:hover {
+  text-decoration: none;
+  opacity: 0.9;
+}
+
+.app-deep-link:active {
+  transform: scale(0.98);
+}
+
+.app-deep-link-inline {
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  vertical-align: baseline;
+}
+
 .publish-bar {
   display: flex;
   flex-direction: column;

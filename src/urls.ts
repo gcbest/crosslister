@@ -14,6 +14,11 @@ export function platformUrl(platform: Platform, value: string | undefined): stri
   }
 }
 
+/** Verified Universal Link (iOS AASA / Android App Link) for opening a saved draft in the marketplace's native app. */
+export function draftAppUrl(platform: Platform, webUrl?: string, platformItemId?: string): string {
+  return getPlatform(platform).app.draftAppUrl(webUrl, platformItemId);
+}
+
 /** Which registered platform an https URL belongs to, or undefined. */
 export function platformForUrl(value: string | undefined): Platform | undefined {
   if (!value) return undefined;

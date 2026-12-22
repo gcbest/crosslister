@@ -180,11 +180,13 @@ test('EXTRACT_MERCARI_LISTINGS_EXPRESSION reads active input prices, sold plain-
 
 test('checkMercariSalesViaBrowse reads in_progress and complete tabs, closes tab, and leaves tab open on login gate', async () => {
   const navUrls: string[] = [];
+  const navTimeouts: { browseTimeout: unknown; procTimeout: number }[] = [];
   let closed = false;
-  const run: BrowseCommandRunner = async (_bin, args): Promise<BrowseCommandResult> => {
-    const payload = JSON.parse(args[2]!) as { url?: string; action?: string };
+  const run: BrowseCommandRunner = async (_bin, args, timeoutMs): Promise<BrowseCommandResult> => {
+    const payload = JSON.parse(args[2]!) as { url?: string; action?: string; timeout?: unknown };
     if (args[0] === 'navigate') {
       navUrls.push(payload.url!);
+      navTimeouts.push({ browseTimeout: payload.timeout, procTimeout: timeoutMs });
       return { code: 0, stdout: JSON.stringify({ tab: 601 }), stderr: '' };
     }
     if (args[0] === 'eval') {
@@ -230,6 +232,10 @@ test('checkMercariSalesViaBrowse reads in_progress and complete tabs, closes tab
   assert.equal(closed, true);
   assert.deepEqual(navUrls, [MERCARI_IN_PROGRESS_URL, MERCARI_COMPLETE_URL]);
   assert.equal(res.items[0]!.platformItemId, 'm22605661222');
+  for (const t of navTimeouts) {
+    assert.equal(typeof t.browseTimeout, 'number');
+    assert.ok((t.browseTimeout as number) < t.procTimeout);
+  }
 
   // Security gate leaves tab open
   const gateCalls: string[] = [];
@@ -251,11 +257,13 @@ test('checkMercariSalesViaBrowse reads in_progress and complete tabs, closes tab
 
 test('listMercariActiveListingsViaBrowse paginates page 1 -> page 2 and closes tab', async () => {
   const navUrls: string[] = [];
+  const navTimeouts: { browseTimeout: unknown; procTimeout: number }[] = [];
   let closed = false;
-  const run: BrowseCommandRunner = async (_bin, args) => {
-    const payload = JSON.parse(args[2]!) as { url?: string; action?: string };
+  const run: BrowseCommandRunner = async (_bin, args, timeoutMs) => {
+    const payload = JSON.parse(args[2]!) as { url?: string; action?: string; timeout?: unknown };
     if (args[0] === 'navigate') {
       navUrls.push(payload.url!);
+      navTimeouts.push({ browseTimeout: payload.timeout, procTimeout: timeoutMs });
       return { code: 0, stdout: JSON.stringify({ tab: 701 }), stderr: '' };
     }
     if (args[0] === 'eval') {
@@ -296,4 +304,8 @@ test('listMercariActiveListingsViaBrowse paginates page 1 -> page 2 and closes t
   ]);
   assert.equal(res.items.length, 2);
   assert.equal(res.items[1]!.price, 12);
+  for (const t of navTimeouts) {
+    assert.equal(typeof t.browseTimeout, 'number');
+    assert.ok((t.browseTimeout as number) < t.procTimeout);
+  }
 });

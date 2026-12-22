@@ -37,6 +37,10 @@ test('platform registry exposes consistent metadata for every built-in marketpla
     assert.ok(spec.urls.sell.startsWith('https://'));
     assert.ok(spec.urls.selling.startsWith('https://'));
     assert.ok(spec.urls.sold.includes('https://'));
+    assert.ok(spec.app.name.length > 0);
+    assert.ok(spec.app.draftLabel.length > 0);
+    assert.ok(spec.app.androidPackage.length > 0);
+    assert.ok(spec.app.draftAppUrl().startsWith('https://'));
     assert.ok(spec.itemIdPattern.test(spec.prompts.itemIdExample), `${id} itemIdExample matches itemIdPattern`);
   }
   assert.equal(formatPlatformList(['ebay']), 'eBay');

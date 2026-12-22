@@ -24,6 +24,7 @@ import type { JobQueue } from '../queue.ts';
 import type { ListingStore } from '../store.ts';
 import { CONDITIONS, SHIPPING_TIERS } from '../types.ts';
 import type { Draft, ImportState, Listing, ListingStatus, Logger, Platform, PlatformState, PublishMode, SoldComp } from '../types.ts';
+import { draftAppUrl } from '../urls.ts';
 import type { ActivityEntry, ActivityLog } from './activity.ts';
 import { AuthManager, isOriginAllowed } from './auth.ts';
 import { filterListingsByQuery } from './search.ts';
@@ -49,6 +50,10 @@ export interface WebPhoto {
   url: string;
 }
 
+export interface WebPlatformState extends PlatformState {
+  appUrl?: string;
+}
+
 export interface WebListing {
   id: string;
   note: string;
@@ -63,7 +68,7 @@ export interface WebListing {
   importFrom?: ImportState;
   trackedPlatforms: Platform[];
   managedPlatforms: Platform[];
-  platforms: Partial<Record<Platform, PlatformState>>;
+  platforms: Partial<Record<Platform, WebPlatformState>>;
   soldOn?: Platform;
   soldAt?: string;
   delistedFrom: Platform[];
@@ -74,7 +79,7 @@ export interface WebListing {
 export interface WebStateSnapshot {
   config: {
     platforms: Platform[];
-    allPlatforms: { id: Platform; name: string; maxPhotos: number }[];
+    allPlatforms: { id: Platform; name: string; maxPhotos: number; appName: string; draftLabel: string; androidPackage: string }[];
     publishMode: PublishMode;
     dryRun: boolean;
     saleCheckIntervalMinutes: number;
@@ -140,6 +145,15 @@ export function discoverUrls(
 export function serializeListing(listing: Listing, preferredPlatforms: readonly Platform[]): WebListing {
   const tracked = listingPlatforms(listing, preferredPlatforms);
   const managed = managedPlatforms(listing, preferredPlatforms);
+  const platforms: Partial<Record<Platform, WebPlatformState>> = {};
+  for (const platform of tracked) {
+    const pState = listing.platforms[platform];
+    if (!pState) continue;
+    platforms[platform] =
+      pState.status === 'draft'
+        ? { ...pState, appUrl: draftAppUrl(platform, pState.url, pState.platformItemId) }
+        : { ...pState };
+  }
   return {
     id: listing.id,
     note: listing.note,
@@ -161,7 +175,7 @@ export function serializeListing(listing: Listing, preferredPlatforms: readonly 
     ...(listing.importFrom ? { importFrom: listing.importFrom } : {}),
     trackedPlatforms: tracked,
     managedPlatforms: managed,
-    platforms: listing.platforms,
+    platforms,
     ...(listing.soldOn ? { soldOn: listing.soldOn } : {}),
     ...(listing.soldAt ? { soldAt: listing.soldAt } : {}),
     delistedFrom: listing.delistedFrom,
@@ -336,11 +350,17 @@ export class WebServer {
     return {
       config: {
         platforms: [...app.platforms],
-        allPlatforms: ALL_PLATFORMS.map((id) => ({
-          id,
-          name: PLATFORM_NAMES[id],
-          maxPhotos: getPlatform(id).maxPhotos,
-        })),
+        allPlatforms: ALL_PLATFORMS.map((id) => {
+          const spec = getPlatform(id);
+          return {
+            id,
+            name: PLATFORM_NAMES[id],
+            maxPhotos: spec.maxPhotos,
+            appName: spec.app.name,
+            draftLabel: spec.app.draftLabel,
+            androidPackage: spec.app.androidPackage,
+          };
+        }),
         publishMode: app.publishMode,
         dryRun: app.dryRun,
         saleCheckIntervalMinutes: app.saleCheckIntervalMinutes,

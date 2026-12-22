@@ -142,7 +142,11 @@ test('go saves drafts by default, eBay first, one at a time', async (t) => {
   assert.equal(h.browser.maxConcurrent, 1);
   assert.equal(h.listing().status, 'listed');
   assert.equal(h.listing().platforms.ebay!.status, 'draft');
-  assert.match(h.posts.items.at(-1)!.text, /https:\/\/www\.ebay\.com\/itm\/111111111111[\s\S]*mercari\.com/);
+  assert.equal(h.listing().platforms.ebay!.url, 'https://www.ebay.com/itm/111111111111');
+  assert.match(
+    h.posts.items.at(-1)!.text,
+    /https:\/\/www\.ebay\.com\/mys\/drafts[\s\S]*https:\/\/www\.mercari\.com\/mypage\/listings\/draft\//,
+  );
 });
 
 test('PUBLISH_MODE=live, go live and go draft', async (t) => {

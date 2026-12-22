@@ -978,3 +978,72 @@ test('Web UI ships a copy-item-ID button with clipboard fallback', async (t) => 
   assert.match(js, /renderCopyIdButton\(listing\.id\)/);
   assert.match(js, /Copied ID:/);
 });
+
+test('Web API exposes appUrl for draft listings without mutating stored URLs and ships app deep-link UI', async (t) => {
+  const now = '2026-12-22T18:25:00.000Z';
+  const ebayDraftUrl = 'https://www.ebay.com/lstng?draftId=5303589219600&mode=AddItem';
+  const mercariDraftUrl = 'https://www.mercari.com/sell/draft/b9RgDiRpyplwzhqjoPPmNLyDZVmbGiNI/';
+  const etsyDraftUrl = 'https://www.etsy.com/your/shops/me/listing-editor/edit/4646413735';
+  const liveEbayUrl = 'https://www.ebay.com/itm/198883853126';
+
+  const draftItem = makeListing({
+    id: 'item-drafts',
+    status: 'listed',
+    platforms: {
+      ebay: { status: 'draft', attempts: 1, url: ebayDraftUrl, updatedAt: now },
+      mercari: { status: 'draft', attempts: 1, url: mercariDraftUrl, updatedAt: now },
+      etsy: { status: 'draft', attempts: 1, url: etsyDraftUrl, platformItemId: '4646413735', updatedAt: now },
+    },
+  });
+  const liveItem = makeListing({
+    id: 'item-live',
+    status: 'listed',
+    platforms: {
+      ebay: { status: 'published', attempts: 1, url: liveEbayUrl, platformItemId: '198883853126', updatedAt: now },
+    },
+  });
+
+  const h = await webHarness(t, { listings: [draftItem, liveItem] });
+
+  const stateRes = await fetch(`${h.baseUrl}/api/state`);
+  assert.equal(stateRes.status, 200);
+  const snapshot = (await stateRes.json()) as {
+    config: { allPlatforms: { id: string; appName?: string; draftLabel?: string; androidPackage?: string }[] };
+    listings: WebListing[];
+  };
+  assert.deepEqual(
+    snapshot.config.allPlatforms.map(({ id, appName, draftLabel, androidPackage }) => ({ id, appName, draftLabel, androidPackage })),
+    [
+      { id: 'ebay', appName: 'eBay app', draftLabel: 'Open eBay drafts', androidPackage: 'com.ebay.mobile' },
+      { id: 'mercari', appName: 'Mercari app', draftLabel: 'Open Mercari drafts', androidPackage: 'com.mercariapp.mercari' },
+      { id: 'etsy', appName: 'Etsy Seller app', draftLabel: 'Open in Etsy Seller app', androidPackage: 'com.etsy.butter.sell_on_etsy' },
+    ],
+  );
+
+  const detailRes = await fetch(`${h.baseUrl}/api/listings/item-drafts`);
+  assert.equal(detailRes.status, 200);
+  const detail = (await detailRes.json()) as { listing: WebListing };
+  assert.equal(detail.listing.platforms.ebay?.appUrl, 'https://www.ebay.com/mys/drafts');
+  assert.equal(detail.listing.platforms.mercari?.appUrl, 'https://www.mercari.com/mypage/listings/draft/');
+  assert.equal(detail.listing.platforms.etsy?.appUrl, etsyDraftUrl);
+  assert.equal(detail.listing.platforms.ebay?.url, ebayDraftUrl);
+  assert.equal(detail.listing.platforms.mercari?.url, mercariDraftUrl);
+
+  const stored = h.store.get('item-drafts')!;
+  assert.equal(stored.platforms.ebay?.url, ebayDraftUrl);
+  assert.equal('appUrl' in stored.platforms.ebay!, false);
+  assert.equal(stored.platforms.mercari?.url, mercariDraftUrl);
+  assert.equal(stored.platforms.etsy?.url, etsyDraftUrl);
+
+  const liveDetail = ((await (await fetch(`${h.baseUrl}/api/listings/item-live`)).json()) as { listing: WebListing }).listing;
+  assert.equal(liveDetail.platforms.ebay?.url, liveEbayUrl);
+  assert.equal(liveDetail.platforms.ebay?.appUrl, undefined);
+
+  const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
+  assert.match(js, /function renderDraftAppLink/);
+  assert.match(js, /function androidIntentUrl/);
+  assert.match(js, /function detectDraftLinkInText/);
+
+  const css = await (await fetch(`${h.baseUrl}/styles.css`)).text();
+  assert.match(css, /\.app-deep-link/);
+});

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { draftMessage, listingStage, MAX_STATUS_LENGTH, statusMessage } from '../src/messages.ts';
+import { draftMessage, listingStage, MAX_STATUS_LENGTH, platformLine, statusMessage } from '../src/messages.ts';
 import { DRAFT, makeListing, platform, SOLD_COMP } from './helpers.ts';
 
 const many = (count: number, detail = '') =>
@@ -65,4 +65,23 @@ test('listingStage reports draft completed until a platform goes live', () => {
   assert.equal(listingStage(allLive), 'listed');
   assert.match(statusMessage([allDraft], 0), /- draft completed\n/);
   assert.match(statusMessage([mixedLive], 0), /- listed\n/);
+});
+
+test('platformLine emits draft homepages/app links for drafts and keeps web URLs for live listings', () => {
+  assert.equal(
+    platformLine('ebay', platform('draft', { url: 'https://www.ebay.com/lstng?draftId=5303589219600&mode=AddItem' })),
+    'eBay: draft saved https://www.ebay.com/mys/drafts',
+  );
+  assert.equal(
+    platformLine('mercari', platform('draft', { url: 'https://www.mercari.com/sell/draft/abc123/' })),
+    'Mercari: draft saved https://www.mercari.com/mypage/listings/draft/',
+  );
+  assert.equal(
+    platformLine('etsy', platform('draft', { url: 'https://www.etsy.com/your/shops/me/tools/listings', platformItemId: '4646413735' })),
+    'Etsy: draft saved https://www.etsy.com/your/shops/me/listing-editor/edit/4646413735',
+  );
+  assert.equal(
+    platformLine('ebay', platform('published', { url: 'https://www.ebay.com/itm/198883853126' })),
+    'eBay: live https://www.ebay.com/itm/198883853126',
+  );
 });

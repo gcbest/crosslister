@@ -1,4 +1,5 @@
 import {
+  computeBrowseNavTimeouts,
   findBrowseBin,
   formatCommandFailure,
   parseJsonStdout,
@@ -89,10 +90,23 @@ export class BrowseClient {
       group?: string;
       allowedOrigins?: readonly string[];
       keepOpen?: boolean;
+      timeout?: number;
+      waitUntil?: 'load' | 'settle' | 'commit';
     },
     timeoutMs?: number,
   ): Promise<BrowseNavigateResult> {
-    const stdout = await this.#exec('navigate', payload, timeoutMs);
+    let browseTimeoutMs: number;
+    let procTimeoutMs: number;
+    if (payload.timeout !== undefined) {
+      browseTimeoutMs = payload.timeout;
+      procTimeoutMs = timeoutMs ?? Math.max(this.#defaultTimeoutMs, browseTimeoutMs + 10_000);
+    } else if (timeoutMs !== undefined) {
+      ({ browseTimeoutMs, procTimeoutMs } = computeBrowseNavTimeouts(timeoutMs));
+    } else {
+      browseTimeoutMs = 25_000;
+      procTimeoutMs = 35_000;
+    }
+    const stdout = await this.#exec('navigate', { ...payload, timeout: browseTimeoutMs }, procTimeoutMs);
     const parsed = parseJsonStdout(stdout) ?? {};
     const tab = payload.tab ?? (parsed['tab'] as number | string | undefined);
     if (typeof tab !== 'number' && typeof tab !== 'string') {
@@ -183,7 +197,9 @@ export class BrowseClient {
     opts: { ms?: number; text?: string; textGone?: string; url?: string; load?: string; timeout?: number },
     timeoutMs?: number,
   ): Promise<Record<string, unknown>> {
-    const stdout = await this.#exec('wait_for', { tab, ...opts }, timeoutMs);
+    const execTimeoutMs =
+      timeoutMs ?? (opts.timeout !== undefined ? Math.max(this.#defaultTimeoutMs, opts.timeout + 5_000) : undefined);
+    const stdout = await this.#exec('wait_for', { tab, ...opts }, execTimeoutMs);
     return parseJsonStdout(stdout) ?? {};
   }
 

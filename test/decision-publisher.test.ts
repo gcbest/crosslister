@@ -366,23 +366,30 @@ test('free-tier 429 rate limit or retry attempt falls back cleanly to browser ag
 });
 
 test('BrowseClient.snapshot defaults to maxItems 200, forwards find/context/interactive, and findSectionNodes stops at container boundaries', async () => {
-  const seen: Record<string, unknown>[] = [];
+  const seen: { cmd: string; payload: Record<string, unknown>; timeoutMs: number }[] = [];
   const client = new BrowseClient({
     bin: '/fake/browse',
-    run: async (_bin, args) => {
-      seen.push(JSON.parse(args[2] ?? '{}') as Record<string, unknown>);
+    run: async (_bin, args, timeoutMs) => {
+      seen.push({ cmd: args[0]!, payload: JSON.parse(args[2] ?? '{}') as Record<string, unknown>, timeoutMs });
+      if (args[0] === 'navigate') {
+        return { code: 0, stdout: JSON.stringify({ tab: 7, url: 'https://example.com', title: 'Ex' }), stderr: '' };
+      }
       return { code: 0, stdout: '- button "Ok" [ref=e1]', stderr: '' };
     },
   });
 
+  await client.navigate({ url: 'https://example.com' });
   await client.snapshot(7);
   await client.snapshot(7, { find: 'Item price', context: 3, interactive: true, maxItems: 100 });
 
-  assert.equal(seen[0]?.['maxItems'], 200);
-  assert.equal(seen[1]?.['find'], 'Item price');
-  assert.equal(seen[1]?.['context'], 3);
-  assert.equal(seen[1]?.['interactive'], true);
-  assert.equal(seen[1]?.['maxItems'], 100);
+  assert.equal(seen[0]?.cmd, 'navigate');
+  assert.equal(seen[0]?.payload['timeout'], 25_000);
+  assert.equal(seen[0]?.timeoutMs, 35_000);
+  assert.equal(seen[1]?.payload['maxItems'], 200);
+  assert.equal(seen[2]?.payload['find'], 'Item price');
+  assert.equal(seen[2]?.payload['context'], 3);
+  assert.equal(seen[2]?.payload['interactive'], true);
+  assert.equal(seen[2]?.payload['maxItems'], 100);
 
   const tree = parseSnapshot(
     [

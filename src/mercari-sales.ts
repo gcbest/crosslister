@@ -1,4 +1,5 @@
 import {
+  computeBrowseNavTimeouts,
   detectSecurityGate,
   findBrowseBin,
   formatCommandFailure,
@@ -11,10 +12,10 @@ import type { ActiveListingItem, ActiveListingsResult, Logger, SalesResult, Sold
 import { listingLink, normalizeItemId, platformUrl } from './urls.ts';
 
 const MERCARI_ALLOWED_ORIGINS = ['mercari.com', '*.mercari.com', 'www.mercari.com'];
-const DEFAULT_MERCARI_TIMEOUT_MS = 45_000;
+const DEFAULT_MERCARI_TIMEOUT_MS = 60_000;
 const PER_CALL_TIMEOUT_MS = 20_000;
 const CLOSE_TIMEOUT_MS = 10_000;
-const HYDRATE_POLL_ATTEMPTS = 3;
+const HYDRATE_POLL_ATTEMPTS = 5;
 const HYDRATE_POLL_DELAY_MS = 1200;
 const MAX_SOLD_ITEMS = 50;
 const LOOKBACK_DAYS = 31;
@@ -362,14 +363,20 @@ export async function checkMercariSalesViaBrowse(options: BrowseMercariOptions =
   let keepTabOpen = false;
 
   try {
+    const { browseTimeoutMs, procTimeoutMs } = computeBrowseNavTimeouts(deadline - Date.now());
     const navRes = await run(
       bin,
       [
         'navigate',
         '--json',
-        JSON.stringify({ url: MERCARI_IN_PROGRESS_URL, group: 'mercari-sales', allowedOrigins: MERCARI_ALLOWED_ORIGINS }),
+        JSON.stringify({
+          url: MERCARI_IN_PROGRESS_URL,
+          group: 'mercari-sales',
+          allowedOrigins: MERCARI_ALLOWED_ORIGINS,
+          timeout: browseTimeoutMs,
+        }),
       ],
-      remaining(),
+      procTimeoutMs,
     );
     if (navRes.code !== 0) {
       const err = formatCommandFailure(navRes);
@@ -397,10 +404,11 @@ export async function checkMercariSalesViaBrowse(options: BrowseMercariOptions =
       for (let pageNum = 1; pageNum <= MAX_SALES_PAGES; pageNum += 1) {
         if (!(tabIdx === 0 && pageNum === 1)) {
           const targetUrl = withPageParam(spec.baseUrl, pageNum);
+          const nextTimeouts = computeBrowseNavTimeouts(deadline - Date.now());
           const nextNav = await run(
             bin,
-            ['navigate', '--json', JSON.stringify({ tab: tabId, url: targetUrl })],
-            remaining(),
+            ['navigate', '--json', JSON.stringify({ tab: tabId, url: targetUrl, timeout: nextTimeouts.browseTimeoutMs })],
+            nextTimeouts.procTimeoutMs,
           );
           if (nextNav.code !== 0) {
             return { status: 'error', items: [], detail: `Mercari sales navigation failed (${formatCommandFailure(nextNav)})` };
@@ -457,14 +465,20 @@ export async function listMercariActiveListingsViaBrowse(options: BrowseMercariO
   let keepTabOpen = false;
 
   try {
+    const { browseTimeoutMs, procTimeoutMs } = computeBrowseNavTimeouts(deadline - Date.now());
     const navRes = await run(
       bin,
       [
         'navigate',
         '--json',
-        JSON.stringify({ url: MERCARI_ACTIVE_LISTINGS_URL, group: 'mercari-active', allowedOrigins: MERCARI_ALLOWED_ORIGINS }),
+        JSON.stringify({
+          url: MERCARI_ACTIVE_LISTINGS_URL,
+          group: 'mercari-active',
+          allowedOrigins: MERCARI_ALLOWED_ORIGINS,
+          timeout: browseTimeoutMs,
+        }),
       ],
-      remaining(),
+      procTimeoutMs,
     );
     if (navRes.code !== 0) {
       const err = formatCommandFailure(navRes);
@@ -484,10 +498,11 @@ export async function listMercariActiveListingsViaBrowse(options: BrowseMercariO
     for (let pageNum = 1; pageNum <= MAX_ACTIVE_PAGES; pageNum += 1) {
       if (pageNum > 1) {
         const nextUrl = withPageParam(MERCARI_ACTIVE_LISTINGS_URL, pageNum);
+        const nextTimeouts = computeBrowseNavTimeouts(deadline - Date.now());
         const nextNav = await run(
           bin,
-          ['navigate', '--json', JSON.stringify({ tab: tabId, url: nextUrl })],
-          remaining(),
+          ['navigate', '--json', JSON.stringify({ tab: tabId, url: nextUrl, timeout: nextTimeouts.browseTimeoutMs })],
+          nextTimeouts.procTimeoutMs,
         );
         if (nextNav.code !== 0) {
           return { status: 'error', items: [], detail: `Mercari active listings page ${pageNum} failed (${formatCommandFailure(nextNav)})` };
