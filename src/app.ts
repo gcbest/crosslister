@@ -440,6 +440,132 @@ export class App {
     return result;
   }
 
+  /** Reorders a listing's existing photos to match the given exact list of photo filenames. */
+  async reorderListingPhotos(
+    listingId: string,
+    filenames: readonly string[],
+  ): Promise<{ listing?: Listing; error?: string; statusCode?: number }> {
+    const initial = this.#deps.store.get(listingId);
+    if (!initial) return { error: 'Listing not found.', statusCode: 404 };
+    let result: { listing?: Listing; error?: string; statusCode?: number } = {};
+    await this.#inListing(listingId, async () => {
+      const current = this.#deps.store.get(listingId);
+      if (!current) {
+        result = { error: 'Listing not found.', statusCode: 404 };
+        return;
+      }
+      if (current.status === 'drafting') {
+        result = {
+          error: current.importFrom ? 'Still importing. One moment.' : 'Still drafting. One moment.',
+          statusCode: 409,
+        };
+        return;
+      }
+      if (current.status === 'publishing') {
+        result = { error: 'Already publishing.', statusCode: 409 };
+        return;
+      }
+      if (isUpdating(current)) {
+        result = { error: 'Already updating.', statusCode: 409 };
+        return;
+      }
+      if (['sold', 'delisted', 'cancelled'].includes(current.status)) {
+        result = { error: `This listing is ${current.status}.`, statusCode: 409 };
+        return;
+      }
+      const byName = new Map<string, string>(current.photos.map((file) => [path.basename(file), file]));
+      if (filenames.length !== current.photos.length || byName.size !== current.photos.length) {
+        result = { error: 'Photo order must include every existing photo exactly once.', statusCode: 400 };
+        return;
+      }
+      const seen = new Set<string>();
+      const reordered: string[] = [];
+      for (const name of filenames) {
+        if (typeof name !== 'string' || !name) {
+          result = { error: 'Photo order must contain valid photo filenames.', statusCode: 400 };
+          return;
+        }
+        if (seen.has(name)) {
+          result = { error: `Duplicate photo "${name}" in order.`, statusCode: 400 };
+          return;
+        }
+        const resolved = byName.get(name);
+        if (!resolved) {
+          result = { error: `Unknown photo "${name}".`, statusCode: 400 };
+          return;
+        }
+        seen.add(name);
+        reordered.push(resolved);
+      }
+      const same = reordered.length === current.photos.length && reordered.every((photo, index) => photo === current.photos[index]);
+      if (same) {
+        result = { listing: current };
+        return;
+      }
+      let saved = false;
+      let rejectedReason = '';
+      let onSite: Platform[] = [];
+      let updated: Listing;
+      try {
+        updated = await this.#deps.store.update(current.id, (entry) => {
+          if (entry.status === 'drafting') {
+            rejectedReason = entry.importFrom ? 'Still importing. One moment.' : 'Still drafting. One moment.';
+            return;
+          }
+          if (entry.status === 'publishing') {
+            rejectedReason = 'Already publishing.';
+            return;
+          }
+          if (isUpdating(entry)) {
+            rejectedReason = 'Already updating.';
+            return;
+          }
+          if (['sold', 'delisted', 'cancelled'].includes(entry.status)) {
+            rejectedReason = `This listing is ${entry.status}.`;
+            return;
+          }
+          const latestByName = new Map<string, string>(entry.photos.map((file) => [path.basename(file), file]));
+          if (filenames.length !== entry.photos.length || latestByName.size !== entry.photos.length) {
+            rejectedReason = 'Photos changed while reordering. Please try again.';
+            return;
+          }
+          const nextPhotos: string[] = [];
+          for (const name of filenames) {
+            const resolved = latestByName.get(name);
+            if (!resolved) {
+              rejectedReason = 'Photos changed while reordering. Please try again.';
+              return;
+            }
+            nextPhotos.push(resolved);
+          }
+          entry.photos = nextPhotos;
+          const tracked = listingPlatforms(entry, this.#platforms);
+          onSite = tracked.filter((platform) => ['published', 'draft'].includes(entry.platforms[platform]!.status));
+          for (const platform of onSite) {
+            const state = entry.platforms[platform];
+            if (state) state.photosDirty = true;
+          }
+          saved = true;
+        });
+      } catch {
+        result = { error: 'Listing not found.', statusCode: 404 };
+        return;
+      }
+      if (!saved) {
+        result = { error: rejectedReason || 'Could not reorder photos right now.', statusCode: 409 };
+        return;
+      }
+      this.#recordUserMessage('Reordered photos', updated.id);
+      const next =
+        onSite.length > 0
+          ? `Reply "update" to sync the photos on ${formatPlatformList(onSite)}.`
+          : 'These will be used when you reply "go".';
+      await this.#say(`${photoList(updated.photos)}\n${next}`, updated.id);
+      result = { listing: updated };
+    });
+    return result;
+  }
+
   /** Permanently removes a listing and its saved local photos from the app. Does not delist on marketplaces. */
   async deleteListing(listingId: string): Promise<{ deleted?: true; listing?: Listing; error?: string; statusCode?: number }> {
     const initial = this.#deps.store.get(listingId);

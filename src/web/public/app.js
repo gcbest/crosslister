@@ -27,7 +27,12 @@ const state = {
   sseState: 'connecting',
   eventSource: null,
   busy: false,
+  photoDragging: false,
+  pendingListingsAfterDrag: null,
+  reorderingListingIds: new Set(),
 };
+
+let nextLocalFileId = 0;
 
 const loginView = document.getElementById('login-view');
 const loginForm = document.getElementById('login-form');
@@ -648,6 +653,11 @@ function applySnapshot(snapshot) {
 }
 
 function applyListings(nextListings) {
+  if (state.photoDragging || state.reorderingListingIds.size > 0) {
+    state.pendingListingsAfterDrag = nextListings;
+    return;
+  }
+
   const r = route();
   const prev = r.name === 'detail' ? state.listings.find((l) => l.id === r.id) : null;
   state.listings = nextListings;
@@ -665,9 +675,20 @@ function applyListings(nextListings) {
       const banner = document.getElementById('draft-stale-banner');
       if (banner) banner.classList.remove('hidden');
     }
+    if (prev && next && JSON.stringify(prev.photos) !== JSON.stringify(next.photos)) {
+      refreshPhotosCardInPlace(next);
+    }
     return;
   }
+
+  const activeHandle = document.activeElement?.classList?.contains('photo-drag-handle')
+    ? document.activeElement
+    : null;
+  const focusedPhotoKey = activeHandle?.closest?.('.photo-tile')?.dataset?.photoKey || null;
   render();
+  if (focusedPhotoKey) {
+    focusPhotoDragHandle(mainContent, focusedPhotoKey);
+  }
 }
 
 // ---- Modals & Lightbox --------------------------------------------------------------------------
@@ -752,6 +773,12 @@ function svgIcon(kind, className = '') {
     add('path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' });
   } else if (kind === 'check') {
     add('polyline', { points: '20 6 9 17 4 12' });
+  } else if (kind === 'grip') {
+    for (const cy of ['6', '12', '18']) {
+      for (const cx of ['9', '15']) {
+        add('circle', { cx, cy, r: '1.5', fill: 'currentColor', stroke: 'none' });
+      }
+    }
   }
   return svg;
 }
@@ -1599,8 +1626,414 @@ function addFilesToSelection(fileList, targetArray) {
       showToast(`Maximum ${max} photos per upload.`, 'error');
       break;
     }
-    targetArray.push({ file, previewUrl: URL.createObjectURL(file) });
+    targetArray.push({ id: `local-${++nextLocalFileId}`, file, previewUrl: URL.createObjectURL(file) });
   }
+}
+
+function reorderLocalFiles(targetArray, nextOrder) {
+  if (!Array.isArray(nextOrder) || nextOrder.length !== targetArray.length) return;
+  const byId = new Map(targetArray.map((item) => [item.id, item]));
+  const reordered = [];
+  for (const id of nextOrder) {
+    const item = byId.get(id);
+    if (!item) return;
+    reordered.push(item);
+  }
+  targetArray.splice(0, targetArray.length, ...reordered);
+}
+
+function focusPhotoDragHandle(container, key) {
+  if (!container || !key) return;
+  for (const tile of container.querySelectorAll('.photo-tile')) {
+    if (tile.dataset.photoKey === key) {
+      const handle = tile.querySelector('.photo-drag-handle');
+      if (handle && !handle.disabled) handle.focus();
+      return;
+    }
+  }
+}
+
+function syncGridBadges(gridEl, showCoverBadge) {
+  const tiles = Array.from(gridEl.querySelectorAll('.photo-tile'));
+  tiles.forEach((tile, index) => {
+    const badge = tile.querySelector('.photo-badge');
+    if (!badge) return;
+    if (showCoverBadge && index === 0) {
+      badge.className = 'photo-badge cover';
+      badge.textContent = '1 Cover';
+    } else {
+      badge.className = 'photo-badge';
+      badge.textContent = String(index + 1);
+    }
+  });
+}
+
+function createPhotoDragHandle({ label, disabled = false }) {
+  return el(
+    'button',
+    {
+      type: 'button',
+      className: 'photo-drag-handle',
+      'aria-label': label,
+      title: 'Drag to reorder (or use arrow keys)',
+      disabled,
+      onClick: (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      },
+    },
+    [svgIcon('grip', 'photo-drag-icon')],
+  );
+}
+
+function attachPhotoGridReorder(gridEl, { showCoverBadge = true, onReorder }) {
+  let suppressClickUntil = 0;
+
+  gridEl.addEventListener(
+    'click',
+    (event) => {
+      if (Date.now() < suppressClickUntil) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    },
+    true,
+  );
+
+  gridEl.addEventListener('keydown', (event) => {
+    const handle = event.target?.closest?.('.photo-drag-handle');
+    if (!handle || handle.disabled) return;
+    const tile = handle.closest('.photo-tile');
+    if (!tile || !gridEl.contains(tile)) return;
+    const tiles = Array.from(gridEl.querySelectorAll('.photo-tile'));
+    const fromIndex = tiles.indexOf(tile);
+    if (fromIndex === -1 || tiles.length < 2) return;
+
+    let toIndex = fromIndex;
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') toIndex = Math.max(0, fromIndex - 1);
+    else if (event.key === 'ArrowRight' || event.key === 'ArrowDown') toIndex = Math.min(tiles.length - 1, fromIndex + 1);
+    else if (event.key === 'Home') toIndex = 0;
+    else if (event.key === 'End') toIndex = tiles.length - 1;
+    else return;
+
+    if (toIndex === fromIndex) return;
+    event.preventDefault();
+    const keys = tiles.map((t) => t.dataset.photoKey);
+    const [moved] = keys.splice(fromIndex, 1);
+    keys.splice(toIndex, 0, moved);
+    onReorder(keys, { source: 'keyboard', focusKey: moved });
+  });
+
+  gridEl.addEventListener('pointerdown', (event) => {
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    if (state.photoDragging) return;
+    const tile = event.target?.closest?.('.photo-tile');
+    if (!tile || !gridEl.contains(tile)) return;
+    const tiles = Array.from(gridEl.querySelectorAll('.photo-tile'));
+    if (tiles.length < 2) return;
+
+    const handle = event.target?.closest?.('.photo-drag-handle');
+    if (handle) {
+      if (handle.disabled) return;
+    } else {
+      const inWrap = event.target?.closest?.('.photo-tile-img-wrap');
+      if (!inWrap || event.target?.closest?.('button')) return;
+    }
+
+    const pointerId = event.pointerId;
+    const isTouch = event.pointerType === 'touch';
+    const captureTarget = handle || tile;
+    const startX = event.clientX;
+    const startY = event.clientY;
+    let lastX = startX;
+    let lastY = startY;
+    let active = false;
+    let finished = false;
+    let pressTimer = null;
+    let scrollRaf = null;
+    let ghost = null;
+    let offsetX = 0;
+    let offsetY = 0;
+    let ghostOriginLeft = 0;
+    let ghostOriginTop = 0;
+    let originalOrder = [];
+
+    const readOrder = () => Array.from(gridEl.querySelectorAll('.photo-tile')).map((t) => t.dataset.photoKey);
+
+    const restoreOrder = () => {
+      const byKey = new Map(Array.from(gridEl.querySelectorAll('.photo-tile')).map((t) => [t.dataset.photoKey, t]));
+      for (const key of originalOrder) {
+        const node = byKey.get(key);
+        if (node) gridEl.append(node);
+      }
+      syncGridBadges(gridEl, showCoverBadge);
+    };
+
+    const flushPendingListings = () => {
+      if (!state.photoDragging && state.reorderingListingIds.size === 0 && state.pendingListingsAfterDrag) {
+        const pending = state.pendingListingsAfterDrag;
+        state.pendingListingsAfterDrag = null;
+        applyListings(pending);
+      }
+    };
+
+    const updateGhostPosition = () => {
+      if (!ghost) return;
+      const dx = lastX - offsetX - ghostOriginLeft;
+      const dy = lastY - offsetY - ghostOriginTop;
+      ghost.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(1.04)`;
+    };
+
+    const findTargetTile = () => {
+      const gridRect = gridEl.getBoundingClientRect();
+      if (
+        lastX < gridRect.left - 48 ||
+        lastX > gridRect.right + 48 ||
+        lastY < gridRect.top - 48 ||
+        lastY > gridRect.bottom + 48
+      ) {
+        return null;
+      }
+      const relX = lastX - gridRect.left;
+      const relY = lastY - gridRect.top;
+      const currentTiles = Array.from(gridEl.querySelectorAll('.photo-tile'));
+      for (const candidate of currentTiles) {
+        const left = candidate.offsetLeft;
+        const top = candidate.offsetTop;
+        const right = left + candidate.offsetWidth;
+        const bottom = top + candidate.offsetHeight;
+        if (relX >= left && relX <= right && relY >= top && relY <= bottom) {
+          return candidate;
+        }
+      }
+      const clampedX = Math.max(0, Math.min(gridRect.width, relX));
+      const clampedY = Math.max(0, Math.min(gridRect.height, relY));
+      let best = null;
+      let bestDist = Infinity;
+      for (const candidate of currentTiles) {
+        const cx = candidate.offsetLeft + candidate.offsetWidth / 2;
+        const cy = candidate.offsetTop + candidate.offsetHeight / 2;
+        const dist = (clampedX - cx) ** 2 + (clampedY - cy) ** 2;
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = candidate;
+        }
+      }
+      return best;
+    };
+
+    const swapIfNeeded = () => {
+      const targetTile = findTargetTile();
+      if (!targetTile || targetTile === tile) return;
+      const currentTiles = Array.from(gridEl.querySelectorAll('.photo-tile'));
+      const fromIdx = currentTiles.indexOf(tile);
+      const toIdx = currentTiles.indexOf(targetTile);
+      if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return;
+
+      const siblings = currentTiles.filter((candidate) => candidate !== tile);
+      const firstRects = new Map(siblings.map((candidate) => [candidate, candidate.getBoundingClientRect()]));
+
+      if (fromIdx < toIdx) targetTile.after(tile);
+      else targetTile.before(tile);
+
+      syncGridBadges(gridEl, showCoverBadge);
+
+      const movedSiblings = [];
+      for (const sibling of siblings) {
+        const first = firstRects.get(sibling);
+        const last = sibling.getBoundingClientRect();
+        const dx = first.left - last.left;
+        const dy = first.top - last.top;
+        if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) continue;
+        sibling.style.transition = 'none';
+        sibling.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
+        movedSiblings.push(sibling);
+      }
+      if (movedSiblings.length > 0) {
+        void gridEl.offsetWidth;
+        for (const sibling of movedSiblings) {
+          sibling.style.transition = 'transform 160ms ease';
+          sibling.style.transform = '';
+          const clear = () => {
+            sibling.style.transition = '';
+          };
+          setTimeout(clear, 190);
+        }
+      }
+    };
+
+    const autoScrollStep = () => {
+      if (!active || finished) return;
+      const threshold = 72;
+      const vh = window.innerHeight || document.documentElement.clientHeight;
+      let delta = 0;
+      if (lastY < threshold) {
+        delta = -Math.ceil(((threshold - lastY) / threshold) * 14);
+      } else if (lastY > vh - threshold) {
+        delta = Math.ceil(((lastY - (vh - threshold)) / threshold) * 14);
+      }
+      if (delta !== 0) {
+        window.scrollBy(0, delta);
+        swapIfNeeded();
+      }
+      scrollRaf = requestAnimationFrame(autoScrollStep);
+    };
+
+    const onTouchMove = (touchEvent) => {
+      if (active) touchEvent.preventDefault();
+    };
+
+    const onDragKeyDown = (keyEvent) => {
+      if (keyEvent.key === 'Escape' && active) {
+        keyEvent.preventDefault();
+        finish(true);
+      }
+    };
+
+    const cleanupListeners = () => {
+      if (pressTimer) {
+        clearTimeout(pressTimer);
+        pressTimer = null;
+      }
+      if (scrollRaf !== null) {
+        cancelAnimationFrame(scrollRaf);
+        scrollRaf = null;
+      }
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
+      window.removeEventListener('touchmove', onTouchMove);
+      window.removeEventListener('keydown', onDragKeyDown);
+      try {
+        if (captureTarget.hasPointerCapture?.(pointerId)) {
+          captureTarget.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    const finish = (cancelled) => {
+      if (finished) return;
+      finished = true;
+      cleanupListeners();
+      if (!active) return;
+      active = false;
+      if (ghost) {
+        ghost.remove();
+        ghost = null;
+      }
+      tile.classList.remove('is-dragging-placeholder');
+      document.body.classList.remove('photo-reordering');
+
+      if (cancelled) {
+        restoreOrder();
+        state.photoDragging = false;
+        flushPendingListings();
+        return;
+      }
+
+      suppressClickUntil = Date.now() + 350;
+      const nextOrder = readOrder();
+      const changed =
+        nextOrder.length === originalOrder.length && nextOrder.some((key, index) => key !== originalOrder[index]);
+      state.photoDragging = false;
+      if (changed) {
+        onReorder(nextOrder, { source: 'drag' });
+      } else {
+        flushPendingListings();
+      }
+    };
+
+    const activateDrag = () => {
+      if (active || finished || !tile.isConnected) return;
+      active = true;
+      if (pressTimer) {
+        clearTimeout(pressTimer);
+        pressTimer = null;
+      }
+      originalOrder = readOrder();
+      const rect = tile.getBoundingClientRect();
+      offsetX = lastX - rect.left;
+      offsetY = lastY - rect.top;
+      ghostOriginLeft = rect.left;
+      ghostOriginTop = rect.top;
+
+      ghost = tile.cloneNode(true);
+      ghost.className = 'photo-tile photo-drag-ghost';
+      ghost.setAttribute('aria-hidden', 'true');
+      ghost.style.width = `${rect.width}px`;
+      ghost.style.height = `${rect.height}px`;
+      ghost.style.left = `${rect.left}px`;
+      ghost.style.top = `${rect.top}px`;
+      ghost.style.transform = 'translate3d(0, 0, 0) scale(1.04)';
+      document.body.append(ghost);
+
+      tile.classList.add('is-dragging-placeholder');
+      document.body.classList.add('photo-reordering');
+      state.photoDragging = true;
+
+      try {
+        captureTarget.setPointerCapture?.(pointerId);
+      } catch {
+        // ignore
+      }
+      window.addEventListener('touchmove', onTouchMove, { passive: false });
+      window.addEventListener('keydown', onDragKeyDown);
+      updateGhostPosition();
+      scrollRaf = requestAnimationFrame(autoScrollStep);
+    };
+
+    const onPointerMove = (moveEvent) => {
+      if (moveEvent.pointerId !== pointerId || finished) return;
+      lastX = moveEvent.clientX;
+      lastY = moveEvent.clientY;
+      const dist = Math.hypot(lastX - startX, lastY - startY);
+
+      if (!active) {
+        if (handle) {
+          if (dist >= 4) activateDrag();
+        } else if (isTouch) {
+          if (dist > 10) finish(true);
+        } else if (dist >= 6) {
+          activateDrag();
+        }
+        return;
+      }
+
+      moveEvent.preventDefault();
+      updateGhostPosition();
+      swapIfNeeded();
+    };
+
+    const onPointerUp = (upEvent) => {
+      if (upEvent.pointerId !== pointerId) return;
+      finish(false);
+    };
+
+    const onPointerCancel = (cancelEvent) => {
+      if (cancelEvent.pointerId !== pointerId) return;
+      finish(true);
+    };
+
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerCancel);
+
+    if (!handle && isTouch) {
+      pressTimer = setTimeout(() => {
+        pressTimer = null;
+        if (!finished && !active) {
+          try {
+            navigator.vibrate?.(12);
+          } catch {
+            // ignore
+          }
+          activateDrag();
+        }
+      }, 180);
+    }
+  });
 }
 
 function renderCreateView() {
@@ -1696,17 +2129,20 @@ function renderCreatePhotosForm() {
       : null,
   ]);
 
+  const canReorder = state.createFiles.length > 1;
   const previews = el('div', { className: 'photo-grid' });
   state.createFiles.forEach((item, index) => {
     previews.append(
-      el('div', { className: 'photo-tile' }, [
+      el('div', { className: canReorder ? 'photo-tile photo-tile-draggable' : 'photo-tile', dataset: { photoKey: item.id } }, [
         el('div', { className: 'photo-tile-img-wrap' }, [
           el('img', {
             src: item.previewUrl,
             alt: item.file.name,
+            draggable: false,
             onClick: () => openLightbox(item.previewUrl, `${index + 1}. ${item.file.name}`),
           }),
           el('span', { className: `photo-badge${index === 0 ? ' cover' : ''}`, text: index === 0 ? '1 Cover' : String(index + 1) }),
+          canReorder ? createPhotoDragHandle({ label: `Reorder photo ${index + 1}` }) : null,
         ]),
         el('div', { className: 'photo-tile-actions' }, [
           index > 0
@@ -1735,6 +2171,16 @@ function renderCreatePhotosForm() {
       ]),
     );
   });
+  if (canReorder) {
+    attachPhotoGridReorder(previews, {
+      showCoverBadge: true,
+      onReorder: (keys, opts) => {
+        reorderLocalFiles(state.createFiles, keys);
+        renderCreateView();
+        if (opts?.focusKey) focusPhotoDragHandle(mainContent, opts.focusKey);
+      },
+    });
+  }
 
   const noteInput = el('textarea', {
     id: 'create-note',
@@ -1801,7 +2247,12 @@ function renderCreatePhotosForm() {
     },
     [
       pickerBlock,
-      state.createFiles.length > 0 ? previews : null,
+      state.createFiles.length > 0
+        ? el('div', { className: 'stack-sm' }, [
+            canReorder ? el('p', { className: 'photo-reorder-hint', text: 'Drag photos to reorder · First photo is the cover' }) : null,
+            previews,
+          ])
+        : null,
       el('div', { className: 'stack-sm' }, [
         el('span', { className: 'muted', text: 'Sites to list on (you can change these before publishing)' }),
         checklist,
@@ -1942,17 +2393,20 @@ function renderCreateLinkForm() {
     },
   });
 
+  const canReorderExtra = state.createLinkFiles.length > 1;
   const extraPreviews = el('div', { className: 'photo-grid' });
   state.createLinkFiles.forEach((item, index) => {
     extraPreviews.append(
-      el('div', { className: 'photo-tile' }, [
+      el('div', { className: canReorderExtra ? 'photo-tile photo-tile-draggable' : 'photo-tile', dataset: { photoKey: item.id } }, [
         el('div', { className: 'photo-tile-img-wrap' }, [
           el('img', {
             src: item.previewUrl,
             alt: item.file.name,
+            draggable: false,
             onClick: () => openLightbox(item.previewUrl, `Extra photo ${index + 1}`),
           }),
           el('span', { className: 'photo-badge', text: String(index + 1) }),
+          canReorderExtra ? createPhotoDragHandle({ label: `Reorder extra photo ${index + 1}` }) : null,
         ]),
         el('div', { className: 'photo-tile-actions' }, [
           el('button', {
@@ -1969,6 +2423,16 @@ function renderCreateLinkForm() {
       ]),
     );
   });
+  if (canReorderExtra) {
+    attachPhotoGridReorder(extraPreviews, {
+      showCoverBadge: false,
+      onReorder: (keys, opts) => {
+        reorderLocalFiles(state.createLinkFiles, keys);
+        renderCreateView();
+        if (opts?.focusKey) focusPhotoDragHandle(mainContent, opts.focusKey);
+      },
+    });
+  }
 
   const extraPhotosBlock = el('div', { className: 'stack-sm' }, [
     el('span', {
@@ -2001,6 +2465,7 @@ function renderCreateLinkForm() {
         el('span', { text: 'Photo Library' }),
       ]),
     ]),
+    canReorderExtra ? el('p', { className: 'photo-reorder-hint', text: 'Drag photos to reorder' }) : null,
     state.createLinkFiles.length > 0 ? extraPreviews : null,
   ]);
   for (const icon of extraPhotosBlock.querySelectorAll('.picker-icon')) {
@@ -2669,12 +3134,83 @@ async function uploadListingPhotos(listingId, files) {
   }
 }
 
+function refreshPhotosCardInPlace(listing, focusKey = null) {
+  const existing = document.getElementById('photos-card');
+  if (!existing) return;
+  const nextCard = renderPhotosCard(listing);
+  existing.replaceWith(nextCard);
+  if (focusKey) focusPhotoDragHandle(nextCard, focusKey);
+}
+
+async function reorderListingPhotos(listingId, nextOrder, options = {}) {
+  if (state.reorderingListingIds.has(listingId)) return;
+  const listing = state.listings.find((l) => l.id === listingId);
+  if (!listing) return;
+  const prevPhotos = listing.photos;
+  const byName = new Map(prevPhotos.map((photo) => [photo.filename, photo]));
+  const optimistic = nextOrder.map((filename, idx) => {
+    const found = byName.get(filename);
+    return found ? { ...found, index: idx + 1 } : null;
+  });
+  if (optimistic.length !== prevPhotos.length || optimistic.some((item) => !item)) return;
+
+  listing.photos = optimistic;
+  state.reorderingListingIds.add(listingId);
+  refreshPhotosCardInPlace(listing, options.focusKey || null);
+
+  let updatedListing = null;
+  try {
+    const res = await api(`/api/listings/${encodeURIComponent(listingId)}/photos/order`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ order: nextOrder }),
+    });
+    updatedListing = res.listing;
+    const idx = state.listings.findIndex((l) => l.id === listingId);
+    if (idx !== -1) state.listings[idx] = updatedListing;
+    const hasOnSite = updatedListing.trackedPlatforms.some((p) =>
+      ['published', 'draft'].includes(updatedListing.platforms[p]?.status),
+    );
+    showToast(
+      hasOnSite ? 'Photo order saved. Click "Sync Edits" to update sites.' : 'Photo order saved.',
+      'ok',
+      hasOnSite ? 4000 : 2400,
+    );
+  } catch (error) {
+    const current = state.listings.find((l) => l.id === listingId);
+    if (current) current.photos = prevPhotos;
+    showToast(error.message, 'error');
+  } finally {
+    state.reorderingListingIds.delete(listingId);
+    if (!state.photoDragging && state.reorderingListingIds.size === 0 && state.pendingListingsAfterDrag) {
+      const pending = state.pendingListingsAfterDrag;
+      state.pendingListingsAfterDrag = null;
+      const merged = updatedListing
+        ? pending.map((item) => {
+            if (item.id !== updatedListing.id) return item;
+            if (!item.updatedAt || !updatedListing.updatedAt) return updatedListing;
+            return item.updatedAt >= updatedListing.updatedAt ? item : updatedListing;
+          })
+        : pending;
+      applyListings(merged);
+    }
+    const r = route();
+    if (r.name === 'detail' && r.id === listingId) {
+      const latest = state.listings.find((l) => l.id === listingId);
+      if (latest) refreshPhotosCardInPlace(latest, options.focusKey || null);
+    }
+  }
+}
+
 function renderPhotosCard(listing) {
   const isClosed = ['sold', 'delisted', 'cancelled'].includes(listing.status);
   const busy = listing.status === 'publishing' || isListingUpdating(listing);
   const isPhotoDrafting = listing.status === 'drafting' && !listing.importFrom;
   const canAddPhotos = !isClosed && !busy && !(listing.status === 'drafting' && listing.importFrom);
   const canManageExisting = !isClosed && !busy && listing.status !== 'drafting';
+  const isSavingOrder = state.reorderingListingIds.has(listing.id);
+  const showReorderControls = canManageExisting && listing.photos.length > 1;
+  const canReorder = showReorderControls && !isSavingOrder;
 
   const addInput = el('input', {
     type: 'file',
@@ -2691,44 +3227,63 @@ function renderPhotosCard(listing) {
   const grid = el('div', { className: 'photo-grid' });
   for (const photo of listing.photos) {
     grid.append(
-      el('div', { className: 'photo-tile' }, [
-        el('div', { className: 'photo-tile-img-wrap' }, [
-          el('img', {
-            src: photo.url,
-            alt: photo.filename,
-            loading: 'lazy',
-            onClick: () => openLightbox(photo.url, `${photo.index}. ${photo.filename}`),
-          }),
-          el('span', {
-            className: `photo-badge${photo.index === 1 ? ' cover' : ''}`,
-            text: photo.index === 1 ? '1 Cover' : String(photo.index),
-          }),
-        ]),
-        canManageExisting
-          ? el('div', { className: 'photo-tile-actions' }, [
-              photo.index > 1
-                ? el('button', {
-                    type: 'button',
-                    className: 'btn btn-secondary btn-xs',
-                    text: 'Cover',
-                    onClick: () => sendCommand(listing.id, `cover ${photo.index}`),
-                  })
-                : null,
-              listing.photos.length > 1
-                ? el('button', {
-                    type: 'button',
-                    className: 'btn btn-danger btn-xs',
-                    text: 'Remove',
-                    onClick: () => sendCommand(listing.id, `remove photo ${photo.index}`),
-                  })
-                : null,
-            ])
-          : null,
-      ]),
+      el(
+        'div',
+        {
+          className: canReorder ? 'photo-tile photo-tile-draggable' : 'photo-tile',
+          dataset: { photoKey: photo.filename },
+        },
+        [
+          el('div', { className: 'photo-tile-img-wrap' }, [
+            el('img', {
+              src: photo.url,
+              alt: photo.filename,
+              loading: 'lazy',
+              draggable: false,
+              onClick: () => openLightbox(photo.url, `${photo.index}. ${photo.filename}`),
+            }),
+            el('span', {
+              className: `photo-badge${photo.index === 1 ? ' cover' : ''}`,
+              text: photo.index === 1 ? '1 Cover' : String(photo.index),
+            }),
+            showReorderControls
+              ? createPhotoDragHandle({ label: `Reorder photo ${photo.index}`, disabled: isSavingOrder })
+              : null,
+          ]),
+          canManageExisting
+            ? el('div', { className: 'photo-tile-actions' }, [
+                photo.index > 1
+                  ? el('button', {
+                      type: 'button',
+                      className: 'btn btn-secondary btn-xs',
+                      text: 'Cover',
+                      disabled: isSavingOrder,
+                      onClick: () => sendCommand(listing.id, `cover ${photo.index}`),
+                    })
+                  : null,
+                listing.photos.length > 1
+                  ? el('button', {
+                      type: 'button',
+                      className: 'btn btn-danger btn-xs',
+                      text: 'Remove',
+                      disabled: isSavingOrder,
+                      onClick: () => sendCommand(listing.id, `remove photo ${photo.index}`),
+                    })
+                  : null,
+              ])
+            : null,
+        ],
+      ),
     );
   }
+  if (canReorder) {
+    attachPhotoGridReorder(grid, {
+      showCoverBadge: true,
+      onReorder: (keys, opts) => void reorderListingPhotos(listing.id, keys, opts),
+    });
+  }
 
-  return el('section', { className: 'card stack-sm' }, [
+  return el('section', { id: 'photos-card', className: 'card stack-sm' }, [
     el('div', { className: 'card-header' }, [
       el('h3', { text: `Photos (${listing.photos.length})` }),
       canAddPhotos
@@ -2758,6 +3313,12 @@ function renderPhotosCard(listing) {
           className: 'muted',
           style: 'margin:0;font-size:13px',
           text: 'Drafting in progress — you can still add more photos now.',
+        })
+      : null,
+    showReorderControls
+      ? el('p', {
+          className: 'photo-reorder-hint',
+          text: isSavingOrder ? 'Saving photo order…' : 'Drag photos to reorder · First photo is the cover',
         })
       : null,
     addInput,

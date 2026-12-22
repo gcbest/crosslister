@@ -524,6 +524,20 @@ export class WebServer {
       return this.#servePhoto(res, method, listingId, filename);
     }
 
+    // /api/listings/:id/photos/order
+    const photoOrderMatch = /^\/api\/listings\/([^/]+)\/photos\/order$/.exec(pathname);
+    if (photoOrderMatch && method === 'PUT') {
+      const listingId = safeDecode(photoOrderMatch[1]!);
+      const body = await readJsonBody(req);
+      const order = body['order'];
+      if (!Array.isArray(order) || !order.every((item): item is string => typeof item === 'string')) {
+        throw new HttpError(400, 'order must be an array of photo filenames.');
+      }
+      const outcome = await this.#options.app.reorderListingPhotos(listingId, order);
+      if (outcome.error) throw new HttpError(outcome.statusCode ?? 400, outcome.error);
+      return this.#sendJson(res, 200, { listing: serializeListing(outcome.listing!, this.#options.app.platforms) });
+    }
+
     // /api/listings/:id/photos
     const addPhotosMatch = /^\/api\/listings\/([^/]+)\/photos$/.exec(pathname);
     if (addPhotosMatch && method === 'POST') {

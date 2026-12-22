@@ -1047,3 +1047,190 @@ test('Web API exposes appUrl for draft listings without mutating stored URLs and
   const css = await (await fetch(`${h.baseUrl}/styles.css`)).text();
   assert.match(css, /\.app-deep-link/);
 });
+
+test('PUT /api/listings/:id/photos/order reorders photos, broadcasts SSE, enforces guards, and ships drag-and-drop UI', async (t) => {
+  const h = await webHarness(t);
+
+  // Start SSE stream before reordering so we verify the live broadcast
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const sseRes = await fetch(`${h.baseUrl}/api/events`, { signal: controller.signal });
+  const reader = sseRes.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  const events: { event: string; data: unknown }[] = [];
+  const readUntil = async (predicate: () => boolean, timeoutMs = 4000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error(`Timed out waiting for SSE event. Got: ${events.map((e) => e.event).join(', ')}`);
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let sep: number;
+      while ((sep = buffer.indexOf('\n\n')) !== -1) {
+        const raw = buffer.slice(0, sep);
+        buffer = buffer.slice(sep + 2);
+        let event = 'message';
+        let data = '';
+        for (const line of raw.split('\n')) {
+          if (line.startsWith('event:')) event = line.slice(6).trim();
+          else if (line.startsWith('data:')) data += line.slice(5).trim();
+        }
+        if (data) events.push({ event, data: JSON.parse(data) });
+      }
+    }
+  };
+  await readUntil(() => events.some((e) => e.event === 'state'));
+
+  // Upload 3 distinct images (JPEG, PNG, WEBP)
+  const form = new FormData();
+  form.append('photos', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'first.jpg');
+  form.append('photos', new Blob([PNG_BYTES], { type: 'image/png' }), 'second.png');
+  form.append('photos', new Blob([WEBP_BYTES], { type: 'image/webp' }), 'third.webp');
+  const createRes = await fetch(`${h.baseUrl}/api/listings`, { method: 'POST', body: form });
+  assert.equal(createRes.status, 201);
+  const created = ((await createRes.json()) as { listing: WebListing }).listing;
+
+  // Rejects reorder while drafting (409)
+  const draftingReorder = await fetch(`${h.baseUrl}/api/listings/${created.id}/photos/order`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ order: ['03-third.webp', '01-first.jpg', '02-second.png'] }),
+  });
+  assert.equal(draftingReorder.status, 409);
+
+  await h.app.idle();
+
+  // Reorder to [3rd, 1st, 2nd]
+  const reorderRes = await fetch(`${h.baseUrl}/api/listings/${created.id}/photos/order`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ order: ['03-third.webp', '01-first.jpg', '02-second.png'] }),
+  });
+  assert.equal(reorderRes.status, 200);
+  const reordered = ((await reorderRes.json()) as { listing: WebListing }).listing;
+  assert.deepEqual(
+    reordered.photos.map((p) => ({ index: p.index, filename: p.filename })),
+    [
+      { index: 1, filename: '03-third.webp' },
+      { index: 2, filename: '01-first.jpg' },
+      { index: 3, filename: '02-second.png' },
+    ],
+  );
+  assert.deepEqual(
+    h.store.get(created.id)!.photos.map((p) => path.basename(p)),
+    ['03-third.webp', '01-first.jpg', '02-second.png'],
+  );
+
+  // Each photo URL still serves its exact original image bytes
+  assert.deepEqual(Buffer.from(await (await fetch(`${h.baseUrl}${reordered.photos[0]!.url}`)).arrayBuffer()), WEBP_BYTES);
+  assert.deepEqual(Buffer.from(await (await fetch(`${h.baseUrl}${reordered.photos[1]!.url}`)).arrayBuffer()), JPEG_BYTES);
+  assert.deepEqual(Buffer.from(await (await fetch(`${h.baseUrl}${reordered.photos[2]!.url}`)).arrayBuffer()), PNG_BYTES);
+
+  // SSE broadcast includes the reordered listing
+  await readUntil(() =>
+    events.some(
+      (e) =>
+        e.event === 'listings' &&
+        (e.data as { listings: WebListing[] }).listings.find((l) => l.id === created.id)?.photos[0]?.filename ===
+          '03-third.webp',
+    ),
+  );
+
+  // Publish live, reorder again, and verify photosDirty + sync: 'replace'
+  await fetch(`${h.baseUrl}/api/listings/${created.id}/command`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ text: 'go live' }),
+  });
+  await h.app.idle();
+
+  const reorderListed = await fetch(`${h.baseUrl}/api/listings/${created.id}/photos/order`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ order: ['02-second.png', '03-third.webp', '01-first.jpg'] }),
+  });
+  assert.equal(reorderListed.status, 200);
+  assert.equal(h.store.get(created.id)!.platforms.ebay?.photosDirty, true);
+  assert.equal(h.store.get(created.id)!.platforms.mercari?.photosDirty, true);
+
+  await fetch(`${h.baseUrl}/api/listings/${created.id}/command`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ text: 'update' }),
+  });
+  await h.app.idle();
+  assert.deepEqual(
+    h.browser.updatedPhotos.map((u) => ({
+      platform: u.platform,
+      sync: u.sync,
+      files: u.photos.map((p) => path.basename(p)),
+    })),
+    [
+      { platform: 'ebay', sync: 'replace', files: ['02-second.png', '03-third.webp', '01-first.jpg'] },
+      { platform: 'mercari', sync: 'replace', files: ['02-second.png', '03-third.webp', '01-first.jpg'] },
+    ],
+  );
+
+  // Error responses: 400 invalid payloads, 404 unknown listing, 403 cross-origin, 409 closed
+  for (const body of [
+    { order: 'not-an-array' },
+    { order: [1, 2, 3] },
+    { order: ['01-first.jpg', '02-second.png'] },
+    { order: ['01-first.jpg', '01-first.jpg', '03-third.webp'] },
+    { order: ['01-first.jpg', '02-second.png', 'unknown.jpg'] },
+  ]) {
+    const bad = await fetch(`${h.baseUrl}/api/listings/${created.id}/photos/order`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    assert.equal(bad.status, 400, JSON.stringify(body));
+  }
+
+  const missing = await fetch(`${h.baseUrl}/api/listings/does-not-exist/photos/order`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ order: ['01-first.jpg'] }),
+  });
+  assert.equal(missing.status, 404);
+
+  const csrf = await fetch(`${h.baseUrl}/api/listings/${created.id}/photos/order`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', origin: 'https://evil.example' },
+    body: JSON.stringify({ order: ['01-first.jpg', '02-second.png', '03-third.webp'] }),
+  });
+  assert.equal(csrf.status, 403);
+
+  await h.store.update(created.id, (entry) => {
+    entry.status = 'cancelled';
+  });
+  const closed = await fetch(`${h.baseUrl}/api/listings/${created.id}/photos/order`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ order: ['01-first.jpg', '02-second.png', '03-third.webp'] }),
+  });
+  assert.equal(closed.status, 409);
+
+  // Auth enforcement (401 when WEB_PASSWORD is set)
+  const authH = await webHarness(t, { password: 'secret-password' });
+  const unauth = await fetch(`${authH.baseUrl}/api/listings/${created.id}/photos/order`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ order: ['01-first.jpg'] }),
+  });
+  assert.equal(unauth.status, 401);
+
+  // Web UI assets include drag-and-drop reorder code and styles
+  const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
+  assert.match(js, /function attachPhotoGridReorder/);
+  assert.match(js, /async function reorderListingPhotos/);
+  assert.match(js, /\/photos\/order/);
+
+  const css = await (await fetch(`${h.baseUrl}/styles.css`)).text();
+  assert.match(css, /\.photo-drag-handle/);
+  assert.match(css, /\.photo-drag-ghost/);
+  assert.match(css, /\.is-dragging-placeholder/);
+
+  controller.abort();
+});

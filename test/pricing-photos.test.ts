@@ -191,3 +191,86 @@ test('photos cannot change while a site is being updated, or once the item is cl
   assert.equal(closed.names(), 'ab');
   assert.equal(closed.h.posts.said(/This listing is cancelled/), 1);
 });
+
+test('reorderListingPhotos reorders photos before listing without marking dirty and publishes in new order', async (t) => {
+  const { h, photos, names } = await withPhotos(t, ['a', 'b', 'c']);
+  const outcome = await h.app.reorderListingPhotos('one', ['03-c.jpg', '01-a.jpg', '02-b.jpg']);
+  assert.equal(outcome.error, undefined);
+  assert.equal(names(), 'cab');
+  assert.equal(h.listing().platforms.ebay!.photosDirty, undefined);
+  assert.equal(h.listing().platforms.mercari!.photosDirty, undefined);
+  assert.match(h.posts.items.at(-1)!.text, /Photos:\n1\. 03-c\.jpg \(cover\)\n2\. 01-a\.jpg\n3\. 02-b\.jpg\nThese will be used/);
+
+  let published: string[] = [];
+  h.browser.onPublish = (listing) => ((published = listing.photos), { status: 'draft' });
+  await h.command('go');
+  assert.deepEqual(published, [photos[2], photos[0], photos[1]]);
+});
+
+test('reorderListingPhotos after listing marks on-site platforms dirty and syncs with replace', async (t) => {
+  const { h, photos, names } = await withPhotos(t, ['a', 'b', 'c'], { status: 'listed', platforms: live(3) });
+  const outcome = await h.app.reorderListingPhotos('one', ['02-b.jpg', '03-c.jpg', '01-a.jpg']);
+  assert.equal(outcome.error, undefined);
+  assert.equal(names(), 'bca');
+  assert.equal(h.listing().platforms.ebay!.photosDirty, true);
+  assert.equal(h.listing().platforms.mercari!.photosDirty, true);
+  assert.equal(h.posts.said(/Reply "update" to sync the photos on eBay and Mercari/), 1);
+
+  await h.command('update');
+  const full = [photos[1]!, photos[2]!, photos[0]!];
+  assert.deepEqual(h.browser.updatedPhotos, [
+    { platform: 'ebay', photos: full, sync: 'replace' },
+    { platform: 'mercari', photos: full, sync: 'replace' },
+  ]);
+  assert.equal(h.listing().platforms.ebay!.photosDirty, undefined);
+  assert.equal(h.listing().platforms.mercari!.photosDirty, undefined);
+});
+
+test('reorderListingPhotos is a no-op when the order is unchanged', async (t) => {
+  const { h, names } = await withPhotos(t, ['a', 'b', 'c'], { status: 'listed', platforms: live(3) });
+  const outcome = await h.app.reorderListingPhotos('one', ['01-a.jpg', '02-b.jpg', '03-c.jpg']);
+  assert.equal(outcome.error, undefined);
+  assert.equal(names(), 'abc');
+  assert.equal(h.listing().platforms.ebay!.photosDirty, undefined);
+  assert.equal(h.listing().platforms.mercari!.photosDirty, undefined);
+  assert.equal(h.posts.items.length, 0);
+});
+
+test('reorderListingPhotos validates filenames and enforces status guards', async (t) => {
+  const { h, names } = await withPhotos(t, ['a', 'b', 'c'], { status: 'listed', platforms: live(3) });
+
+  // Missing listing
+  const missing = await h.app.reorderListingPhotos('nope', ['01-a.jpg']);
+  assert.equal(missing.statusCode, 404);
+
+  // Invalid permutations
+  for (const badOrder of [
+    ['01-a.jpg', '02-b.jpg'],
+    ['01-a.jpg', '02-b.jpg', '03-c.jpg', '04-d.jpg'],
+    ['01-a.jpg', '01-a.jpg', '03-c.jpg'],
+    ['01-a.jpg', '02-b.jpg', 'missing.jpg'],
+    ['01-a.jpg', '', '03-c.jpg'],
+  ]) {
+    const res = await h.app.reorderListingPhotos('one', badOrder);
+    assert.equal(res.statusCode, 400, JSON.stringify(badOrder));
+  }
+  assert.equal(names(), 'abc');
+  assert.equal(h.listing().platforms.ebay!.photosDirty, undefined);
+
+  // Status guards: drafting, publishing, updating, sold, delisted, cancelled
+  const busyCases: { extra: Partial<Listing>; label: string }[] = [
+    { extra: { status: 'drafting' }, label: 'drafting' },
+    { extra: { status: 'drafting', importFrom: { platform: 'ebay', url: 'https://www.ebay.com/itm/1', status: 'importing', attempts: 1 } }, label: 'importing' },
+    { extra: { status: 'publishing' }, label: 'publishing' },
+    { extra: { status: 'listed', platforms: { ...live(2), ebay: platform('published', { update: { status: 'updating', attempts: 1 } }) } }, label: 'updating' },
+    { extra: { status: 'sold' }, label: 'sold' },
+    { extra: { status: 'delisted' }, label: 'delisted' },
+    { extra: { status: 'cancelled' }, label: 'cancelled' },
+  ];
+  for (const { extra, label } of busyCases) {
+    const caseH = await withPhotos(t, ['a', 'b'], extra);
+    const res = await caseH.h.app.reorderListingPhotos('one', ['02-b.jpg', '01-a.jpg']);
+    assert.equal(res.statusCode, 409, label);
+    assert.equal(caseH.names(), 'ab', label);
+  }
+});
