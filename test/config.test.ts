@@ -29,6 +29,7 @@ test('config defaults', () => {
   assert.equal(config.saleCheckIntervalMinutes, 20);
   assert.equal(config.compTimeoutMs, 60_000);
   assert.equal(config.autoDelistDryRun, false);
+  assert.equal(config.watchUntrackedSales, false);
   assert.match(config.dataDir, /data$/);
 });
 
@@ -40,6 +41,7 @@ test('config overrides', () => {
     PUBLISH_MODE: 'LIVE',
     SALE_CHECK_INTERVAL_MINUTES: '0',
     AUTO_DELIST_DRY_RUN: 'true',
+    WATCH_UNTRACKED_SALES: 'true',
     OPENCODE_BIN: '/x/opencode',
     OPENCODE_DRAFT_MODEL: ' google/gemini-4-hydrogen , opencode/deepseek-v4.1-flash-free, , google/gemini-4-hydrogen, opencode/deepseek-v4.1-flash ',
     OPENCODE_BROWSER_MODEL: 'google/gemini-3.8-flash, opencode/deepseek-v4.1-flash-free, opencode/deepseek-v4.1-flash',
@@ -48,6 +50,7 @@ test('config overrides', () => {
   assert.equal(config.publishMode, 'live');
   assert.equal(config.saleCheckIntervalMinutes, 0);
   assert.equal(config.autoDelistDryRun, true);
+  assert.equal(config.watchUntrackedSales, true);
   assert.equal(config.opencodeBin, '/x/opencode');
   assert.deepEqual(config.draftModels, [
     'google/gemini-4-hydrogen',
@@ -73,9 +76,10 @@ test('config reports every problem at once, without echoing secrets', () => {
         PUBLISH_MODE: 'maybe',
         SALE_CHECK_INTERVAL_MINUTES: '-5',
         AUTO_DELIST_DRY_RUN: 'yep',
+        WATCH_UNTRACKED_SALES: 'maybe',
       }),
     (error: Error) => {
-      for (const key of ['WEB_PORT', 'WEB_HOST', 'WEB_PASSWORD', 'PUBLISH_MODE', 'SALE_CHECK_INTERVAL_MINUTES', 'AUTO_DELIST_DRY_RUN']) {
+      for (const key of ['WEB_PORT', 'WEB_HOST', 'WEB_PASSWORD', 'PUBLISH_MODE', 'SALE_CHECK_INTERVAL_MINUTES', 'AUTO_DELIST_DRY_RUN', 'WATCH_UNTRACKED_SALES']) {
         assert.match(error.message, new RegExp(key));
       }
       assert.doesNotMatch(error.message, /secretwebpass/);

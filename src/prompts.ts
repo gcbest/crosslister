@@ -80,6 +80,18 @@ End with one JSON object ("items" is [] when nothing has sold):
 {"status": "ok | needs_human | error", "items": [{"title": "...", "url": "item URL or null", "platformItemId": "${spec.prompts.salesItemIdLabel} or null", "soldAt": "YYYY-MM-DD or null"}], "notes": "reason when needs_human or error, else null"}`;
 }
 
+export function activeListingsPrompt(platform: Platform): string {
+  const spec = getPlatform(platform);
+  return `Read currently active listings on ${spec.name}. This is read-only: change nothing.
+
+Open ${spec.urls.selling} and list every item currently active / for sale (paginating if there are multiple pages). Leave out drafts, inactive, ended, unsold, and sold items. Copy titles, item URLs, item IDs, and prices exactly as shown.
+
+${rules(platform)}
+
+End with one JSON object ("items" is [] when no listings are active):
+{"status": "ok | needs_human | error", "items": [{"title": "...", "url": "item URL or null", "platformItemId": "${spec.prompts.salesItemIdLabel} or null", "price": 25}], "notes": "reason when needs_human or error, else null"}`;
+}
+
 export function delistPrompt(listing: Listing, platform: Platform): string {
   const state = listing.platforms[platform];
   const spec = getPlatform(platform);

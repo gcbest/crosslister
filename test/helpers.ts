@@ -9,6 +9,7 @@ import { JobQueue } from '../src/queue.ts';
 import type { DownloadedImage } from '../src/remote-images.ts';
 import { ListingStore } from '../src/store.ts';
 import type {
+  ActiveListingsResult,
   BrowserAgent,
   CompLookupResult,
   DelistResult,
@@ -148,6 +149,7 @@ export class FakeBrowser implements BrowserAgent {
   });
   onUpdate: (listing: Listing, on: Platform, newPhotos: string[]) => UpdateResult | Promise<UpdateResult> = () => ({ status: 'updated' });
   onSales: (on: Platform) => SalesResult | Promise<SalesResult> = () => ({ status: 'ok', items: [] });
+  onActiveListings: (on: Platform) => ActiveListingsResult | Promise<ActiveListingsResult> = () => ({ status: 'ok', items: [] });
   onDelist: (listing: Listing, on: Platform) => DelistResult | Promise<DelistResult> = () => ({ status: 'delisted' });
   /** By default the listing is live, with the details of DRAFT and two photos. */
   onImport: (url: string, on: Platform) => ImportResult | Promise<ImportResult> = (url, on) => importedListing(url, on);
@@ -163,6 +165,9 @@ export class FakeBrowser implements BrowserAgent {
   }
   checkSales(on: Platform): Promise<SalesResult> {
     return this.#record(`sales ${on}`, () => this.onSales(on));
+  }
+  listActiveListings(on: Platform): Promise<ActiveListingsResult> {
+    return this.#record(`active ${on}`, () => this.onActiveListings(on));
   }
   delist(listing: Listing, on: Platform): Promise<DelistResult> {
     return this.#record(`delist ${on} ${listing.id}`, () => this.onDelist(listing, on));

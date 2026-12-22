@@ -178,6 +178,20 @@ export interface SalesResult {
   detail?: string;
 }
 
+export interface ActiveListingItem {
+  title: string;
+  url?: string;
+  platformItemId?: string;
+  price?: number;
+  quantity?: number;
+}
+
+export interface ActiveListingsResult {
+  status: 'ok' | 'needs_human' | 'error';
+  items: ActiveListingItem[];
+  detail?: string;
+}
+
 export interface DelistResult {
   status: 'delisted' | 'already_gone' | 'sold' | 'needs_human' | 'error';
   detail?: string;
@@ -208,6 +222,8 @@ export interface BrowserAgent {
   /** `photos` is only the new ones for `append` (the default), and the full ordered list for `replace`. */
   update(listing: Listing, platform: Platform, photos: string[], sync?: PhotoSync): Promise<UpdateResult>;
   checkSales(platform: Platform): Promise<SalesResult>;
+  /** Lists currently active/for-sale listings on a marketplace. Read-only. */
+  listActiveListings(platform: Platform): Promise<ActiveListingsResult>;
   delist(listing: Listing, platform: Platform): Promise<DelistResult>;
   /** Reads one existing listing. Read-only: changes nothing on the site. */
   importListing(url: string, platform: Platform): Promise<ImportResult>;

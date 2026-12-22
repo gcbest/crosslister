@@ -7,7 +7,7 @@ import {
 } from './ebay-comp.ts';
 import type { BrowseCommandRunner } from './ebay-comp.ts';
 import { optionalString } from './json.ts';
-import type { Logger, SalesResult, SoldItem } from './types.ts';
+import type { ActiveListingItem, ActiveListingsResult, Logger, SalesResult, SoldItem } from './types.ts';
 import { listingLink, normalizeItemId, platformUrl } from './urls.ts';
 
 const EBAY_ALLOWED_ORIGINS = ['ebay.com', '*.ebay.com', 'www.ebay.com'];
@@ -21,6 +21,9 @@ const LOOKBACK_DAYS = 31; // 30 days + 1-day timezone margin
 
 /** Seller Hub Orders URL pre-filtered to All Orders (avoids clicking status/period dropdowns). */
 export const EBAY_ALL_ORDERS_URL = 'https://www.ebay.com/sh/ord?filter=status%3AALL_ORDERS';
+/** Seller Hub Active Listings URL requesting up to 200 items per page. */
+export const EBAY_ACTIVE_LISTINGS_URL = 'https://www.ebay.com/sh/lst/active?offset=0&limit=200&sort=timeRemaining';
+const MAX_ACTIVE_PAGES = 5;
 
 const MONTHS: Record<string, number> = {
   jan: 0,
@@ -344,6 +347,241 @@ export async function checkEbaySalesViaBrowse(options: BrowseEbaySalesOptions = 
       await run(bin, ['tabs', '--json', JSON.stringify({ action: 'close', tab: tabId })], CLOSE_TIMEOUT_MS).catch(
         (error: unknown) => {
           options.log?.(`sales: failed to close eBay tab ${String(tabId)}: ${error instanceof Error ? error.message : String(error)}`);
+        },
+      );
+    }
+  }
+}
+
+export interface RawEbayActiveRow {
+  itemId?: unknown;
+  title?: unknown;
+  href?: unknown;
+  priceText?: unknown;
+  qtyText?: unknown;
+}
+
+export interface RawEbayActivePage {
+  url?: string;
+  title?: string;
+  bodySnippet?: string;
+  hasGridTable?: boolean;
+  hasEmptyState?: boolean;
+  nextHref?: string;
+  rows?: RawEbayActiveRow[];
+}
+
+/**
+ * Pure read-only DOM extractor for eBay Seller Hub Active Listings (`https://www.ebay.com/sh/lst/active`).
+ * Scopes strictly to `table[id*="@grid-table"] tr.grid-row` so header notification `/itm/` links are ignored.
+ */
+export const EXTRACT_EBAY_ACTIVE_EXPRESSION = `(() => {
+  const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+  const url = location.href;
+  const title = document.title || '';
+  const bodyText = clean(document.body?.innerText || '');
+  const bodySnippet = bodyText.slice(0, 1200);
+  const table =
+    document.querySelector('table[id*="@grid-table"]') ||
+    document.querySelector('div.shui-dt table') ||
+    document.querySelector('table');
+  const rowNodes = table
+    ? [...table.querySelectorAll('tr.grid-row')]
+    : [...document.querySelectorAll('tr.grid-row[data-id]')];
+  const resultsCount = clean(document.querySelector('.results-count')?.innerText || '');
+  const hasEmptyState =
+    /^\\(\\s*0\\s*\\)$/.test(resultsCount) ||
+    /\\b(0\\s+active\\s+listings?|no\\s+active\\s+listings?|you\\s+(?:don't|do\\s+not)\\s+have\\s+any\\s+active\\s+listings?)\\b/i.test(bodyText);
+  const nextHref = document.querySelector('a.pagination__next[href]')?.href || '';
+  const rows = [];
+  for (const tr of rowNodes) {
+    const dataId = (tr.getAttribute('data-id') || '').trim();
+    if (/_(?:myNote|ebayNote)$/i.test(dataId)) continue;
+    const titleLink = tr.querySelector('td.shui-dt-column__title a[href*="/itm/"]') || tr.querySelector('a[href*="/itm/"]');
+    const rowTitle = clean(titleLink?.innerText || titleLink?.getAttribute('title') || titleLink?.getAttribute('aria-label') || '');
+    if (!rowTitle) continue;
+    const href = titleLink?.href || '';
+    const priceText = clean(tr.querySelector('td.shui-dt-column__price')?.innerText || '');
+    const qtyText = clean(tr.querySelector('td.shui-dt-column__availableQuantity')?.innerText || '');
+    rows.push({
+      itemId: dataId || undefined,
+      title: rowTitle,
+      href,
+      priceText,
+      qtyText,
+    });
+  }
+  return { url, title, bodySnippet, hasGridTable: Boolean(table), hasEmptyState, nextHref, rows };
+})()`;
+
+/** Normalizes raw Seller Hub Active Listings rows into canonical ActiveListingItem entries. */
+export function normalizeEbayActiveRows(rawRows: readonly RawEbayActiveRow[]): ActiveListingItem[] {
+  const items: ActiveListingItem[] = [];
+  const seen = new Set<string>();
+  for (const row of rawRows) {
+    const title = optionalString(row.title)?.replace(/\s+/g, ' ').trim();
+    if (!title) continue;
+
+    const rawHref = optionalString(row.href);
+    const link = rawHref ? listingLink(rawHref) : undefined;
+    const ebayLink = link?.platform === 'ebay' ? link : undefined;
+    const platformItemId = ebayLink?.platformItemId ?? normalizeItemId('ebay', optionalString(row.itemId));
+    const url =
+      ebayLink?.url ??
+      (platformItemId ? `https://www.ebay.com/itm/${platformItemId}` : platformUrl('ebay', rawHref));
+
+    const priceText = optionalString(row.priceText) ?? '';
+    const priceMatch = /\$(\d[\d,]*(?:\.\d{2})?)/.exec(priceText);
+    const parsedPrice = priceMatch ? Number(priceMatch[1]!.replace(/,/g, '')) : undefined;
+    const price = parsedPrice !== undefined && Number.isFinite(parsedPrice) && parsedPrice > 0 ? parsedPrice : undefined;
+
+    const qtyText = optionalString(row.qtyText) ?? '';
+    const qtyMatch = /\b(\d+)\b/.exec(qtyText);
+    const parsedQty = qtyMatch ? Number(qtyMatch[1]) : undefined;
+    const quantity = parsedQty !== undefined && Number.isInteger(parsedQty) && parsedQty >= 0 ? parsedQty : undefined;
+
+    const dedupKey = platformItemId ? `id:${platformItemId}` : `t:${title.toLowerCase()}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+
+    items.push({
+      title,
+      ...(url ? { url } : {}),
+      ...(platformItemId ? { platformItemId } : {}),
+      ...(price !== undefined ? { price } : {}),
+      ...(quantity !== undefined ? { quantity } : {}),
+    });
+  }
+  return items;
+}
+
+function unwrapEvalValue<T>(stdout: string): T | null {
+  const parsed = parseJsonStdout(stdout);
+  if (!parsed) return null;
+  const candidate =
+    parsed['value'] !== null && typeof parsed['value'] === 'object' && !Array.isArray(parsed['value'])
+      ? (parsed['value'] as Record<string, unknown>)
+      : parsed;
+  return candidate as T;
+}
+
+/**
+ * Reads active eBay Seller Hub listings directly via OpenCode Browse (read-only, zero LLM calls).
+ * Paginates across `a.pagination__next` in the same tab up to `MAX_ACTIVE_PAGES`.
+ */
+export async function listEbayActiveListingsViaBrowse(options: BrowseEbaySalesOptions = {}): Promise<ActiveListingsResult> {
+  const bin = options.bin ?? findBrowseBin();
+  if (!bin) return { status: 'error', items: [], detail: '`browse` CLI is not installed' };
+
+  const run = options.run ?? runBrowseCommand;
+  const hydrateDelayMs = options.hydrateDelayMs ?? (options.run ? 0 : HYDRATE_POLL_DELAY_MS);
+  const deadline = Date.now() + (options.timeoutMs ?? DEFAULT_SALES_TIMEOUT_MS);
+  const remaining = () => Math.max(2000, Math.min(PER_CALL_TIMEOUT_MS, deadline - Date.now()));
+
+  let tabId: number | string | undefined;
+  let keepTabOpen = false;
+
+  try {
+    const navRes = await run(
+      bin,
+      [
+        'navigate',
+        '--json',
+        JSON.stringify({
+          url: EBAY_ACTIVE_LISTINGS_URL,
+          group: 'ebay-active',
+          allowedOrigins: EBAY_ALLOWED_ORIGINS,
+        }),
+      ],
+      remaining(),
+    );
+    if (navRes.code !== 0) {
+      const err = formatCommandFailure(navRes);
+      if (/not connected|no browser|disconnected|not paired/i.test(err)) {
+        return { status: 'error', items: [], detail: `Chrome is not connected to OpenCode Browse (${err})` };
+      }
+      return { status: 'error', items: [], detail: `eBay active listings navigation failed (${err})` };
+    }
+
+    const navJson = parseJsonStdout(navRes.stdout);
+    const extractedTab = navJson?.['tab'];
+    if (typeof extractedTab !== 'number' && typeof extractedTab !== 'string') {
+      return { status: 'error', items: [], detail: 'OpenCode Browse did not return a tab id' };
+    }
+    tabId = extractedTab;
+
+    const allRows: RawEbayActiveRow[] = [];
+    let currentUrl = EBAY_ACTIVE_LISTINGS_URL;
+    const visited = new Set<string>();
+
+    for (let pageIdx = 0; pageIdx < MAX_ACTIVE_PAGES; pageIdx += 1) {
+      visited.add(currentUrl);
+      let page: RawEbayActivePage | null = null;
+      for (let attempt = 0; attempt < HYDRATE_POLL_ATTEMPTS; attempt += 1) {
+        if (Date.now() >= deadline) {
+          return { status: 'error', items: [], detail: 'eBay active listings check timed out' };
+        }
+        const evalRes = await run(
+          bin,
+          ['eval', '--json', JSON.stringify({ tab: tabId, expression: EXTRACT_EBAY_ACTIVE_EXPRESSION })],
+          remaining(),
+        );
+        if (evalRes.code !== 0) {
+          return { status: 'error', items: [], detail: `Could not read eBay active listings (${formatCommandFailure(evalRes)})` };
+        }
+        page = unwrapEvalValue<RawEbayActivePage>(evalRes.stdout);
+        if (!page) {
+          return { status: 'error', items: [], detail: 'Unreadable response while reading eBay active listings' };
+        }
+
+        const gate = detectSecurityGate({
+          url: page.url,
+          title: page.title,
+          bodySnippet: page.bodySnippet,
+          cards: Array.isArray(page.rows) && page.rows.length > 0 ? [{ href: 'https://www.ebay.com/itm/000000000000' }] : [],
+        });
+        if (gate) {
+          keepTabOpen = true;
+          return { status: 'needs_human', items: [], detail: gate };
+        }
+
+        const hasRows = Array.isArray(page.rows) && page.rows.length > 0;
+        if (hasRows || page.hasEmptyState) break;
+        if (attempt + 1 < HYDRATE_POLL_ATTEMPTS && hydrateDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, hydrateDelayMs));
+        }
+      }
+
+      if (!page) {
+        return { status: 'error', items: [], detail: 'Could not read eBay Seller Hub active listings page' };
+      }
+      const rows = Array.isArray(page.rows) ? page.rows : [];
+      if (pageIdx === 0 && rows.length === 0 && !page.hasEmptyState) {
+        return { status: 'error', items: [], detail: 'Could not locate active listings table on eBay Seller Hub' };
+      }
+      allRows.push(...rows);
+
+      const nextHref = optionalString(page.nextHref);
+      if (!nextHref || nextHref === currentUrl || nextHref === page.url || visited.has(nextHref)) break;
+      if (pageIdx + 1 >= MAX_ACTIVE_PAGES) break;
+
+      const nextNav = await run(
+        bin,
+        ['navigate', '--json', JSON.stringify({ tab: tabId, url: nextHref })],
+        remaining(),
+      );
+      if (nextNav.code !== 0) {
+        return { status: 'error', items: [], detail: `eBay active listings next page failed (${formatCommandFailure(nextNav)})` };
+      }
+      currentUrl = nextHref;
+    }
+
+    return { status: 'ok', items: normalizeEbayActiveRows(allRows) };
+  } finally {
+    if (tabId !== undefined && !keepTabOpen) {
+      await run(bin, ['tabs', '--json', JSON.stringify({ action: 'close', tab: tabId })], CLOSE_TIMEOUT_MS).catch(
+        (error: unknown) => {
+          options.log?.(`sales: failed to close eBay active tab ${String(tabId)}: ${error instanceof Error ? error.message : String(error)}`);
         },
       );
     }

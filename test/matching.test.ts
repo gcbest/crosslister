@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { matchSoldItem, saleKey, titleSimilarity } from '../src/matching.ts';
+import { externalSaleKey, matchExternalListing, matchSoldItem, saleKey, titleSimilarity } from '../src/matching.ts';
 import { DRAFT, makeListing, platform } from './helpers.ts';
 
 const titled = (id: string, title: string, extra = {}) =>
@@ -83,4 +83,118 @@ test('unlisted, cancelled and delisted platforms never match', () => {
 test('similarity ignores case, accents and punctuation', () => {
   assert.equal(titleSimilarity('Café—Mug!', 'cafe mug'), 1);
   assert.equal(titleSimilarity('', 'x'), 0);
+});
+
+test('externalSaleKey sorts fallback title words and prefers item ID', () => {
+  assert.equal(
+    externalSaleKey('ebay', { title: 'Red Vintage Lamp', soldAt: '2026-12-21' }),
+    externalSaleKey('ebay', { title: 'Lamp Red Vintage', soldAt: '2026-12-21' }),
+  );
+  assert.equal(
+    externalSaleKey('ebay', { title: 'Red Vintage Lamp', platformItemId: '198712791371', soldAt: '2026-12-21' }),
+    'ebay:198712791371',
+  );
+});
+
+test('matchExternalListing auto-matches only safe high-confidence unique listings', () => {
+  // Exact match including trailing period difference
+  const belle = matchExternalListing(
+    { title: 'Fisher-Price Little People Beauty and the Beast Princess Time for Tea Belle.' },
+    [
+      {
+        title: 'Fisher-Price Little People Beauty and the Beast Princess Time for Tea Belle',
+        platformItemId: 'm23280325093',
+        url: 'https://www.mercari.com/us/item/m23280325093/',
+      },
+    ],
+    'mercari',
+  );
+  assert.equal(belle.kind, 'match');
+
+  // Safe extra non-variant word with >= 6 shared words (score = 12/13 >= 0.92)
+  const safeExtra = matchExternalListing(
+    { title: 'Aurora World Plush Palm Pals Stuffed Animal' },
+    [{ title: 'Aurora World Plush Palm Pals Stuffed Animal Toy', platformItemId: 'm11111111111' }],
+    'mercari',
+  );
+  assert.equal(safeExtra.kind, 'match');
+
+  // Variant / qualifier extra word is downgraded to ambiguous
+  for (const extra of ['Only', 'Pink', 'Large', 'Lot', 'Replacement']) {
+    const res = matchExternalListing(
+      { title: 'Aurora World Plush Palm Pals Stuffed Animal' },
+      [{ title: `Aurora World Plush Palm Pals Stuffed Animal ${extra}`, platformItemId: 'm11111111111' }],
+      'mercari',
+    );
+    assert.equal(res.kind, 'ambiguous', extra);
+  }
+
+  // Numeric extra word is ambiguous
+  assert.equal(
+    matchExternalListing(
+      { title: 'Aurora World Plush Palm Pals Stuffed Animal' },
+      [{ title: 'Aurora World Plush Palm Pals Stuffed Animal 13', platformItemId: 'm11111111111' }],
+      'mercari',
+    ).kind,
+    'ambiguous',
+  );
+
+  // Truncated titles are ambiguous
+  assert.equal(
+    matchExternalListing(
+      { title: 'Little Tikes Plastic White Kid Baseball T-Ball Ball...' },
+      [{ title: 'Little Tikes Plastic White Kid Baseball T-Ball Ball', platformItemId: 'm11111111111' }],
+      'mercari',
+    ).kind,
+    'ambiguous',
+  );
+  assert.equal(
+    matchExternalListing(
+      { title: 'Little Tikes Plastic White Kid Baseball T-Ball Ball' },
+      [{ title: 'Little Tikes Plastic White Kid Baseball T-Ball Ball…', platformItemId: 'm11111111111' }],
+      'mercari',
+    ).kind,
+    'ambiguous',
+  );
+
+  // Short titles (< 3 words) are ambiguous
+  assert.equal(
+    matchExternalListing(
+      { title: 'Blue Mug' },
+      [{ title: 'Blue Mug', platformItemId: 'm11111111111' }],
+      'mercari',
+    ).kind,
+    'ambiguous',
+  );
+
+  // Real Converse pair (Little Kid 11 vs High Top ... Youth 11) is ambiguous
+  assert.equal(
+    matchExternalListing(
+      { title: 'Converse Chuck Taylor All Star Lugged Pink Glitter Platform Little Kid 11' },
+      [{ title: 'Converse Chuck Taylor All Star Lugged Pink Glitter High Top Platform Youth 11', platformItemId: 'm56296994768' }],
+      'mercari',
+    ).kind,
+    'ambiguous',
+  );
+
+  // Real Hideaway Hollow non-match returns none
+  assert.equal(
+    matchExternalListing(
+      { title: 'Vintage Fisher Price Hideaway Hollow Trundle Bed, Wagon, Figure, Plate Setting' },
+      [{ title: 'Vintage 1996 Fisher-Price Hideaway Hollow Treehouse Playset Only. No figures', platformItemId: '198845463200' }],
+      'ebay',
+    ).kind,
+    'none',
+  );
+
+  // Two close active rivals are ambiguous
+  const rivals = matchExternalListing(
+    { title: 'Nike Hoodie Mens Black Fleece Pullover' },
+    [
+      { title: 'Nike Hoodie Mens Black Fleece Pullover Medium', platformItemId: 'm11111111111' },
+      { title: 'Nike Hoodie Mens Black Fleece Pullover Large', platformItemId: 'm22222222222' },
+    ],
+    'mercari',
+  );
+  assert.ok(rivals.kind === 'ambiguous' && rivals.candidates.length === 2);
 });

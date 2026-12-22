@@ -1,4 +1,4 @@
-import type { Listing, Platform, SoldItem } from './types.ts';
+import type { ActiveListingItem, Listing, Platform, SoldItem } from './types.ts';
 import { itemIdFromUrl, normalizeItemId, normalizeUrl } from './urls.ts';
 
 export type Match =
@@ -102,6 +102,85 @@ export function matchSoldItem(listings: Listing[], platform: Platform, item: Sol
     return { kind: 'ambiguous', candidates: open, reason: 'the titles are similar but not the same' };
   }
   return { kind: 'match', listing: best.listing, via: 'title' };
+}
+
+export type ExternalMatch =
+  | { kind: 'match'; candidate: ActiveListingItem; score: number }
+  | { kind: 'ambiguous'; candidates: ActiveListingItem[]; reason: string }
+  | { kind: 'none' };
+
+/** Variant, color, condition, part, and grouping words that may indicate a different listing when added/omitted. */
+const VARIANT_QUALIFIER_WORDS = new Set([
+  'xs', 's', 'm', 'l', 'xl', 'xxl', 'xxxl',
+  'small', 'medium', 'large', 'youth', 'toddler', 'kids', 'kid', 'mens', 'womens', 'mini', 'jumbo',
+  'black', 'white', 'red', 'blue', 'green', 'pink', 'purple', 'yellow', 'orange', 'brown',
+  'gray', 'grey', 'gold', 'silver', 'navy', 'tan', 'beige',
+  'parts', 'broken', 'damaged', 'missing', 'empty', 'only', 'replacement', 'replacements',
+  'no', 'without', 'incomplete', 'box', 'lid', 'case', 'manual',
+  'lot', 'bundle', 'set', 'pair', 'pack', 'single', 'left', 'right',
+  'new', 'nwt', 'sealed', 'used', 'read',
+]);
+
+function isTruncatedTitle(title: string): boolean {
+  return /(?:\.\.\.|…)\s*$/.test(title.trim());
+}
+
+function onlyAddsSafeWords(a: string, b: string): boolean {
+  const left = titleWords(a);
+  const right = titleWords(b);
+  if (Math.min(left.size, right.size) < MIN_TITLE_WORDS) return false;
+  if (left.size === right.size && left.isSubsetOf(right)) return true;
+  if (!left.isSubsetOf(right) && !right.isSubsetOf(left)) return false;
+  const extra = left.size > right.size ? left.difference(right) : right.difference(left);
+  return ![...extra].some((word) => /\d/.test(word) || VARIANT_QUALIFIER_WORDS.has(word));
+}
+
+/** Stable sorted-word fallback identity for untracked external sales (separate from persisted `saleKey`). */
+export function externalSaleKey(platform: Platform, item: SoldItem): string {
+  const id = soldItemId(platform, item) ?? normalizeUrl(platform, item.url);
+  return `${platform}:${id ?? `${[...titleWords(item.title)].sort().join(' ')}@${item.soldAt ?? ''}`}`;
+}
+
+/** Matches an untracked sold item from one marketplace against active listings on another marketplace. */
+export function matchExternalListing(
+  soldItem: SoldItem,
+  activeCandidates: readonly ActiveListingItem[],
+  targetPlatform?: Platform,
+): ExternalMatch {
+  const seen = new Set<string>();
+  const unique: ActiveListingItem[] = [];
+  for (const candidate of activeCandidates) {
+    const id = targetPlatform
+      ? itemIdFromUrl(targetPlatform, candidate.url) ?? normalizeItemId(targetPlatform, candidate.platformItemId)
+      : candidate.platformItemId;
+    const url = targetPlatform ? normalizeUrl(targetPlatform, candidate.url) : candidate.url;
+    const key = id ? `id:${id}` : url ? `url:${url}` : `t:${candidate.title.trim().toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(candidate);
+  }
+
+  const scored = unique
+    .map((candidate) => ({ candidate, score: titleSimilarity(candidate.title, soldItem.title) }))
+    .filter(({ score }) => score >= ASK_TITLE_SCORE)
+    .sort((a, b) => b.score - a.score);
+
+  const best = scored[0];
+  if (!best) return { kind: 'none' };
+  const rivals = scored.filter(({ score }) => best.score - score < CLEAR_LEAD).map(({ candidate }) => candidate);
+  if (rivals.length > 1) {
+    return { kind: 'ambiguous', candidates: rivals, reason: 'several active listings have similar titles' };
+  }
+  if (isTruncatedTitle(soldItem.title) || isTruncatedTitle(best.candidate.title)) {
+    return { kind: 'ambiguous', candidates: [best.candidate], reason: 'one of the titles is truncated' };
+  }
+  if (Math.min(titleWords(best.candidate.title).size, titleWords(soldItem.title).size) < MIN_TITLE_WORDS) {
+    return { kind: 'ambiguous', candidates: [best.candidate], reason: 'the title is too short to auto-delist safely' };
+  }
+  if (best.score < AUTO_TITLE_SCORE || !onlyAddsSafeWords(best.candidate.title, soldItem.title)) {
+    return { kind: 'ambiguous', candidates: [best.candidate], reason: 'the titles are similar but not the same' };
+  }
+  return { kind: 'match', candidate: best.candidate, score: best.score };
 }
 
 /** True when the sale clearly predates the listing (a day of slack for time zones). */

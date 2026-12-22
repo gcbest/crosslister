@@ -7,7 +7,8 @@ import { ConfigError, loadConfig, loadEnvFile, PROJECT_ROOT } from './config.ts'
 import { createDecisionPublishers } from './decision-publisher.ts';
 import { OpencodeDraftWriter } from './draft.ts';
 import { findEbaySoldCompViaBrowse } from './ebay-comp.ts';
-import { checkEbaySalesViaBrowse } from './ebay-sales.ts';
+import { checkEbaySalesViaBrowse, listEbayActiveListingsViaBrowse } from './ebay-sales.ts';
+import { checkMercariSalesViaBrowse, listMercariActiveListingsViaBrowse } from './mercari-sales.ts';
 import { GeminiDecisionsClient } from './gemini-decisions.ts';
 import { GmailImapWatcher, ImapError } from './gmail-imap.ts';
 import { OpencodeCli } from './opencode.ts';
@@ -125,6 +126,7 @@ async function main(): Promise<void> {
       saleCheckIntervalMinutes: config.saleCheckIntervalMinutes,
       saleCheckTimes: config.saleCheckTimes,
       dryRun: config.autoDelistDryRun,
+      watchUntrackedSales: config.watchUntrackedSales,
       dataDir: config.dataDir,
     },
     {
@@ -143,6 +145,11 @@ async function main(): Promise<void> {
         compFinder: (item, note) => findEbaySoldCompViaBrowse(item, note, { timeoutMs: config.compTimeoutMs, log }),
         salesCheckers: {
           ebay: () => checkEbaySalesViaBrowse({ timeoutMs: config.compTimeoutMs, log }),
+          mercari: () => checkMercariSalesViaBrowse({ timeoutMs: config.compTimeoutMs, log }),
+        },
+        activeListingCheckers: {
+          ebay: () => listEbayActiveListingsViaBrowse({ timeoutMs: config.compTimeoutMs, log }),
+          mercari: () => listMercariActiveListingsViaBrowse({ timeoutMs: config.compTimeoutMs, log }),
         },
         directPublishers,
         log,
@@ -218,8 +225,13 @@ async function main(): Promise<void> {
   const decisionsNote = config.geminiDecisions.enabled
     ? ` Direct publish: ${config.geminiDecisions.model} (key: ${config.geminiDecisions.apiKeySource}).`
     : '';
+  const untrackedNote = config.watchUntrackedSales
+    ? config.autoDelistDryRun
+      ? ' Untracked sales: dry run.'
+      : ' Untracked sales: auto-delist.'
+    : '';
   log(
-    `Platforms: ${config.platforms.join(', ')}. Publish mode: ${config.publishMode}. Sale checks: ${checks}.${decisionsNote}${gmailNote}${config.autoDelistDryRun ? ' Automatic delisting is a dry run.' : ''}`,
+    `Platforms: ${config.platforms.join(', ')}. Publish mode: ${config.publishMode}. Sale checks: ${checks}.${decisionsNote}${gmailNote}${config.autoDelistDryRun ? ' Automatic delisting is a dry run.' : ''}${untrackedNote}`,
   );
 }
 

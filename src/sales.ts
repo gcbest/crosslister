@@ -1,5 +1,6 @@
+import { randomBytes } from 'node:crypto';
 import { formatPrice, listingTitle } from './messages.ts';
-import { matchSoldItem, saleKey } from './matching.ts';
+import { externalSaleKey, matchExternalListing, matchSoldItem, saleKey } from './matching.ts';
 import {
   ALL_PLATFORMS,
   DEFAULT_PLATFORMS,
@@ -11,7 +12,19 @@ import {
 import type { JobQueue } from './queue.ts';
 import type { ListingStore } from './store.ts';
 import { priceForPlatform } from './types.ts';
-import type { BrowserAgent, DelistResult, Listing, Logger, Platform, Poster, SalesResult, SoldItem } from './types.ts';
+import type {
+  ActiveListingItem,
+  ActiveListingsResult,
+  BrowserAgent,
+  DelistResult,
+  Listing,
+  Logger,
+  Platform,
+  Poster,
+  SalesResult,
+  SoldItem,
+} from './types.ts';
+import { normalizeItemId } from './urls.ts';
 
 export interface SalesDeps {
   store: ListingStore;
@@ -23,6 +36,8 @@ export interface SalesDeps {
   platforms?: readonly Platform[];
   /** Holds back automatic delisting. What the user asks for in a thread is always done. */
   dryRun: boolean;
+  /** Also check configured marketplaces for sales of items created outside Crosslister. */
+  watchUntrackedSales?: boolean;
 }
 
 /** Automatic retries of a delist that failed. Anything needing a human waits for the human. */
@@ -103,7 +118,10 @@ export class SalesMonitor {
     const listings = this.#deps.store.all();
     const ordered = this.#orderedPlatforms();
     const candidates = only ? ordered.filter((platform) => only.includes(platform)) : ordered;
-    return candidates.filter((platform) => listings.some((listing) => listing.platforms[platform]?.status === 'published'));
+    return candidates.filter((platform) => {
+      if (listings.some((listing) => listing.platforms[platform]?.status === 'published')) return true;
+      return Boolean(this.#deps.watchUntrackedSales) && this.#platforms.includes(platform) && otherPlatforms(platform, this.#platforms).length > 0;
+    });
   }
 
   async #check(manual = false, only?: readonly Platform[]): Promise<{ lines: string[] }> {
@@ -130,56 +148,254 @@ export class SalesMonitor {
       }
       await store.clearAlert(alertKey);
       let matched = 0;
+      const unmatched: SoldItem[] = [];
       for (const item of result.items) {
-        if (await this.#processSoldItem(platform, item)) matched += 1;
+        const outcome = await this.#processSoldItem(platform, item);
+        if (outcome === 'matched') matched += 1;
+        else if (outcome === 'none') unmatched.push(item);
       }
-      lines.push(`${name}: ${result.items.length} recent sale(s), ${matched} new for tracked listings.`);
+      let externalNote = '';
+      if (this.#deps.watchUntrackedSales) {
+        const seededBefore = Boolean(store.externalSalesState(platform));
+        const externalMatched = await this.#processUntrackedSales(platform, result.items, unmatched);
+        matched += externalMatched;
+        if (!seededBefore) externalNote = ` (baselined ${result.items.length} existing sale(s))`;
+      }
+      lines.push(`${name}: ${result.items.length} recent sale(s), ${matched} new for tracked listings.${externalNote}`);
     }
     return { lines };
   }
 
-  async #processSoldItem(platform: Platform, item: SoldItem): Promise<boolean> {
+  async #processSoldItem(platform: Platform, item: SoldItem): Promise<'matched' | 'handled' | 'none'> {
     const { store, dryRun } = this.#deps;
     const match = matchSoldItem(store.all(), platform, item);
     const key = saleKey(platform, item);
     const name = PLATFORM_NAMES[platform];
 
-    if (match.kind === 'none') return false;
+    if (match.kind === 'none') return 'none';
     if (match.kind === 'known') {
       // An exact match on a platform we delisted after selling elsewhere would be a double sale.
       const { listing, via } = match;
       if (via !== 'title' && listing.soldOn && listing.soldOn !== platform && listing.platforms[platform]?.status === 'delisted') {
         await this.#doubleSale(listing, platform);
       }
-      return false;
+      return 'handled';
     }
     if (match.kind === 'ambiguous') {
       await this.#askAboutSale(platform, item, key, match.candidates, match.reason);
-      return false;
+      return 'handled';
     }
     const { listing, via } = match;
     if (listing.soldOn && listing.soldOn !== platform) {
       if (via === 'title') {
         await this.#askAboutSale(platform, item, key, [listing], `it was already sold on ${PLATFORM_NAMES[listing.soldOn]}`);
-        return false;
+        return 'handled';
       }
       const updated = await store.update(listing.id, (current) => markPlatformSold(current, platform));
       await this.#doubleSale(updated, platform);
-      return true;
+      return 'matched';
     }
     if (dryRun) {
       // Counted as new only the first time, like a real sale would be.
       const targets = otherPlatforms(platform, listingPlatforms(listing, this.#platforms));
-      return this.#alert(
+      const posted = await this.#alert(
         `dryrun:${key}`,
         `Dry run: "${listingTitle(listing)}" sold on ${name} (matched by ${via}). ${this.#wouldDelist(listing, targets)}`,
         listing.id,
       );
+      return posted ? 'matched' : 'handled';
     }
     await this.#markSold(listing.id, platform, item, key);
     await this.#say(`"${listingTitle(listing)}" sold on ${name}!`, listing.id);
     await this.#afterSale(listing.id, platform);
-    return true;
+    return 'matched';
+  }
+
+  async #processUntrackedSales(
+    platform: Platform,
+    allSoldItems: readonly SoldItem[],
+    unmatchedItems: readonly SoldItem[],
+  ): Promise<number> {
+    const { store, queue, browser, log, dryRun } = this.#deps;
+    const otherTargets = otherPlatforms(platform, this.#platforms);
+    if (otherTargets.length === 0) return 0;
+
+    const extState = store.externalSalesState(platform);
+    if (!extState) {
+      const baselineKeys = allSoldItems.map((item) => externalSaleKey(platform, item));
+      await store.seedExternalSales(platform, baselineKeys);
+      log(`untracked sales baseline seeded for ${platform}: ${baselineKeys.length} existing sale(s)`);
+      return 0;
+    }
+
+    const seen = new Set(extState.seenKeys);
+    const fresh = unmatchedItems.filter((item) => !seen.has(externalSaleKey(platform, item)));
+    if (fresh.length === 0) return 0;
+
+    const targetResults = new Map<Platform, ActiveListingsResult>();
+    for (const target of otherTargets) {
+      let activeRes: ActiveListingsResult;
+      try {
+        activeRes = await queue.run(() => browser.listActiveListings(target));
+      } catch (error) {
+        activeRes = { status: 'error', items: [], detail: error instanceof Error ? error.message : String(error) };
+      }
+      log(`active listings ${target}: ${activeRes.status}, ${activeRes.items.length} item(s)`);
+      targetResults.set(target, activeRes);
+      const alertKey = `active-check:${target}`;
+      if (activeRes.status !== 'ok') {
+        const advice = activeRes.status === 'needs_human' ? 'needs you in Chrome (the tab is still open)' : 'failed';
+        await this.#alert(
+          alertKey,
+          `${PLATFORM_NAMES[target]} active listings check ${advice}: ${activeRes.detail ?? 'no reason given'}\nUntracked sales cannot be checked against ${PLATFORM_NAMES[target]} until this works again.`,
+        );
+      } else {
+        await store.clearAlert(alertKey);
+      }
+    }
+
+    let sourceActiveResult: ActiveListingsResult | undefined;
+    const newlySeenKeys: string[] = [];
+    let matchedCount = 0;
+
+    for (const item of fresh) {
+      const key = externalSaleKey(platform, item);
+      let complete = otherTargets.every((target) => targetResults.get(target)?.status === 'ok');
+      let heldByDryRun = false;
+      const autoMatches: { target: Platform; candidate: ActiveListingItem }[] = [];
+
+      for (const target of otherTargets) {
+        const activeRes = targetResults.get(target);
+        if (!activeRes || activeRes.status !== 'ok') continue;
+
+        const extMatch = matchExternalListing(item, activeRes.items, target);
+        if (extMatch.kind === 'none') continue;
+        if (extMatch.kind === 'ambiguous') {
+          const list = extMatch.candidates
+            .map((candidate) => `- "${candidate.title}"${candidate.url ? ` (${candidate.url})` : ''}`)
+            .join('\n');
+          await this.#alert(
+            `ext-ambiguous:${key}:${target}`,
+            `Untracked sale "${item.title}" sold on ${PLATFORM_NAMES[platform]}. I did not auto-delist on ${PLATFORM_NAMES[target]} because ${extMatch.reason}:\n${list}`,
+          );
+          continue;
+        }
+
+        if (platform === 'ebay') {
+          const soldId = normalizeItemId('ebay', item.platformItemId);
+          if (soldId) {
+            if (!sourceActiveResult) {
+              try {
+                sourceActiveResult = await queue.run(() => browser.listActiveListings('ebay'));
+              } catch (error) {
+                sourceActiveResult = { status: 'error', items: [], detail: error instanceof Error ? error.message : String(error) };
+              }
+              log(`active listings ebay: ${sourceActiveResult.status}, ${sourceActiveResult.items.length} item(s)`);
+            }
+            if (sourceActiveResult.status !== 'ok') {
+              const advice = sourceActiveResult.status === 'needs_human' ? 'needs you in Chrome (the tab is still open)' : 'failed';
+              await this.#alert(
+                'active-check:ebay',
+                `eBay active listings check ${advice}: ${sourceActiveResult.detail ?? 'no reason given'}\nUntracked eBay sales are paused until eBay active stock can be verified.`,
+              );
+              complete = false;
+              continue;
+            }
+            await store.clearAlert('active-check:ebay');
+            if (sourceActiveResult.items.some((active) => normalizeItemId('ebay', active.platformItemId) === soldId)) {
+              await this.#alert(
+                `ext-ambiguous:${key}:${target}`,
+                `"${item.title}" sold on eBay, but item ${soldId} still appears active on eBay (possible multi-quantity stock), so "${extMatch.candidate.title}" on ${PLATFORM_NAMES[target]} was NOT delisted.`,
+              );
+              continue;
+            }
+          }
+        }
+
+        if (dryRun) {
+          heldByDryRun = true;
+          const posted = await this.#alert(
+            `ext-dryrun:${key}:${target}`,
+            `Dry run: untracked sale "${item.title}" sold on ${PLATFORM_NAMES[platform]}. Would delist "${extMatch.candidate.title}" on ${PLATFORM_NAMES[target]}${extMatch.candidate.url ? ` (${extMatch.candidate.url})` : ''}.`,
+          );
+          if (posted) matchedCount += 1;
+          continue;
+        }
+
+        autoMatches.push({ target, candidate: extMatch.candidate });
+      }
+
+      if (autoMatches.length > 0) {
+        const now = new Date().toISOString();
+        const id = `${now.slice(0, 10)}-${randomBytes(4).toString('hex')}`;
+        const soldParsed = Date.parse(item.soldAt ?? '');
+        const soldAt = new Date(Number.isFinite(soldParsed) ? soldParsed : Date.now()).toISOString();
+        const primary = autoMatches[0]!.candidate;
+        const price = primary.price && primary.price > 0 ? primary.price : 1;
+        const platformPrices: Partial<Record<Platform, number>> = {};
+        for (const match of autoMatches) {
+          if (match.candidate.price && match.candidate.price > 0 && match.candidate.price !== price) {
+            platformPrices[match.target] = match.candidate.price;
+          }
+        }
+        const platforms: Partial<Record<Platform, Listing['platforms'][Platform]>> = {
+          [platform]: {
+            status: 'sold',
+            attempts: 1,
+            ...(item.url ? { url: item.url } : {}),
+            ...(item.platformItemId ? { platformItemId: item.platformItemId } : {}),
+            updatedAt: now,
+          },
+        };
+        for (const { target, candidate } of autoMatches) {
+          platforms[target] = {
+            status: 'published',
+            attempts: 1,
+            ...(candidate.url ? { url: candidate.url } : {}),
+            ...(candidate.platformItemId ? { platformItemId: candidate.platformItemId } : {}),
+            delist: { status: 'pending', attempts: 0 },
+            updatedAt: now,
+          };
+        }
+        const record: Listing = {
+          id,
+          note: `Auto-delisted from untracked ${PLATFORM_NAMES[platform]} sale`,
+          photos: [],
+          draft: {
+            title: primary.title,
+            description: '',
+            price,
+            ...(Object.keys(platformPrices).length > 0 ? { platformPrices } : {}),
+            condition: 'Good',
+            categoryHint: 'External listing',
+            shippingTier: 'medium',
+          },
+          status: 'sold',
+          mode: 'live',
+          platforms,
+          soldOn: platform,
+          soldAt,
+          delistedFrom: [],
+          saleKeys: [key],
+          createdAt: now,
+          updatedAt: now,
+        };
+        const inserted = await store.insertUnless(record, (known) => known.saleKeys.includes(key));
+        if (inserted.inserted) {
+          matchedCount += 1;
+          const targetList = formatPlatformList(autoMatches.map((m) => m.target));
+          await this.#say(`"${item.title}" sold on ${PLATFORM_NAMES[platform]} (untracked listing) — delisting on ${targetList}!`, record.id);
+          await this.delistOwed(record.id);
+        }
+      }
+
+      if (complete && !heldByDryRun) newlySeenKeys.push(key);
+    }
+
+    if (newlySeenKeys.length > 0) {
+      await store.recordExternalSalesSeen(platform, newlySeenKeys);
+    }
+    return matchedCount;
   }
 
   // ---- Manual commands -------------------------------------------------------------------------

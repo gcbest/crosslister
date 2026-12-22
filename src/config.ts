@@ -53,6 +53,8 @@ export interface Config {
   /** Optional local wall-clock HH:MM times to run daily sale checks (overrides interval when non-empty). */
   saleCheckTimes: string[];
   autoDelistDryRun: boolean;
+  /** Also watch enabled marketplaces for sales of listings created outside Crosslister. */
+  watchUntrackedSales: boolean;
   opencodeBin: string;
   /** Ordered draft models to try (first succeeds, or escalates to the next on failure). */
   draftModels: string[];
@@ -202,6 +204,7 @@ export function loadConfig(env: Env = process.env): Config {
     saleCheckIntervalMinutes: number('SALE_CHECK_INTERVAL_MINUTES', 20, 0, 1440),
     saleCheckTimes,
     autoDelistDryRun: choice('AUTO_DELIST_DRY_RUN', ['true', 'false'], 'false') === 'true',
+    watchUntrackedSales: choice('WATCH_UNTRACKED_SALES', ['true', 'false'], 'false') === 'true',
     opencodeBin: get('OPENCODE_BIN') || defaultOpencodeBin(),
     draftModels,
     draftModel: draftModels[0],

@@ -433,3 +433,216 @@ test('a dry-run "would delist" note is said once per listing and site', async (t
   assert.deepEqual(posts, ['Dry run: Would delist it on Mercari.']);
   assert.deepEqual(delists(h), []);
 });
+
+test('untracked sales baseline existing orders first, then auto-delist new high-confidence eBay sales', async (t) => {
+  const h = await harness(t, { watchUntrackedSales: true });
+  h.browser.onSales = (on) =>
+    on === 'ebay'
+      ? { status: 'ok', items: [{ title: 'Old External Toy Lot Complete', platformItemId: '198000000001', soldAt: '2026-12-20' }] }
+      : { status: 'ok', items: [] };
+  h.browser.onActiveListings = (on) =>
+    on === 'mercari'
+      ? {
+          status: 'ok',
+          items: [
+            {
+              title: 'Little Tikes Plastic White Kid Baseball T-Ball Balls Replacement LOT 6',
+              url: 'https://www.mercari.com/us/item/m99999999999/',
+              platformItemId: 'm99999999999',
+              price: 22,
+            },
+          ],
+        }
+      : { status: 'ok', items: [] };
+
+  // First run baselines without checking active listings or delisting
+  await h.app.tick();
+  assert.deepEqual(h.browser.calls, ['sales ebay', 'sales mercari']);
+  assert.equal(h.store.all().length, 0);
+  assert.deepEqual(h.store.externalSalesState('ebay')?.seenKeys, ['ebay:198000000001']);
+
+  // Second run detects a brand-new untracked eBay sale, verifies not still active on eBay, inserts record, and delists Mercari
+  h.browser.calls = [];
+  h.browser.onSales = (on) =>
+    on === 'ebay'
+      ? {
+          status: 'ok',
+          items: [
+            { title: 'Little Tikes Plastic White Kid Baseball T-Ball Balls Replacement LOT 6', platformItemId: '198712791371', soldAt: '2026-12-21' },
+            { title: 'Old External Toy Lot Complete', platformItemId: '198000000001', soldAt: '2026-12-20' },
+          ],
+        }
+      : { status: 'ok', items: [] };
+  await h.app.tick();
+  assert.ok(h.browser.calls.includes('active mercari'));
+  assert.ok(h.browser.calls.includes('active ebay'));
+  const created = h.store.all();
+  assert.equal(created.length, 1);
+  assert.equal(created[0]!.status, 'sold');
+  assert.equal(created[0]!.soldOn, 'ebay');
+  assert.equal(created[0]!.platforms.mercari?.status, 'delisted');
+  assert.deepEqual(created[0]!.saleKeys, ['ebay:198712791371']);
+  assert.equal(delists(h).length, 1);
+  assert.equal(h.posts.said(/untracked listing.*delisting on Mercari/i), 1);
+
+  // Subsequent poll does not re-check active listings or delist again
+  h.browser.calls = [];
+  await h.app.tick();
+  assert.deepEqual(h.browser.calls, ['sales ebay', 'sales mercari']);
+});
+
+test('untracked Mercari sale triggers even with zero tracked live listings and auto-delists eBay', async (t) => {
+  const h = await harness(t, { watchUntrackedSales: true });
+  await h.store.seedExternalSales('mercari', []);
+  h.browser.onSales = (on) =>
+    on === 'mercari'
+      ? { status: 'ok', items: [{ title: 'Lambs & Ivy 2016 Giraffe Plush Brown Spots Floppy Baby Zoo Safari 17"', platformItemId: 'm75447415923', soldAt: '2026-12-22' }] }
+      : { status: 'ok', items: [] };
+  h.browser.onActiveListings = (on) =>
+    on === 'ebay'
+      ? {
+          status: 'ok',
+          items: [
+            {
+              title: 'Lambs & Ivy 2016 Giraffe Plush Brown Spots Floppy Baby Zoo Safari 17"',
+              url: 'https://www.ebay.com/itm/198884047621',
+              platformItemId: '198884047621',
+              price: 15,
+            },
+          ],
+        }
+      : { status: 'ok', items: [] };
+
+  h.app.handleSaleEmail({ platform: 'mercari', subject: "You've made a sale: Lambs & Ivy 2016 Giraffe Plush" });
+  await h.app.idle();
+  assert.deepEqual(h.browser.calls.slice(0, 2), ['sales mercari', 'active ebay']);
+  assert.equal(delists(h).length, 1);
+  assert.equal(h.store.all()[0]!.platforms.ebay?.status, 'delisted');
+});
+
+test('untracked ambiguous match alerts once without delisting; no-match marks seen silently', async (t) => {
+  const h = await harness(t, { watchUntrackedSales: true });
+  await h.store.seedExternalSales('ebay', []);
+  await h.store.seedExternalSales('mercari', []);
+  h.browser.onSales = (on) =>
+    on === 'ebay'
+      ? {
+          status: 'ok',
+          items: [
+            { title: 'Converse Chuck Taylor All Star Lugged Pink Glitter Platform Little Kid 11', platformItemId: '198803236744', soldAt: '2026-12-22' },
+            { title: 'Completely Unrelated Single Platform Item', platformItemId: '198999999999', soldAt: '2026-12-22' },
+          ],
+        }
+      : { status: 'ok', items: [] };
+  h.browser.onActiveListings = () => ({
+    status: 'ok',
+    items: [
+      {
+        title: 'Converse Chuck Taylor All Star Lugged Pink Glitter High Top Platform Youth 11',
+        url: 'https://www.mercari.com/us/item/m56296994768/',
+        platformItemId: 'm56296994768',
+      },
+    ],
+  });
+
+  await h.app.tick();
+  assert.deepEqual(delists(h), []);
+  assert.equal(h.store.all().length, 0);
+  assert.equal(h.posts.said(/did not auto-delist on Mercari/i), 1);
+
+  // Repeat poll does not duplicate the alert or re-check active listings
+  h.browser.calls = [];
+  await h.app.tick();
+  assert.deepEqual(h.browser.calls, ['sales ebay', 'sales mercari']);
+  assert.equal(h.posts.said(/did not auto-delist on Mercari/i), 1);
+});
+
+test('eBay multi-quantity guard skips auto-delist when sold item ID is still active on eBay', async (t) => {
+  const h = await harness(t, { watchUntrackedSales: true });
+  await h.store.seedExternalSales('ebay', []);
+  await h.store.seedExternalSales('mercari', []);
+  h.browser.onSales = (on) =>
+    on === 'ebay'
+      ? { status: 'ok', items: [{ title: 'Brand New Collectible Widget Multi Qty Box', platformItemId: '198123456789', soldAt: '2026-12-22' }] }
+      : { status: 'ok', items: [] };
+  h.browser.onActiveListings = (on) => ({
+    status: 'ok',
+    items: [
+      on === 'mercari'
+        ? { title: 'Brand New Collectible Widget Multi Qty Box', platformItemId: 'm12345678901', url: 'https://www.mercari.com/us/item/m12345678901/' }
+        : { title: 'Brand New Collectible Widget Multi Qty Box', platformItemId: '198123456789', quantity: 2 },
+    ],
+  });
+
+  await h.app.tick();
+  assert.deepEqual(delists(h), []);
+  assert.equal(h.store.all().length, 0);
+  assert.equal(h.posts.said(/still appears active on eBay/i), 1);
+});
+
+test('transient active-listings failure does not mark sale seen and retries when recovered', async (t) => {
+  const h = await harness(t, { watchUntrackedSales: true });
+  await h.store.seedExternalSales('ebay', []);
+  await h.store.seedExternalSales('mercari', []);
+  h.browser.onSales = (on) =>
+    on === 'ebay'
+      ? { status: 'ok', items: [{ title: 'Vintage Brass Desk Lamp Heavy Base', platformItemId: '198555555555', soldAt: '2026-12-22' }] }
+      : { status: 'ok', items: [] };
+  h.browser.onActiveListings = () => ({ status: 'error', items: [], detail: 'timeout' });
+
+  await h.app.tick();
+  assert.deepEqual(h.store.externalSalesState('ebay')?.seenKeys, []);
+  assert.equal(h.posts.said(/active listings check failed/i), 1);
+
+  h.browser.onActiveListings = (on) =>
+    on === 'mercari'
+      ? { status: 'ok', items: [{ title: 'Vintage Brass Desk Lamp Heavy Base', platformItemId: 'm55555555555', url: 'https://www.mercari.com/us/item/m55555555555/' }] }
+      : { status: 'ok', items: [] };
+  await h.app.tick();
+  assert.equal(delists(h).length, 1);
+  assert.ok(h.store.externalSalesState('ebay')?.seenKeys.includes('ebay:198555555555'));
+});
+
+test('untracked dry run posts once without delisting or marking seen, then acts once dry run is turned off', async (t) => {
+  const dry = await harness(t, { watchUntrackedSales: true, dryRun: true });
+  await dry.store.seedExternalSales('ebay', []);
+  await dry.store.seedExternalSales('mercari', []);
+  dry.browser.onSales = (on) =>
+    on === 'ebay'
+      ? { status: 'ok', items: [{ title: 'Vintage Brass Desk Lamp Heavy Base', platformItemId: '198666666666', soldAt: '2026-12-22' }] }
+      : { status: 'ok', items: [] };
+  dry.browser.onActiveListings = (on) =>
+    on === 'mercari'
+      ? { status: 'ok', items: [{ title: 'Vintage Brass Desk Lamp Heavy Base', platformItemId: 'm66666666666', url: 'https://www.mercari.com/us/item/m66666666666/' }] }
+      : { status: 'ok', items: [] };
+
+  await dry.app.tick();
+  await dry.app.tick();
+  assert.deepEqual(delists(dry), []);
+  assert.equal(dry.store.all().length, 0);
+  assert.deepEqual(dry.store.externalSalesState('ebay')?.seenKeys, []);
+  assert.equal(dry.posts.said(/Dry run: untracked sale/i), 1);
+});
+
+test('external delist needs_human persists on the created record and finishes on retry', async (t) => {
+  const h = await harness(t, { watchUntrackedSales: true });
+  await h.store.seedExternalSales('ebay', []);
+  await h.store.seedExternalSales('mercari', []);
+  h.browser.onSales = (on) =>
+    on === 'ebay'
+      ? { status: 'ok', items: [{ title: 'Vintage Brass Desk Lamp Heavy Base', platformItemId: '198777777777', soldAt: '2026-12-22' }] }
+      : { status: 'ok', items: [] };
+  h.browser.onActiveListings = (on) =>
+    on === 'mercari'
+      ? { status: 'ok', items: [{ title: 'Vintage Brass Desk Lamp Heavy Base', platformItemId: 'm77777777777', url: 'https://www.mercari.com/us/item/m77777777777/' }] }
+      : { status: 'ok', items: [] };
+  h.browser.onDelist = () => ({ status: 'needs_human', detail: '2FA required' });
+
+  await h.app.tick();
+  const id = h.store.all()[0]!.id;
+  assert.equal(h.listing(id).platforms.mercari?.delist?.status, 'needs_human');
+  h.browser.onDelist = () => ({ status: 'delisted' });
+  await h.command('retry', id);
+  assert.equal(h.listing(id).platforms.mercari?.status, 'delisted');
+  assert.equal(h.listing(id).platforms.mercari?.delist, undefined);
+});

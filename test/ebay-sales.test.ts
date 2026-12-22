@@ -4,8 +4,12 @@ import vm from 'node:vm';
 import type { BrowseCommandResult, BrowseCommandRunner } from '../src/ebay-comp.ts';
 import {
   checkEbaySalesViaBrowse,
+  EBAY_ACTIVE_LISTINGS_URL,
   EBAY_ALL_ORDERS_URL,
+  EXTRACT_EBAY_ACTIVE_EXPRESSION,
   EXTRACT_EBAY_ORDERS_EXPRESSION,
+  listEbayActiveListingsViaBrowse,
+  normalizeEbayActiveRows,
   normalizeEbayOrderRows,
   parseEbayOrderDate,
 } from '../src/ebay-sales.ts';
@@ -297,4 +301,161 @@ test('checkEbaySalesViaBrowse reads All Orders directly, closes tab, and leaves 
   };
   const empty = await checkEbaySalesViaBrowse({ bin: '/usr/local/bin/browse', run: emptyRun });
   assert.deepEqual(empty, { status: 'ok', items: [] });
+});
+
+test('normalizeEbayActiveRows extracts price, qty, canonical URL, and deduplicates by itemId', () => {
+  const items = normalizeEbayActiveRows([
+    {
+      itemId: '198829600011',
+      href: 'https://www.ebay.com/itm/198829600011?trk=abc',
+      title: 'Mixed Bundle Of 12 Fisher Price Blocks',
+      priceText: '$16.00 Buy It Now or Best Offer',
+      qtyText: '1',
+    },
+    {
+      itemId: '198829600011',
+      href: 'https://www.ebay.com/itm/198829600011',
+      title: 'Duplicate Notification Row',
+      priceText: '$16.00',
+      qtyText: '1',
+    },
+  ]);
+  assert.deepEqual(items, [
+    {
+      title: 'Mixed Bundle Of 12 Fisher Price Blocks',
+      url: 'https://www.ebay.com/itm/198829600011',
+      platformItemId: '198829600011',
+      price: 16,
+      quantity: 1,
+    },
+  ]);
+});
+
+test('EXTRACT_EBAY_ACTIVE_EXPRESSION scopes strictly to grid-table rows and skips note rows and header notifications', () => {
+  const gridRow = {
+    getAttribute: (name: string) => (name === 'data-id' ? '198829600011' : null),
+    querySelector: (selector: string) => {
+      if (selector === 'td.shui-dt-column__title a[href*="/itm/"]') {
+        return { innerText: 'Mixed Bundle Of 12 Fisher Price Blocks', href: 'https://www.ebay.com/itm/198829600011', getAttribute: () => null };
+      }
+      if (selector === 'td.shui-dt-column__price') return { innerText: '$16.00 Buy It Now' };
+      if (selector === 'td.shui-dt-column__availableQuantity') return { innerText: '2' };
+      return null;
+    },
+  };
+  const noteRow = {
+    getAttribute: (name: string) => (name === 'data-id' ? '198829600011_myNote' : null),
+    querySelector: () => null,
+  };
+  const gridTable = {
+    querySelectorAll: (selector: string) => (selector === 'tr.grid-row' ? [gridRow, noteRow] : []),
+  };
+  const result = JSON.parse(
+    JSON.stringify(
+      vm.runInNewContext(EXTRACT_EBAY_ACTIVE_EXPRESSION, {
+        location: { href: EBAY_ACTIVE_LISTINGS_URL },
+        document: {
+          title: 'Active listings',
+          body: { innerText: 'Manage active listings(1)' },
+          querySelector: (selector: string) => {
+            if (selector === 'table[id*="@grid-table"]') return gridTable;
+            if (selector === '.results-count') return { innerText: '(1)' };
+            return null;
+          },
+          querySelectorAll: () => {
+            throw new Error('Must not query global links outside grid table');
+          },
+        },
+      }),
+    ),
+  ) as { hasGridTable: boolean; hasEmptyState: boolean; rows: Array<{ itemId: string; title: string; priceText: string; qtyText: string }> };
+
+  assert.equal(result.hasGridTable, true);
+  assert.equal(result.hasEmptyState, false);
+  assert.deepEqual(result.rows, [
+    {
+      itemId: '198829600011',
+      title: 'Mixed Bundle Of 12 Fisher Price Blocks',
+      href: 'https://www.ebay.com/itm/198829600011',
+      priceText: '$16.00 Buy It Now',
+      qtyText: '2',
+    },
+  ]);
+});
+
+test('listEbayActiveListingsViaBrowse paginates, closes tab, and handles empty state and security gate', async () => {
+  const navUrls: string[] = [];
+  let closed = false;
+  const run: BrowseCommandRunner = async (_bin, args) => {
+    const payload = JSON.parse(args[2]!) as { url?: string; action?: string };
+    if (args[0] === 'navigate') {
+      navUrls.push(payload.url!);
+      return { code: 0, stdout: JSON.stringify({ tab: 801 }), stderr: '' };
+    }
+    if (args[0] === 'eval') {
+      const pageNum = navUrls.length;
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          value: {
+            url: navUrls.at(-1),
+            title: 'Active listings',
+            hasGridTable: true,
+            hasEmptyState: false,
+            nextHref: pageNum === 1 ? 'https://www.ebay.com/sh/lst/active?offset=200&limit=200&sort=timeRemaining' : '',
+            rows: [
+              {
+                itemId: `19800000000${pageNum}`,
+                href: `https://www.ebay.com/itm/19800000000${pageNum}`,
+                title: `Active eBay Item ${pageNum}`,
+                priceText: `$${20 + pageNum}.00`,
+                qtyText: '1',
+              },
+            ],
+          },
+        }),
+        stderr: '',
+      };
+    }
+    if (args[0] === 'tabs' && payload.action === 'close') {
+      closed = true;
+      return { code: 0, stdout: '{}', stderr: '' };
+    }
+    throw new Error(`Unexpected ${args[0]}`);
+  };
+  const res = await listEbayActiveListingsViaBrowse({ bin: '/usr/local/bin/browse', run });
+  assert.equal(res.status, 'ok');
+  assert.equal(closed, true);
+  assert.equal(res.items.length, 2);
+  assert.equal(navUrls.length, 2);
+
+  // Empty state
+  const emptyRun: BrowseCommandRunner = async (_bin, args) => {
+    if (args[0] === 'navigate') return { code: 0, stdout: JSON.stringify({ tab: 802 }), stderr: '' };
+    if (args[0] === 'eval') {
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          value: { url: EBAY_ACTIVE_LISTINGS_URL, title: 'Active listings', hasGridTable: true, hasEmptyState: true, nextHref: '', rows: [] },
+        }),
+        stderr: '',
+      };
+    }
+    return { code: 0, stdout: '{}', stderr: '' };
+  };
+  assert.deepEqual(await listEbayActiveListingsViaBrowse({ bin: '/usr/local/bin/browse', run: emptyRun }), { status: 'ok', items: [] });
+
+  // Security gate leaves tab open
+  const gateCalls: string[] = [];
+  const gateRun: BrowseCommandRunner = async (_bin, args) => {
+    gateCalls.push(args[0]!);
+    if (args[0] === 'navigate') return { code: 0, stdout: JSON.stringify({ tab: 803 }), stderr: '' };
+    return {
+      code: 0,
+      stdout: JSON.stringify({ value: { url: 'https://www.ebay.com/signin', title: 'Sign in | eBay', bodySnippet: 'Sign in', rows: [] } }),
+      stderr: '',
+    };
+  };
+  assert.equal((await listEbayActiveListingsViaBrowse({ bin: '/usr/local/bin/browse', run: gateRun })).status, 'needs_human');
+  assert.deepEqual(gateCalls, ['navigate', 'eval']);
 });

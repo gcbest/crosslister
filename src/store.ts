@@ -1,12 +1,35 @@
 import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { JobQueue } from './queue.ts';
-import type { Listing } from './types.ts';
+import type { Listing, Platform } from './types.ts';
 
 export interface GmailCursor {
   mailbox: string;
   uidValidity: number;
   lastUid: number;
+}
+
+export interface ExternalSalesState {
+  seededAt: string;
+  seenKeys: string[];
+}
+
+const MAX_EXTERNAL_SEEN_KEYS = 500;
+
+function dedupeCap(keys: readonly string[], existing: readonly string[] = []): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const key of existing) {
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
+  }
+  for (const key of keys) {
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
+  }
+  return out.length > MAX_EXTERNAL_SEEN_KEYS ? out.slice(out.length - MAX_EXTERNAL_SEEN_KEYS) : out;
 }
 
 interface StoreData {
@@ -16,6 +39,8 @@ interface StoreData {
   alerts: Record<string, string>;
   /** Newest Gmail IMAP UID seen in the watched mailbox. */
   gmail?: GmailCursor;
+  /** Per-platform baseline and seen keys for untracked (externally created) sales. */
+  externalSales?: Partial<Record<Platform, ExternalSalesState>>;
 }
 
 /** One JSON file. Writes are serialized and land through temp file + rename. */
@@ -77,6 +102,35 @@ export class ListingStore {
       } else {
         data.gmail = { ...cursor };
       }
+    });
+  }
+
+  externalSalesState(platform: Platform): ExternalSalesState | undefined {
+    const state = this.#data.externalSales?.[platform];
+    return state ? structuredClone(state) : undefined;
+  }
+
+  async seedExternalSales(
+    platform: Platform,
+    keys: readonly string[],
+    seededAt = new Date().toISOString(),
+  ): Promise<void> {
+    await this.#write((data) => {
+      data.externalSales ??= {};
+      data.externalSales[platform] = { seededAt, seenKeys: dedupeCap(keys) };
+    });
+  }
+
+  async recordExternalSalesSeen(platform: Platform, keys: readonly string[]): Promise<void> {
+    if (keys.length === 0) return;
+    await this.#write((data) => {
+      data.externalSales ??= {};
+      const current = data.externalSales[platform];
+      const seededAt = current?.seededAt ?? new Date().toISOString();
+      data.externalSales[platform] = {
+        seededAt,
+        seenKeys: dedupeCap(keys, current?.seenKeys ?? []),
+      };
     });
   }
 

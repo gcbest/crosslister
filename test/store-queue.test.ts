@@ -122,3 +122,29 @@ test('delete removes a listing and its per-listing alerts across reload', async 
   await reloaded.load();
   assert.deepEqual(reloaded.all().map((l) => l.id), ['two']);
 });
+
+test('externalSalesState seeds, deduplicates, caps at 500, survives reload, and is unaffected by delete', async (t) => {
+  const file = path.join(tempDir(t), 'l.json');
+  const store = new ListingStore(file);
+  assert.equal(store.externalSalesState('ebay'), undefined);
+
+  await store.seedExternalSales('ebay', ['ebay:1', 'ebay:2', 'ebay:1'], '2026-12-22T00:00:00.000Z');
+  assert.deepEqual(store.externalSalesState('ebay'), {
+    seededAt: '2026-12-22T00:00:00.000Z',
+    seenKeys: ['ebay:1', 'ebay:2'],
+  });
+
+  const many = Array.from({ length: 520 }, (_, i) => `ebay:${i + 10}`);
+  await store.recordExternalSalesSeen('ebay', [...many, 'ebay:2']);
+  const state = store.externalSalesState('ebay')!;
+  assert.equal(state.seenKeys.length, 500);
+  assert.equal(state.seenKeys.at(-1), 'ebay:529');
+  assert.equal(state.seenKeys[0], 'ebay:30');
+
+  await store.insert(makeListing({ id: 'ext1' }));
+  await store.delete('ext1');
+
+  const reloaded = new ListingStore(file);
+  await reloaded.load();
+  assert.deepEqual(reloaded.externalSalesState('ebay'), state);
+});

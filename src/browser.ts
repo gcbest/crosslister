@@ -8,10 +8,21 @@ import type { OpencodeResult, OpencodeRunner } from './opencode.ts';
 import { cleanTitle, parseCondition, parsePrice, parseShipping } from './draft.ts';
 import type { DirectPublisherFn } from './decision-publisher.ts';
 import { getPlatform, MAX_IMPORTED_PHOTOS, upgradePlatformImageUrl } from './platforms.ts';
-import { buildCompSearchQuery, compSearchPrompt, delistPrompt, importPrompt, publishPrompt, salesPrompt, updatePrompt } from './prompts.ts';
+import {
+  activeListingsPrompt,
+  buildCompSearchQuery,
+  compSearchPrompt,
+  delistPrompt,
+  importPrompt,
+  publishPrompt,
+  salesPrompt,
+  updatePrompt,
+} from './prompts.ts';
 import { isAllowedImageUrl } from './remote-images.ts';
 import { PLATFORM_NAMES } from './types.ts';
 import type {
+  ActiveListingItem,
+  ActiveListingsResult,
   BrowserAgent,
   CompLookupResult,
   DelistResult,
@@ -53,6 +64,8 @@ export interface OpencodeBrowserOptions {
   compFinder?: (item: Draft, note: string) => Promise<CompLookupResult>;
   /** Optional direct sale checkers (e.g. via `browse` CLI) that avoid browser-LLM calls; falls back to LLM on DOM errors. */
   salesCheckers?: Partial<Record<Platform, () => Promise<SalesResult>>>;
+  /** Optional direct active-listings readers (e.g. via `browse` CLI) that avoid browser-LLM calls; falls back to LLM on DOM errors. */
+  activeListingCheckers?: Partial<Record<Platform, () => Promise<ActiveListingsResult>>>;
   /** Optional direct publishers (e.g. `browse` CLI + Gemini Decision 2); falls back cleanly to browser agent on unhandled layouts/quota. */
   directPublishers?: Partial<Record<Platform, DirectPublisherFn>>;
   log?: Logger;
@@ -160,6 +173,28 @@ export class OpencodeBrowser implements BrowserAgent {
     const reply = await this.#ask(salesPrompt(platform), `crosslister: check ${platform} sales`, false, platform);
     if ('status' in reply) return { ...reply, items: [] };
     return parseSales(reply.json, platform);
+  }
+
+  async listActiveListings(platform: Platform): Promise<ActiveListingsResult> {
+    const direct = this.#options.activeListingCheckers?.[platform];
+    if (direct) {
+      await this.#pace(platform);
+      let directResult: ActiveListingsResult;
+      try {
+        directResult = await direct();
+      } catch (error) {
+        directResult = { status: 'error', items: [], detail: error instanceof Error ? error.message : String(error) };
+      } finally {
+        this.#lastSiteRun.set(platform, Date.now());
+      }
+      if (directResult.status === 'ok' || directResult.status === 'needs_human') return directResult;
+      const detail = directResult.detail ?? 'direct active listings check failed';
+      if (/not connected|not installed|not paired|no browser/i.test(detail)) return directResult;
+      this.#options.log?.(`active listings ${platform}: direct browse check failed (${detail}); falling back to browser agent`);
+    }
+    const reply = await this.#ask(activeListingsPrompt(platform), `crosslister: list ${platform} active`, false, platform);
+    if ('status' in reply) return { ...reply, items: [] };
+    return parseActiveListings(reply.json, platform);
   }
 
   async delist(listing: Listing, platform: Platform): Promise<DelistResult> {
@@ -369,6 +404,31 @@ function parseSales(json: JsonObject, platform: Platform): SalesResult {
       url: platformUrl(platform, optionalString(value['url'])),
       platformItemId: normalizeItemId(platform, optionalString(value['platformItemId'])),
       soldAt: optionalString(value['soldAt']),
+    });
+  }
+  return { status: 'ok', items, detail: detailOf(json) };
+}
+
+function parseActiveListings(json: JsonObject, platform: Platform): ActiveListingsResult {
+  if (statusOf(json) !== 'ok' || !Array.isArray(json['items'])) {
+    return { status: 'error', items: [], detail: 'Unexpected active-listings reply from opencode' };
+  }
+  const items: ActiveListingItem[] = [];
+  for (const raw of json['items'] as unknown[]) {
+    if (raw === null || typeof raw !== 'object') continue;
+    const value = raw as JsonObject;
+    const title = optionalString(value['title']);
+    if (!title) continue;
+    const url = platformUrl(platform, optionalString(value['url']));
+    const platformItemId = itemIdFromUrl(platform, url) ?? normalizeItemId(platform, optionalString(value['platformItemId']));
+    const rawPrice = value['price'];
+    const parsedPrice = typeof rawPrice === 'number' ? rawPrice : typeof rawPrice === 'string' ? parsePrice(rawPrice) : null;
+    const price = parsedPrice !== null && Number.isFinite(parsedPrice) && parsedPrice > 0 ? parsedPrice : undefined;
+    items.push({
+      title,
+      ...(url ? { url } : {}),
+      ...(platformItemId ? { platformItemId } : {}),
+      ...(price !== undefined ? { price } : {}),
     });
   }
   return { status: 'ok', items, detail: detailOf(json) };

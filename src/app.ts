@@ -56,6 +56,8 @@ export interface AppOptions {
   /** Optional local daily wall-clock HH:MM times (overrides saleCheckIntervalMinutes when non-empty). */
   saleCheckTimes?: readonly string[];
   dryRun: boolean;
+  /** Also check configured marketplaces for sales of items created outside Crosslister. */
+  watchUntrackedSales?: boolean;
   dataDir: string;
   /** How often owed delists are retried, whatever the sale-check interval. Default 5 minutes. */
   delistRetryMs?: number;
@@ -143,7 +145,7 @@ export class App {
     this.#deps = deps;
     this.#images = deps.images ?? ((url) => fetchRemoteImage(url));
     const shared = { store: deps.store, queue: deps.queue, browser: deps.browser, post: deps.post, log: deps.log, platforms: this.#platforms };
-    this.#sales = new SalesMonitor({ ...shared, dryRun: options.dryRun });
+    this.#sales = new SalesMonitor({ ...shared, dryRun: options.dryRun, watchUntrackedSales: options.watchUntrackedSales });
     this.#publisher = new Publisher({ ...shared, delistOwed: (id) => this.#sales.delistOwed(id) });
   }
 

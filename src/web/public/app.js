@@ -2040,10 +2040,11 @@ function renderDetailView(listingId) {
     headerComp,
   ]);
 
+  const isClosed = ['sold', 'delisted', 'cancelled'].includes(listing.status);
   const platformsCard = renderPlatformsCard(listing);
   const actionsCard = renderActionsCard(listing);
   const photosCard = renderPhotosCard(listing);
-  const draftCard = listing.draft ? renderDraftEditorCard(listing) : null;
+  const draftCard = listing.draft && !isClosed ? renderDraftEditorCard(listing) : null;
   const commandCard = renderCommandCard(listing);
   const activityCard = renderActivityCard(listing.id);
 
@@ -2079,7 +2080,8 @@ function getSelectedSitesForListing(listing, selectable) {
 }
 
 function renderPlatformsCard(listing) {
-  const canPublish = Boolean(listing.draft && listing.open);
+  const isClosed = ['sold', 'delisted', 'cancelled'].includes(listing.status);
+  const canPublish = Boolean(listing.draft && listing.open && !isClosed);
   const busy = listing.status === 'publishing' || isListingUpdating(listing);
   const displayPlatforms = canPublish ? orderedAllPlatforms(listing.trackedPlatforms) : listing.trackedPlatforms;
   const selectable = canPublish
@@ -2146,7 +2148,7 @@ function renderPlatformsCard(listing) {
     const isSource = listing.importFrom?.platform === platform;
     const quickBtns = el('div', { className: 'row' });
 
-    if (pState?.status === 'draft' && !busy && listing.open) {
+    if (pState?.status === 'draft' && !busy && listing.open && !isClosed) {
       quickBtns.append(
         el('button', {
           type: 'button',
@@ -2163,19 +2165,23 @@ function renderPlatformsCard(listing) {
       );
     }
     if (pState && ['published', 'draft'].includes(pState.status) && !busy && listing.open) {
+      if (!isClosed) {
+        quickBtns.append(
+          el('button', {
+            type: 'button',
+            className: 'btn btn-secondary btn-xs',
+            text: 'Sync Edits',
+            onClick: () => sendCommand(listing.id, `update ${platform}`),
+          }),
+          el('button', {
+            type: 'button',
+            className: 'btn btn-secondary btn-xs',
+            text: 'Mark Sold',
+            onClick: () => sendCommand(listing.id, `sold ${platform}`),
+          }),
+        );
+      }
       quickBtns.append(
-        el('button', {
-          type: 'button',
-          className: 'btn btn-secondary btn-xs',
-          text: 'Sync Edits',
-          onClick: () => sendCommand(listing.id, `update ${platform}`),
-        }),
-        el('button', {
-          type: 'button',
-          className: 'btn btn-secondary btn-xs',
-          text: 'Mark Sold',
-          onClick: () => sendCommand(listing.id, `sold ${platform}`),
-        }),
         el('button', {
           type: 'button',
           className: 'btn btn-danger btn-xs',
