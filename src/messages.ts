@@ -56,8 +56,7 @@ export function draftMessage(
     `Shipping: ${draft.shippingTier}`,
     `Flaws: ${draft.flaws ?? 'none'}`,
     ...(comp ? [formatCompLine(comp)] : []),
-    '',
-    draft.description,
+    ...(draft.description.trim() ? ['', draft.description] : []),
     '',
     ...(footer
       ? [footer]

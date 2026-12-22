@@ -59,7 +59,6 @@ export function validateDraft(value: JsonObject): Draft {
   const title = cleanTitle(optionalString(value['title']) ?? '');
   if (!title) problems.push('title is missing');
   const description = optionalString(value['description']) ?? '';
-  if (!description) problems.push('description is missing');
   const price = parsePrice(value['price']);
   if (price === null) problems.push('price must be more than 0');
   const condition = parseCondition(value['condition']);
@@ -79,10 +78,22 @@ export function validateDraft(value: JsonObject): Draft {
   return draft;
 }
 
-const SCHEMA = `Reply with one JSON object and nothing else:
+const DRAFT_SCHEMA = `Reply with one JSON object and nothing else (do not include a description):
 {
   "title": "at most ${MAX_TITLE} characters, searchable: brand, item, key attributes",
-  "description": "2-5 short factual sentences; only claims the photos or note support",
+  "price": 25,
+  "condition": "New | Like New | Good | Fair | Poor",
+  "brand": "brand name, or null if not visible",
+  "categoryHint": "short category path, e.g. Men > Shoes > Sneakers",
+  "shippingTier": "small | medium | heavy",
+  "flaws": "visible or stated flaws, or null"
+}
+Use shippingTier "small" for under 1 lb, "medium" for 1-5 lb, or "heavy" for over 5 lb.`;
+
+const REVISE_SCHEMA = `Reply with one JSON object and nothing else:
+{
+  "title": "at most ${MAX_TITLE} characters, searchable: brand, item, key attributes",
+  "description": "item description if requested or already present, else empty string \\"\\"",
   "price": 25,
   "condition": "New | Like New | Good | Fair | Poor",
   "brand": "brand name, or null if not visible",
@@ -121,7 +132,7 @@ Use this recently sold eBay comp to guide how you draft the item:
 - Anchor the price to the comp's soldPriceUsd, adjusting reasonably if the item in the photos has a different condition, flaws, or completeness.
 - The seller's note still wins over both the comp and your own guess for price, condition, and flaws.
 - Only include factual claims supported by the attached photos or the seller's note; never copy specs, accessories, or condition claims from the comp that do not match this item.
-- Keep the listing marketplace-neutral so similar values work across ${siteList}. Never mention eBay, comparable listings, or URLs in the title or description.\n`
+- Keep the listing marketplace-neutral so similar values work across ${siteList}. Never mention eBay, comparable listings, or URLs in the title or any other field.\n`
     : '';
   return `Draft a resale listing for ${siteList} from the attached photos of one item.
 
@@ -129,7 +140,7 @@ Seller's note (may be empty): ${JSON.stringify(note)}
 The note wins over your own guess for price, condition and flaws. Without a price, estimate a fair US resale price.
 If you cannot see the photos, reply {"error": "cannot see photos"} instead of guessing.${compSection}
 
-${SCHEMA}`;
+${DRAFT_SCHEMA}`;
 }
 
 export function createFromCandidatesPrompt(
@@ -142,7 +153,7 @@ export function createFromCandidatesPrompt(
     compNumber: index + 1,
     ...compPromptFields(comp),
   }));
-  const schemaWithPick = SCHEMA.replace(
+  const schemaWithPick = DRAFT_SCHEMA.replace(
     '"flaws": "visible or stated flaws, or null"',
     `"flaws": "visible or stated flaws, or null",\n  "selectedComp": "integer 1-${candidates.length} of the closest matching sold comp above, or null if none reasonably match"`,
   );
@@ -160,7 +171,7 @@ When you pick a comp, use it to guide how you draft the item:
 - Anchor the price to the selected comp's soldPriceUsd, adjusting reasonably if the item in the photos has a different condition, flaws, or completeness.
 - The seller's note still wins over both the comp and your own guess for price, condition, and flaws.
 - Only include factual claims supported by the attached photos or the seller's note; never copy specs, accessories, or condition claims from the comp that do not match this item.
-- Keep the listing marketplace-neutral so similar values work across ${siteList}. Never mention eBay, comparable listings, or URLs in the title or description.
+- Keep the listing marketplace-neutral so similar values work across ${siteList}. Never mention eBay, comparable listings, or URLs in the title or any other field.
 
 ${schemaWithPick}`;
 }
@@ -190,7 +201,7 @@ ${JSON.stringify(shared, null, 2)}
 Apply only this change from the seller and leave everything else as it is: ${JSON.stringify(instruction)}${photosNote}
 If it does not ask for a change to the listing, reply {"error": "not an edit"}.
 
-${SCHEMA}`;
+${REVISE_SCHEMA}`;
 }
 
 export interface OpencodeDraftOptions {

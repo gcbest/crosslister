@@ -1,0 +1,343 @@
+import {
+  detectSecurityGate,
+  findBrowseBin,
+  formatCommandFailure,
+  parseJsonStdout,
+  runBrowseCommand,
+} from './ebay-comp.ts';
+import type { BrowseCommandRunner } from './ebay-comp.ts';
+import { optionalString } from './json.ts';
+import type { Logger, SalesResult, SoldItem } from './types.ts';
+import { listingLink, normalizeItemId, platformUrl } from './urls.ts';
+
+const EBAY_ALLOWED_ORIGINS = ['ebay.com', '*.ebay.com', 'www.ebay.com'];
+const DEFAULT_SALES_TIMEOUT_MS = 45_000;
+const PER_CALL_TIMEOUT_MS = 20_000;
+const CLOSE_TIMEOUT_MS = 10_000;
+const HYDRATE_POLL_ATTEMPTS = 3;
+const HYDRATE_POLL_DELAY_MS = 1200;
+const MAX_SOLD_ITEMS = 50;
+const LOOKBACK_DAYS = 31; // 30 days + 1-day timezone margin
+
+/** Seller Hub Orders URL pre-filtered to All Orders (avoids clicking status/period dropdowns). */
+export const EBAY_ALL_ORDERS_URL = 'https://www.ebay.com/sh/ord?filter=status%3AALL_ORDERS';
+
+const MONTHS: Record<string, number> = {
+  jan: 0,
+  feb: 1,
+  mar: 2,
+  apr: 3,
+  may: 4,
+  jun: 5,
+  jul: 6,
+  aug: 7,
+  sep: 8,
+  oct: 9,
+  nov: 10,
+  dec: 11,
+};
+
+const EXCLUDED_STATUS_PATTERN =
+  /\b(cancell?ed|refunded|awaiting\s+payment|unpaid|payment\s+pending|order\s+cancel(?:l?ed|lation))\b|see\s+cancel\s+details/i;
+
+export interface RawEbayOrderItem {
+  href?: unknown;
+  title?: unknown;
+  itemId?: unknown;
+}
+
+export interface RawEbayOrderRow {
+  status?: unknown;
+  rowText?: unknown;
+  dateText?: unknown;
+  items?: RawEbayOrderItem[];
+}
+
+export interface RawEbayOrdersPage {
+  url?: string;
+  title?: string;
+  bodySnippet?: string;
+  hasOrdersTable?: boolean;
+  hasEmptyState?: boolean;
+  rows?: RawEbayOrderRow[];
+}
+
+export interface BrowseEbaySalesOptions {
+  bin?: string;
+  timeoutMs?: number;
+  log?: Logger;
+  run?: BrowseCommandRunner;
+  now?: () => Date;
+  hydrateDelayMs?: number;
+}
+
+/**
+ * Pure read-only DOM extractor for eBay Seller Hub Orders (`https://www.ebay.com/sh/ord?filter=status%3AALL_ORDERS`).
+ * Reads order rows, item links/titles/IDs, status text, and sold dates without clicking or changing anything.
+ */
+export const EXTRACT_EBAY_ORDERS_EXPRESSION = `(() => {
+  const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+  const url = location.href;
+  const title = document.title || '';
+  const bodyText = clean(document.body?.innerText || '');
+  const bodySnippet = bodyText.slice(0, 1200);
+  const table = document.querySelector('main table, table');
+  const rowNodes = table
+    ? [...table.querySelectorAll('tbody tr, tr')]
+    : [...document.querySelectorAll('main [role="row"]')];
+  const hasOrdersTable = Boolean(table) || rowNodes.length > 0;
+  const hasEmptyState = /\\b(0\\s+orders?|no\\s+orders?\\s+(?:found|yet|to\\s+show|matching)|you\\s+(?:don't|do\\s+not)\\s+have\\s+any\\s+orders|we\\s+didn't\\s+find\\s+any\\s+orders)\\b/i.test(bodyText);
+  const rows = [];
+  for (const tr of rowNodes) {
+    if (tr.querySelector('th')) continue;
+    const rowText = clean(tr.innerText || '');
+    if (!rowText || /^bulk actions checkbox\\.\\s*select all/i.test(rowText)) continue;
+    const cells = [...tr.querySelectorAll('td, [role="cell"]')].map((c) => clean(c.innerText || ''));
+    const status = cells[1] || '';
+    const dateCandidates = cells.slice(4).filter((c) => /\\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\\.?\\s+\\d{1,2}\\b|\\b\\d{4}-\\d{2}-\\d{2}\\b/i.test(c));
+    const dateText = dateCandidates[0] || '';
+    const links = [...tr.querySelectorAll('a[href*="/itm/"]')];
+    const seenHref = new Set();
+    const items = [];
+    for (const a of links) {
+      const href = a.href || '';
+      const idMatch = href.match(/\\/itm\\/(?:[^/]+\\/)?(\\d{9,})/);
+      const key = idMatch ? idMatch[1] : href;
+      const rawTitle = clean(a.innerText || a.getAttribute('aria-label') || a.getAttribute('title') || '');
+      const cleanedTitle = rawTitle.replace(/^view large images and more details of the sold item\\s*-\\s*/i, '').trim();
+      if (!cleanedTitle) continue;
+      if (seenHref.has(key)) continue;
+      seenHref.add(key);
+      items.push({ href, title: cleanedTitle, itemId: idMatch ? idMatch[1] : undefined });
+    }
+    if (items.length === 0) {
+      const orderCell = tr.querySelectorAll('td, [role="cell"]')[2];
+      if (orderCell) {
+        const anyLink = [...orderCell.querySelectorAll('a')].find((a) => {
+          const t = clean(a.innerText || '');
+          return t.length >= 6 && !/^(leave feedback|view order|add tracking|see cancel|click to view|\\d{2}-\\d{5}-\\d{5})/i.test(t);
+        });
+        const idMatch = clean(orderCell.innerText || '').match(/\\b(\\d{12})\\b/);
+        if (anyLink) {
+          items.push({
+            href: anyLink.href || '',
+            title: clean(anyLink.innerText || ''),
+            itemId: idMatch ? idMatch[1] : undefined,
+          });
+        }
+      }
+    }
+    if (items.length > 0) {
+      rows.push({ status, rowText: rowText.slice(0, 600), dateText, items });
+    }
+  }
+  return { url, title, bodySnippet, hasOrdersTable, hasEmptyState, rows };
+})()`;
+
+/**
+ * Parses eBay Seller Hub order dates such as "Dec 21 1:55pm PST", "Nov 28", "Dec 21, 2026", or "2026-12-21".
+ * When the year is omitted (eBay's default on Seller Hub), infers the year relative to `now`.
+ */
+export function parseEbayOrderDate(value: string | undefined, now: Date = new Date()): string | undefined {
+  if (!value) return undefined;
+  const iso = /\b(\d{4})-(\d{2})-(\d{2})\b/.exec(value);
+  if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+
+  const withYear = /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2}),?\s+(\d{4})\b/i.exec(value);
+  if (withYear) {
+    const month = MONTHS[withYear[1]!.slice(0, 3).toLowerCase()];
+    const day = Number(withYear[2]);
+    const year = Number(withYear[3]);
+    if (month === undefined || day < 1 || day > 31) return undefined;
+    return formatIsoDate(year, month, day);
+  }
+
+  const noYear = /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})\b/i.exec(value);
+  if (!noYear) return undefined;
+  const month = MONTHS[noYear[1]!.slice(0, 3).toLowerCase()];
+  const day = Number(noYear[2]);
+  if (month === undefined || day < 1 || day > 31) return undefined;
+
+  let year = now.getUTCFullYear();
+  const candidateMs = Date.UTC(year, month, day);
+  // Allow 2 days ahead for UTC vs local seller timezone; anything further ahead belongs to last year.
+  const twoDaysAheadMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 2);
+  if (candidateMs > twoDaysAheadMs) year -= 1;
+  return formatIsoDate(year, month, day);
+}
+
+function formatIsoDate(year: number, monthIndex: number, day: number): string {
+  return `${String(year).padStart(4, '0')}-${String(monthIndex + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+function isWithinLookback(soldAt: string, now: Date): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(soldAt);
+  if (!match) return true;
+  const soldMs = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  const todayMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const ageDays = (todayMs - soldMs) / 86_400_000;
+  return ageDays <= LOOKBACK_DAYS;
+}
+
+/**
+ * Normalizes raw Seller Hub order rows into SoldItem entries:
+ * - excludes cancelled, refunded, or unpaid orders
+ * - keeps orders within the last 30 days (newest first, max 50)
+ * - canonicalizes eBay `/itm/<id>` URLs and item IDs
+ */
+export function normalizeEbayOrderRows(rawRows: readonly RawEbayOrderRow[], now: Date = new Date()): SoldItem[] {
+  const items: SoldItem[] = [];
+  const seen = new Set<string>();
+
+  for (const row of rawRows) {
+    const statusText = optionalString(row.status) ?? '';
+    const rowText = optionalString(row.rowText) ?? '';
+    if (EXCLUDED_STATUS_PATTERN.test(statusText) || EXCLUDED_STATUS_PATTERN.test(rowText)) continue;
+
+    const dateText = optionalString(row.dateText) ?? '';
+    const soldAt = parseEbayOrderDate(dateText, now) ?? parseEbayOrderDate(rowText, now);
+    if (soldAt && !isWithinLookback(soldAt, now)) continue;
+
+    if (!Array.isArray(row.items)) continue;
+    for (const rawItem of row.items) {
+      const title = optionalString(rawItem.title)
+        ?.replace(/^view large images and more details of the sold item\s*-\s*/i, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!title) continue;
+
+      const rawHref = optionalString(rawItem.href);
+      const link = rawHref ? listingLink(rawHref) : undefined;
+      const ebayLink = link?.platform === 'ebay' ? link : undefined;
+      const platformItemId = ebayLink?.platformItemId ?? normalizeItemId('ebay', optionalString(rawItem.itemId));
+      const url =
+        ebayLink?.url ??
+        (platformItemId ? `https://www.ebay.com/itm/${platformItemId}` : platformUrl('ebay', rawHref));
+
+      const dedupKey = platformItemId ? `id:${platformItemId}` : `t:${title.toLowerCase()}|${soldAt ?? ''}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+
+      items.push({
+        title,
+        ...(url ? { url } : {}),
+        ...(platformItemId ? { platformItemId } : {}),
+        ...(soldAt ? { soldAt } : {}),
+      });
+      if (items.length >= MAX_SOLD_ITEMS) return items;
+    }
+  }
+
+  return items;
+}
+
+function unwrapEvalOrdersPage(stdout: string): RawEbayOrdersPage | null {
+  const parsed = parseJsonStdout(stdout);
+  if (!parsed) return null;
+  const candidate =
+    parsed['value'] !== null && typeof parsed['value'] === 'object' && !Array.isArray(parsed['value'])
+      ? (parsed['value'] as Record<string, unknown>)
+      : parsed;
+  return candidate as RawEbayOrdersPage;
+}
+
+/**
+ * Reads recent eBay sales directly through OpenCode Browse's CLI (zero LLM calls, ~2–4s).
+ * Returns `needs_human` (leaving the tab open) on login/CAPTCHA, or `error` if the DOM could not be read
+ * so the caller can fall back to the LLM browser agent if appropriate.
+ */
+export async function checkEbaySalesViaBrowse(options: BrowseEbaySalesOptions = {}): Promise<SalesResult> {
+  const bin = options.bin ?? findBrowseBin();
+  if (!bin) return { status: 'error', items: [], detail: '`browse` CLI is not installed' };
+
+  const run = options.run ?? runBrowseCommand;
+  const now = options.now ?? (() => new Date());
+  const hydrateDelayMs = options.hydrateDelayMs ?? (options.run ? 0 : HYDRATE_POLL_DELAY_MS);
+  const deadline = Date.now() + (options.timeoutMs ?? DEFAULT_SALES_TIMEOUT_MS);
+  const remaining = () => Math.max(2000, Math.min(PER_CALL_TIMEOUT_MS, deadline - Date.now()));
+
+  let tabId: number | string | undefined;
+  let keepTabOpen = false;
+
+  try {
+    const navPayload = {
+      url: EBAY_ALL_ORDERS_URL,
+      group: 'ebay-sales',
+      allowedOrigins: EBAY_ALLOWED_ORIGINS,
+    };
+    const navRes = await run(bin, ['navigate', '--json', JSON.stringify(navPayload)], remaining());
+    if (navRes.code !== 0) {
+      const err = formatCommandFailure(navRes);
+      if (/not connected|no browser|disconnected|not paired/i.test(err)) {
+        return { status: 'error', items: [], detail: `Chrome is not connected to OpenCode Browse (${err})` };
+      }
+      return { status: 'error', items: [], detail: `eBay orders navigation failed (${err})` };
+    }
+
+    const navJson = parseJsonStdout(navRes.stdout);
+    const extractedTab = navJson?.['tab'];
+    if (typeof extractedTab !== 'number' && typeof extractedTab !== 'string') {
+      return { status: 'error', items: [], detail: 'OpenCode Browse did not return a tab id' };
+    }
+    tabId = extractedTab;
+
+    let page: RawEbayOrdersPage | null = null;
+    for (let attempt = 0; attempt < HYDRATE_POLL_ATTEMPTS; attempt += 1) {
+      if (Date.now() >= deadline) {
+        return { status: 'error', items: [], detail: 'eBay sale check timed out' };
+      }
+      const evalRes = await run(
+        bin,
+        ['eval', '--json', JSON.stringify({ tab: tabId, expression: EXTRACT_EBAY_ORDERS_EXPRESSION })],
+        remaining(),
+      );
+      if (evalRes.code !== 0) {
+        return { status: 'error', items: [], detail: `Could not read eBay orders (${formatCommandFailure(evalRes)})` };
+      }
+      page = unwrapEvalOrdersPage(evalRes.stdout);
+      if (!page) {
+        return { status: 'error', items: [], detail: 'Unreadable response while reading eBay orders' };
+      }
+
+      const gate = detectSecurityGate({
+        url: page.url,
+        title: page.title,
+        bodySnippet: page.bodySnippet,
+        cards: Array.isArray(page.rows) && page.rows.length > 0 ? [{ href: 'https://www.ebay.com/itm/000000000000' }] : [],
+      });
+      if (gate) {
+        keepTabOpen = true;
+        return { status: 'needs_human', items: [], detail: gate };
+      }
+
+      const hasRows = Array.isArray(page.rows) && page.rows.length > 0;
+      if (hasRows || page.hasEmptyState) break;
+      if (attempt + 1 < HYDRATE_POLL_ATTEMPTS && hydrateDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, hydrateDelayMs));
+      }
+    }
+
+    if (!page) {
+      return { status: 'error', items: [], detail: 'Could not read eBay Seller Hub orders page' };
+    }
+    const rawRows = Array.isArray(page.rows) ? page.rows : [];
+    if (rawRows.length === 0 && !page.hasEmptyState) {
+      return {
+        status: 'error',
+        items: [],
+        detail: 'Could not locate orders table on eBay Seller Hub',
+      };
+    }
+
+    const items = normalizeEbayOrderRows(rawRows, now());
+    return { status: 'ok', items };
+  } finally {
+    if (tabId !== undefined && !keepTabOpen) {
+      await run(bin, ['tabs', '--json', JSON.stringify({ action: 'close', tab: tabId })], CLOSE_TIMEOUT_MS).catch(
+        (error: unknown) => {
+          options.log?.(`sales: failed to close eBay tab ${String(tabId)}: ${error instanceof Error ? error.message : String(error)}`);
+        },
+      );
+    }
+  }
+}

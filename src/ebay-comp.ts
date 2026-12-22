@@ -399,7 +399,7 @@ export async function findEbaySoldCompViaBrowse(
   }
 }
 
-function parseJsonStdout(stdout: string): Record<string, unknown> | null {
+export function parseJsonStdout(stdout: string): Record<string, unknown> | null {
   const trimmed = stdout.trim();
   if (!trimmed) return null;
   try {
@@ -432,14 +432,14 @@ function unwrapEvalPage(stdout: string): RawEbaySearchPage | null {
   return candidate as RawEbaySearchPage;
 }
 
-function formatCommandFailure(result: BrowseCommandResult): string {
+export function formatCommandFailure(result: BrowseCommandResult): string {
   if (result.problem) return result.problem;
   const text = (result.stderr || result.stdout).trim();
   const firstLine = (text.split('\n').find((line) => line.trim()) ?? '').trim();
   return firstLine.slice(0, 200) || `exit code ${String(result.code)}`;
 }
 
-function runBrowseCommand(bin: string, args: string[], timeoutMs: number): Promise<BrowseCommandResult> {
+export function runBrowseCommand(bin: string, args: string[], timeoutMs: number): Promise<BrowseCommandResult> {
   return new Promise((resolve) => {
     try {
       const child = execFile(

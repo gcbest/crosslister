@@ -50,6 +50,8 @@ export interface OpencodeBrowserOptions {
   minSiteGapMs?: number;
   /** Optional direct comp finder (e.g. via `browse` CLI) that avoids browser-LLM calls. */
   compFinder?: (item: Draft, note: string) => Promise<CompLookupResult>;
+  /** Optional direct sale checkers (e.g. via `browse` CLI) that avoid browser-LLM calls; falls back to LLM on DOM errors. */
+  salesCheckers?: Partial<Record<Platform, () => Promise<SalesResult>>>;
   log?: Logger;
 }
 
@@ -103,6 +105,22 @@ export class OpencodeBrowser implements BrowserAgent {
   }
 
   async checkSales(platform: Platform): Promise<SalesResult> {
+    const direct = this.#options.salesCheckers?.[platform];
+    if (direct) {
+      await this.#pace(platform);
+      let directResult: SalesResult;
+      try {
+        directResult = await direct();
+      } catch (error) {
+        directResult = { status: 'error', items: [], detail: error instanceof Error ? error.message : String(error) };
+      } finally {
+        this.#lastSiteRun.set(platform, Date.now());
+      }
+      if (directResult.status === 'ok' || directResult.status === 'needs_human') return directResult;
+      const detail = directResult.detail ?? 'direct sale check failed';
+      if (/not connected|not installed|not paired|no browser/i.test(detail)) return directResult;
+      this.#options.log?.(`sale check ${platform}: direct browse check failed (${detail}); falling back to browser agent`);
+    }
     const reply = await this.#ask(salesPrompt(platform), `crosslister: check ${platform} sales`, false, platform);
     if ('status' in reply) return { ...reply, items: [] };
     return parseSales(reply.json, platform);

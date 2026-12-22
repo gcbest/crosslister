@@ -94,7 +94,7 @@ export const PLATFORM_REGISTRY = {
       home: 'https://www.ebay.com',
       sell: 'https://www.ebay.com/sl/sell',
       selling: 'https://www.ebay.com/sh/lst/active',
-      sold: 'the Seller Hub orders / sold view (https://www.ebay.com/sh/ord)',
+      sold: 'the Seller Hub orders / sold view (https://www.ebay.com/sh/ord?filter=status%3AALL_ORDERS)',
     },
     prompts: {
       delistAction: 'end the listing early (reason: the item is no longer available), or delete it if it is only a draft',

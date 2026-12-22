@@ -79,13 +79,17 @@ test('validation coerces close values', () => {
   assert.equal(parseShipping('medium (1-5 lb)'), 'medium');
   assert.equal(parseShipping('heavy (over 5 lb)'), 'heavy');
   assert.equal(validateDraft({ ...DRAFT, shippingTier: 'small (under 1 lb)' }).shippingTier, 'small');
+  assert.equal(validateDraft({ ...DRAFT, description: '' }).description, '');
+  assert.equal(validateDraft({ ...DRAFT, description: undefined }).description, '');
   assert.match(createPrompt(''), /"shippingTier": "small \| medium \| heavy"/);
+  assert.match(createPrompt(''), /do not include a description/i);
+  assert.doesNotMatch(createPrompt(''), /"description":/);
 });
 
 test('validation rejects what it cannot fix', () => {
   const bad: [string, unknown, RegExp][] = [
     ['price', 0, /price/], ['price', -5, /price/], ['price', 'free', /price/], ['price', null, /price/],
-    ['title', ' ', /title/], ['description', '', /description/], ['condition', 'weird', /condition/],
+    ['title', ' ', /title/], ['condition', 'weird', /condition/],
     ['categoryHint', undefined, /categoryHint/], ['shippingTier', 'drone', /shippingTier/],
   ];
   for (const [field, value, pattern] of bad) assert.throws(() => validateDraft({ ...DRAFT, [field]: value }), pattern, `${field}=${String(value)}`);

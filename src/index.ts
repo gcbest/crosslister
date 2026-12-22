@@ -6,6 +6,7 @@ import { OpencodeBrowser } from './browser.ts';
 import { ConfigError, loadConfig, loadEnvFile, PROJECT_ROOT } from './config.ts';
 import { OpencodeDraftWriter } from './draft.ts';
 import { findEbaySoldCompViaBrowse } from './ebay-comp.ts';
+import { checkEbaySalesViaBrowse } from './ebay-sales.ts';
 import { GmailImapWatcher, ImapError } from './gmail-imap.ts';
 import { OpencodeCli } from './opencode.ts';
 import { formatReport, hasFailure, localChecks, runPreflight } from './preflight.ts';
@@ -125,6 +126,9 @@ async function main(): Promise<void> {
         compTimeoutMs: config.compTimeoutMs,
         minSiteGapMs: 2500,
         compFinder: (item, note) => findEbaySoldCompViaBrowse(item, note, { timeoutMs: config.compTimeoutMs, log }),
+        salesCheckers: {
+          ebay: () => checkEbaySalesViaBrowse({ timeoutMs: config.compTimeoutMs, log }),
+        },
         log,
       }),
       images: (url) => fetchRemoteImage(url),

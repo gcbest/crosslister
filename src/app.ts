@@ -524,9 +524,7 @@ export class App {
         else next.title = title;
       }
       if (patch.description !== undefined) {
-        const description = String(patch.description ?? '').trim();
-        if (!description) errors.push('Description cannot be empty');
-        else next.description = description;
+        next.description = String(patch.description ?? '').trim();
       }
       if (patch.price !== undefined) {
         const price = parsePrice(patch.price);

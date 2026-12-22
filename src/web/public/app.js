@@ -2433,10 +2433,10 @@ function renderDraftEditorCard(listing) {
   });
 
   const descInput = el('textarea', {
-    required: true,
+    placeholder: 'Optional (skipped when saving drafts)',
     onInput: markDirty,
   });
-  descInput.value = draft.description;
+  descInput.value = draft.description || '';
 
   const sitePriceInputs = new Map();
   const sitePriceGrid = el('div', { className: 'grid-2' });

@@ -373,3 +373,108 @@ test('browser model escalation retries before browser action, but stops immediat
   assert.equal(captcha.status, 'needs_human');
   assert.deepEqual(captchaAttempted, ['google/gemini-3.8-flash']);
 });
+
+test('publish prompt skips blank descriptions on drafts and batches photo uploads', async () => {
+  const { agent, requests } = browser(json({ status: 'draft' }));
+  const blankDesc = fresh({ draft: { ...DRAFT, description: '' } });
+  await agent.publish(blankDesc, 'ebay', 'draft');
+  await agent.publish(blankDesc, 'ebay', 'live');
+  await agent.publish(fresh(), 'ebay', 'draft');
+
+  const [draftBlank, liveBlank, draftWithDesc] = requests.map((r) => r.prompt);
+  assert.match(draftBlank!, /Skip the description field \(leave it blank\)/);
+  assert.doesNotMatch(draftBlank!, /"description":/);
+  assert.match(draftBlank!, /single browse_upload call/);
+  assert.match(draftBlank!, /Prefer browse_snapshot/);
+  assert.match(liveBlank!, /No description was drafted/);
+  assert.match(draftWithDesc!, /Fill in the title exactly, then the description/);
+  assert.match(draftWithDesc!, /"description": "Warm navy fleece jacket\."/);
+});
+
+test('checkSales uses direct salesChecker when configured and falls back to LLM on DOM errors', async () => {
+  let llmCalls = 0;
+  const okAgent = new OpencodeBrowser(
+    {
+      run: async () => {
+        llmCalls += 1;
+        return { text: json({ status: 'ok', items: [] }), completedTools: ['browse_navigate'] };
+      },
+    },
+    {
+      timeoutMs: 1000,
+      salesCheckers: {
+        ebay: async () => ({
+          status: 'ok',
+          items: [{ title: 'Mug', url: 'https://www.ebay.com/itm/123456789012', platformItemId: '123456789012', soldAt: '2026-12-21' }],
+        }),
+      },
+    },
+  );
+  const directOk = await okAgent.checkSales('ebay');
+  assert.equal(directOk.status, 'ok');
+  assert.equal(directOk.items.length, 1);
+  assert.equal(llmCalls, 0);
+
+  // Security gate returns needs_human immediately without calling LLM
+  const gateAgent = new OpencodeBrowser(
+    {
+      run: async () => {
+        llmCalls += 1;
+        return { text: json({ status: 'ok', items: [] }), completedTools: ['browse_navigate'] };
+      },
+    },
+    {
+      timeoutMs: 1000,
+      salesCheckers: {
+        ebay: async () => ({ status: 'needs_human', items: [], detail: 'CAPTCHA' }),
+      },
+    },
+  );
+  assert.equal((await gateAgent.checkSales('ebay')).status, 'needs_human');
+  assert.equal(llmCalls, 0);
+
+  // DOM extraction error falls back cleanly to LLM browser agent
+  const fallbackLogs: string[] = [];
+  const fallbackAgent = new OpencodeBrowser(
+    {
+      run: async () => {
+        llmCalls += 1;
+        return {
+          text: json({ status: 'ok', items: [{ title: 'Fallback Item', platformItemId: '999999999999' }] }),
+          completedTools: ['browse_navigate'],
+        };
+      },
+    },
+    {
+      timeoutMs: 1000,
+      log: (m) => fallbackLogs.push(m),
+      salesCheckers: {
+        ebay: async () => ({ status: 'error', items: [], detail: 'Could not locate orders table on eBay Seller Hub' }),
+      },
+    },
+  );
+  const fellBack = await fallbackAgent.checkSales('ebay');
+  assert.equal(fellBack.status, 'ok');
+  assert.equal(fellBack.items[0]!.title, 'Fallback Item');
+  assert.equal(llmCalls, 1);
+  assert.match(fallbackLogs[0]!, /falling back to browser agent/);
+
+  // Connection error does NOT waste an LLM call
+  let connLlmCalls = 0;
+  const disconnectedAgent = new OpencodeBrowser(
+    {
+      run: async () => {
+        connLlmCalls += 1;
+        return { text: json({ status: 'ok', items: [] }), completedTools: ['browse_navigate'] };
+      },
+    },
+    {
+      timeoutMs: 1000,
+      salesCheckers: {
+        ebay: async () => ({ status: 'error', items: [], detail: 'Chrome is not connected to OpenCode Browse' }),
+      },
+    },
+  );
+  assert.equal((await disconnectedAgent.checkSales('ebay')).status, 'error');
+  assert.equal(connLlmCalls, 0);
+});
