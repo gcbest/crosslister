@@ -225,14 +225,53 @@ test('decodes RFC 2047 headers and unfolds multi-line fields', () => {
 
 test('classifies eBay and Mercari sold emails accurately in INBOX vs dedicated label', () => {
   assert.equal(classifySaleEmail({ from: 'eBay <ebay@ebay.com>', subject: 'You made a sale! Patagonia Jacket' }, 'INBOX'), 'ebay');
+  assert.equal(
+    classifySaleEmail(
+      { from: 'eBay <ebay@ebay.com>', subject: 'You made the sale for Little Tikes Plastic White Kid Baseball T-Ball Ball...' },
+      'INBOX',
+    ),
+    'ebay',
+  );
   assert.equal(classifySaleEmail({ from: 'eBay <ebay@reply1.ebay.com>', subject: 'Order confirmed: Patagonia Jacket' }, 'INBOX'), 'ebay');
   assert.equal(classifySaleEmail({ from: 'Mercari <no-reply@mail.mercari.com>', subject: 'Congrats! Your item sold!' }, 'INBOX'), 'mercari');
   assert.equal(classifySaleEmail({ from: 'Mercari <hello@mercari.com>', subject: 'Time to ship your item' }, 'INBOX'), 'mercari');
+  assert.equal(
+    classifySaleEmail(
+      { from: 'Mercari <no-reply@alerts.us.mercari.com>', subject: "You've made a sale: Converse All Star Shoreline Slip On Sneakers" },
+      'INBOX',
+    ),
+    'mercari',
+  );
+  assert.equal(
+    classifySaleEmail({ from: 'Mercari <no-reply@alerts.us.mercari.com>', subject: 'You’ve made a sale: Vintage Lamp' }, 'INBOX'),
+    'mercari',
+  );
+  assert.equal(
+    classifySaleEmail({ from: 'Mercari <no-reply@alerts.us.mercari.com>', subject: 'You have made a sale: Lamp' }, 'INBOX'),
+    'mercari',
+  );
 
   // Non-sale emails in INBOX are ignored
   assert.equal(classifySaleEmail({ from: 'eBay <ebay@ebay.com>', subject: 'A buyer sent you an offer!' }, 'INBOX'), null);
   assert.equal(classifySaleEmail({ from: 'eBay <ebay@ebay.com>', subject: "Your listing didn't sell" }, 'INBOX'), null);
+  assert.equal(classifySaleEmail({ from: 'eBay <ebay@ebay.com>', subject: 'Order 14-15267-17253 has been refunded' }, 'INBOX'), null);
+  assert.equal(classifySaleEmail({ from: 'eBay <ebay@ebay.com>', subject: 'You successfully canceled an order' }, 'INBOX'), null);
   assert.equal(classifySaleEmail({ from: 'Mercari <no-reply@mercari.com>', subject: 'Someone liked your item' }, 'INBOX'), null);
+  assert.equal(
+    classifySaleEmail(
+      { from: 'Mercari <no-reply@hello.us.mercari.com>', subject: 'It’s time to turn “just browsing” into “just sold” 💰' },
+      'INBOX',
+    ),
+    null,
+  );
+  assert.equal(
+    classifySaleEmail({ from: 'Mercari <no-reply@alerts.us.mercari.com>', subject: "You've been paid: Converse All Star" }, 'INBOX'),
+    null,
+  );
+  assert.equal(
+    classifySaleEmail({ from: 'Mercari <no-reply@alerts.us.mercari.com>', subject: 'You purchased: Bundle for buyer' }, 'INBOX'),
+    null,
+  );
   assert.equal(classifySaleEmail({ from: 'eBay <ebay@ebay.com>', subject: 'Weekly deals for you' }, 'INBOX'), null);
   assert.equal(classifySaleEmail({ from: 'spoof@ebay.evil.com', subject: 'You made a sale!' }, 'INBOX'), null);
 
@@ -263,6 +302,11 @@ test('a dedicated label favours recall: listing titles may contain any word', ()
 test('INBOX lets explicit sale wording outweigh title-like words, but not real non-sale wording', () => {
   const ebay = (subject: string) => classifySaleEmail({ from: 'eBay <ebay@ebay.com>', subject }, 'INBOX');
   assert.equal(ebay('You made a sale! Draft Horse Figurine'), 'ebay');
+  assert.equal(ebay('You made the sale for Draft Horse Figurine'), 'ebay');
+  assert.equal(
+    classifySaleEmail({ from: 'Mercari <no-reply@alerts.us.mercari.com>', subject: "You've made a sale: Price Drop Records LP" }, 'INBOX'),
+    'mercari',
+  );
   assert.equal(ebay('You sold Watching Eye Pendant'), 'ebay');
   assert.equal(ebay('Time to ship: Price Drop Records LP'), 'ebay');
   assert.equal(ebay('An item you are watching has sold'), null);

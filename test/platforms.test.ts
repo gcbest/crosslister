@@ -138,6 +138,20 @@ test('Etsy URLs, item IDs, image hosts, photo upscaling, prompts, and Gmail sale
 
   // Gmail IMAP classification for Etsy
   assert.equal(classifySaleEmail({ from: 'Etsy Transactions <transaction@etsy.com>', subject: 'You made a sale on Etsy!' }, 'INBOX'), 'etsy');
+  assert.equal(
+    classifySaleEmail(
+      { from: 'Etsy Transactions <transaction@etsy.com>', subject: 'You made a sale on Etsy - Ship by Dec 24 - [$46.08, Order #4289722320]' },
+      'INBOX',
+    ),
+    'etsy',
+  );
+  assert.equal(
+    classifySaleEmail(
+      { from: 'Etsy <noreply@mail.etsy.com>', subject: 'Zakiya, congrats on your first sale! Here are your order details.' },
+      'INBOX',
+    ),
+    'etsy',
+  );
   assert.equal(classifySaleEmail({ from: 'Etsy <noreply@mail.etsy.com>', subject: 'Someone favorited your shop' }, 'INBOX'), null);
   assert.equal(classifySaleEmail({ from: 'Etsy <transaction@etsy.com>', subject: 'Order #12345' }, 'crosslister-sold'), 'etsy');
   assert.equal(classifySaleEmail({ from: 'me@gmail.com', subject: 'Fwd: Etsy - You made a sale!' }, 'crosslister-sold'), 'etsy');

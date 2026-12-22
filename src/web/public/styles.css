@@ -643,6 +643,52 @@ textarea {
   font-size: 15px;
 }
 
+.copy-id-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: border-color 0.12s ease, color 0.12s ease, background-color 0.12s ease, transform 0.08s ease;
+}
+
+.copy-id-btn:hover,
+.copy-id-btn:focus-visible {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.copy-id-btn:active {
+  transform: scale(0.97);
+}
+
+.copy-id-btn.copied {
+  color: var(--ok);
+  border-color: transparent;
+  background: var(--ok-soft);
+}
+
+.copy-id-icon-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.copy-id-icon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
 /* Photo picker & gallery */
 .photo-picker-grid {
   display: grid;

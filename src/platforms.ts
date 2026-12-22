@@ -107,7 +107,7 @@ export const PLATFORM_REGISTRY = {
     },
     email: {
       saleSubject:
-        /\b(you made a sale|item sold|has sold|you sold|order confirmed|new order|buyer paid|time to ship|ready to ship|sale confirmed|congrats[^.\n]*sold)\b|^\s*sold[:!]/i,
+        /\b(you(?:['’]ve|\s+have)? made (?:a|the) sale|item sold|has sold|you sold|order confirmed|new order|buyer paid|time to ship|ready to ship|sale confirmed|congrats[^.\n]*sold)\b|^\s*sold[:!]/i,
     },
   },
   mercari: {
@@ -133,7 +133,7 @@ export const PLATFORM_REGISTRY = {
     },
     email: {
       saleSubject:
-        /\b(you made a sale|you sold|item sold|has sold|order confirmed|new order|time to ship|please ship|ship your item|sale confirmed|congrats[^.\n]*sold)\b|\bsold!|^\s*sold:/i,
+        /\b(you(?:['’]ve|\s+have)? made (?:a|the) sale|you sold|item sold|has sold|order confirmed|new order|time to ship|please ship|ship your item|sale confirmed|congrats[^.\n]*sold)\b|\bsold!|^\s*sold:/i,
     },
   },
   etsy: {
@@ -168,7 +168,7 @@ export const PLATFORM_REGISTRY = {
     },
     email: {
       saleSubject:
-        /\b(you made a sale|made a sale|new order|order confirmed|you sold|item sold|has sold|time to ship|ready to ship|ship your order|sale confirmed|congrats[^.\n]*sold)\b|^\s*sold[:!]/i,
+        /\b(you(?:['’]ve|\s+have)? made (?:a|the) sale|made (?:a|the) sale|new order|order confirmed|you sold|item sold|has sold|time to ship|ready to ship|ship your order|sale confirmed|congrats[^.\n]*(?:sold|on your (?:first )?sale))\b|^\s*sold[:!]/i,
     },
   },
 } as const satisfies Record<string, PlatformSpec>;

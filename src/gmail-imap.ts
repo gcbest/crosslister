@@ -78,7 +78,8 @@ const NON_SALE_SUBJECT =
 const AMBIGUOUS_SUBJECT = /\b(price drop|watching|relisted|draft)\b/i;
 
 /** Wording only a seller's sale email uses; it outweighs an ambiguous word from the item title. */
-const EXPLICIT_SALE_SUBJECT = /\b(you made a sale|you sold|time to ship|ready to ship|please ship|ship your item|ship your order)\b|^\s*sold[:!]/i;
+const EXPLICIT_SALE_SUBJECT =
+  /\b(you(?:['’]ve|\s+have)? made (?:a|the) sale|you sold|time to ship|ready to ship|please ship|ship your item|ship your order)\b|^\s*sold[:!]/i;
 
 /** Quotes an IMAP string literal safely. Rejects control characters that could split commands. */
 export function imapString(value: string): string {

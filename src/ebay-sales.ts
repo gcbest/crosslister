@@ -38,7 +38,7 @@ const MONTHS: Record<string, number> = {
 };
 
 const EXCLUDED_STATUS_PATTERN =
-  /\b(cancell?ed|refunded|awaiting\s+payment|unpaid|payment\s+pending|order\s+cancel(?:l?ed|lation))\b|see\s+cancel\s+details/i;
+  /\b(cancell?ed|(?<!partially\s+)refunded|awaiting\s+payment|unpaid|payment\s+pending|order\s+cancel(?:l?ed|lation))\b|see\s+cancel\s+details/i;
 
 export interface RawEbayOrderItem {
   href?: unknown;
@@ -81,10 +81,16 @@ export const EXTRACT_EBAY_ORDERS_EXPRESSION = `(() => {
   const title = document.title || '';
   const bodyText = clean(document.body?.innerText || '');
   const bodySnippet = bodyText.slice(0, 1200);
-  const table = document.querySelector('main table, table');
+  const tables = [...document.querySelectorAll('table')];
+  const table =
+    tables.find((t) => t.querySelector('a[href*="/itm/"], tr.order-info, tr[class*="orderid_"]')) ||
+    tables.find((t) =>
+      [...t.querySelectorAll('th')].some((th) => /^(?:orders?|date\\s+sold)$/i.test(clean(th.innerText || ''))),
+    ) ||
+    document.querySelector('main table');
   const rowNodes = table
     ? [...table.querySelectorAll('tbody tr, tr')]
-    : [...document.querySelectorAll('main [role="row"]')];
+    : [...document.querySelectorAll('main [role="row"], [role="row"]')];
   const hasOrdersTable = Boolean(table) || rowNodes.length > 0;
   const hasEmptyState = /\\b(0\\s+orders?|no\\s+orders?\\s+(?:found|yet|to\\s+show|matching)|you\\s+(?:don't|do\\s+not)\\s+have\\s+any\\s+orders|we\\s+didn't\\s+find\\s+any\\s+orders)\\b/i.test(bodyText);
   const rows = [];
@@ -92,7 +98,9 @@ export const EXTRACT_EBAY_ORDERS_EXPRESSION = `(() => {
     if (tr.querySelector('th')) continue;
     const rowText = clean(tr.innerText || '');
     if (!rowText || /^bulk actions checkbox\\.\\s*select all/i.test(rowText)) continue;
-    const cells = [...tr.querySelectorAll('td, [role="cell"]')].map((c) => clean(c.innerText || ''));
+    const directCells = [...tr.querySelectorAll(':scope > td, :scope > [role="cell"]')];
+    const cellEls = directCells.length > 0 ? directCells : [...tr.querySelectorAll('td, [role="cell"]')];
+    const cells = cellEls.map((c) => clean(c.innerText || ''));
     const status = cells[1] || '';
     const dateCandidates = cells.slice(4).filter((c) => /\\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\\.?\\s+\\d{1,2}\\b|\\b\\d{4}-\\d{2}-\\d{2}\\b/i.test(c));
     const dateText = dateCandidates[0] || '';
@@ -111,7 +119,7 @@ export const EXTRACT_EBAY_ORDERS_EXPRESSION = `(() => {
       items.push({ href, title: cleanedTitle, itemId: idMatch ? idMatch[1] : undefined });
     }
     if (items.length === 0) {
-      const orderCell = tr.querySelectorAll('td, [role="cell"]')[2];
+      const orderCell = cellEls[2];
       if (orderCell) {
         const anyLink = [...orderCell.querySelectorAll('a')].find((a) => {
           const t = clean(a.innerText || '');
@@ -192,7 +200,7 @@ export function normalizeEbayOrderRows(rawRows: readonly RawEbayOrderRow[], now:
   for (const row of rawRows) {
     const statusText = optionalString(row.status) ?? '';
     const rowText = optionalString(row.rowText) ?? '';
-    if (EXCLUDED_STATUS_PATTERN.test(statusText) || EXCLUDED_STATUS_PATTERN.test(rowText)) continue;
+    if (EXCLUDED_STATUS_PATTERN.test(statusText || rowText)) continue;
 
     const dateText = optionalString(row.dateText) ?? '';
     const soldAt = parseEbayOrderDate(dateText, now) ?? parseEbayOrderDate(rowText, now);

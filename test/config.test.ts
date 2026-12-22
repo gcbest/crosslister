@@ -123,3 +123,24 @@ test('SALE_CHECK_TIMES parses 24h, 12h, and named daily times and rejects bad on
   assert.deepEqual(loadConfig({ SALE_CHECK_TIMES: 'noon, 12:30am, 12:30pm, 23:45' }).saleCheckTimes, ['00:30', '12:00', '12:30', '23:45']);
   assert.throws(() => loadConfig({ SALE_CHECK_TIMES: '08:00, 25:00, someday' }), /SALE_CHECK_TIMES[\s\S]*25:00[\s\S]*someday/);
 });
+
+test('WEB_TLS_* config resolves cert/key paths and validates incomplete or malformed values', () => {
+  assert.equal(loadConfig({}).web.tls, undefined);
+  const cfg = loadConfig({
+    WEB_TLS_CERT: 'data/tls/cert.crt',
+    WEB_TLS_KEY: 'data/tls/cert.key',
+    WEB_TLS_HOST: 'app.home.example.com',
+  });
+  assert.ok(cfg.web.tls);
+  assert.match(cfg.web.tls.certFile, /data\/tls\/cert\.crt$/);
+  assert.match(cfg.web.tls.keyFile, /data\/tls\/cert\.key$/);
+  assert.equal(cfg.web.tls.host, 'app.home.example.com');
+
+  assert.throws(() => loadConfig({ WEB_TLS_CERT: 'only.crt' }), /WEB_TLS_KEY/);
+  assert.throws(() => loadConfig({ WEB_TLS_KEY: 'only.key' }), /WEB_TLS_CERT/);
+  assert.throws(() => loadConfig({ WEB_TLS_HOST: 'app.home.example.com' }), /WEB_TLS_CERT/);
+  assert.throws(
+    () => loadConfig({ WEB_TLS_CERT: 'a.crt', WEB_TLS_KEY: 'a.key', WEB_TLS_HOST: 'https://bad.example' }),
+    /WEB_TLS_HOST/,
+  );
+});

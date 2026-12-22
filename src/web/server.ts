@@ -1,5 +1,7 @@
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
+import type { Server as HttpsServer } from 'node:https';
 import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { networkInterfaces } from 'node:os';
@@ -87,10 +89,17 @@ export interface WebStateSnapshot {
   activity: ActivityEntry[];
 }
 
+export interface WebServerTlsOptions {
+  certFile: string;
+  keyFile: string;
+  host?: string;
+}
+
 export interface WebServerOptions {
   host: string;
   port: number;
   password?: string;
+  tls?: WebServerTlsOptions;
   dataDir: string;
   gmailEnabled: boolean;
   app: App;
@@ -103,22 +112,29 @@ export interface WebServerOptions {
   heartbeatMs?: number;
 }
 
-export function discoverUrls(host: string, port: number): { local: string; lan: string[] } {
+export function discoverUrls(
+  host: string,
+  port: number,
+  options?: { scheme?: 'http' | 'https'; tlsHost?: string },
+): { local: string; lan: string[]; tls?: string } {
+  const scheme = options?.scheme ?? 'http';
+  const portSuffix = (scheme === 'https' && port === 443) || (scheme === 'http' && port === 80) ? '' : `:${port}`;
+  const tlsUrl = options?.tlsHost ? `https://${options.tlsHost}${port === 443 ? '' : `:${port}`}` : undefined;
   const wildcard = host === '0.0.0.0' || host === '::' || host === '';
   const loopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
-  const local = wildcard || loopback ? `http://localhost:${port}` : `http://${host}:${port}`;
-  if (!wildcard) return { local, lan: [] };
+  const local = wildcard || loopback ? `${scheme}://localhost${portSuffix}` : `${scheme}://${host}${portSuffix}`;
+  if (!wildcard) return { local, lan: [], ...(tlsUrl ? { tls: tlsUrl } : {}) };
   const lan: string[] = [];
   const interfaces = networkInterfaces();
   for (const entries of Object.values(interfaces)) {
     for (const entry of entries ?? []) {
       if (entry.family === 'IPv4' && !entry.internal) {
-        const url = `http://${entry.address}:${port}`;
+        const url = `${scheme}://${entry.address}${portSuffix}`;
         if (!lan.includes(url)) lan.push(url);
       }
     }
   }
-  return { local, lan };
+  return { local, lan, ...(tlsUrl ? { tls: tlsUrl } : {}) };
 }
 
 export function serializeListing(listing: Listing, preferredPlatforms: readonly Platform[]): WebListing {
@@ -158,7 +174,8 @@ export class WebServer {
   readonly #options: WebServerOptions;
   readonly #auth: AuthManager;
   readonly #log: Logger;
-  readonly #server: Server;
+  readonly #server: Server | HttpsServer;
+  readonly #httpsServer: HttpsServer | null;
   readonly #sseClients = new Set<ServerResponse>();
   readonly #unsubscribers: (() => void)[] = [];
   readonly #assets: {
@@ -188,7 +205,7 @@ export class WebServer {
       manifest: readFileSync(path.join(PUBLIC_DIR, 'manifest.webmanifest'), 'utf8'),
       icon: readFileSync(path.join(PROJECT_ROOT, 'assets', 'icon.svg'), 'utf8'),
     };
-    this.#server = createServer((req, res) => {
+    const onRequest = (req: IncomingMessage, res: ServerResponse) => {
       void this.#handleRequest(req, res).catch((error: unknown) => {
         if (error instanceof HttpError) {
           this.#sendJson(res, error.status, { error: error.message });
@@ -197,7 +214,17 @@ export class WebServer {
           if (!res.headersSent) this.#sendJson(res, 500, { error: 'Internal server error.' });
         }
       });
-    });
+    };
+    if (options.tls) {
+      const cert = readFileSync(options.tls.certFile);
+      const key = readFileSync(options.tls.keyFile);
+      const httpsServer = createHttpsServer({ cert, key }, onRequest);
+      this.#server = httpsServer;
+      this.#httpsServer = httpsServer;
+    } else {
+      this.#server = createServer(onRequest);
+      this.#httpsServer = null;
+    }
 
     this.#unsubscribers.push(
       options.store.subscribe(() => {
@@ -216,8 +243,30 @@ export class WebServer {
     return this.#listeningPort;
   }
 
-  get urls(): { local: string; lan: string[] } {
-    return discoverUrls(this.#options.host, this.#listeningPort);
+  get tlsEnabled(): boolean {
+    return this.#httpsServer !== null;
+  }
+
+  get urls(): { local: string; lan: string[]; tls?: string } {
+    return discoverUrls(
+      this.#options.host,
+      this.#listeningPort,
+      this.#options.tls ? { scheme: 'https', tlsHost: this.#options.tls.host } : undefined,
+    );
+  }
+
+  reloadTls(): boolean {
+    if (!this.#options.tls || !this.#httpsServer) return false;
+    try {
+      const cert = readFileSync(this.#options.tls.certFile);
+      const key = readFileSync(this.#options.tls.keyFile);
+      this.#httpsServer.setSecureContext({ cert, key });
+      this.#log('TLS certificate reloaded.');
+      return true;
+    } catch (error) {
+      this.#log(`TLS reload failed (keeping existing certificate): ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
   }
 
   get authEnabled(): boolean {
@@ -322,7 +371,8 @@ export class WebServer {
   async #handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     this.#setSecurityHeaders(res);
     const method = (req.method ?? 'GET').toUpperCase();
-    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+    const scheme = this.#httpsServer ? 'https' : 'http';
+    const url = new URL(req.url ?? '/', `${scheme}://${req.headers.host ?? 'localhost'}`);
     const pathname = url.pathname;
 
     // Static PWA shell (contains zero listing/config secrets)

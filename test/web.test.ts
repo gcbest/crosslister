@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { request as httpsRequest } from 'node:https';
 import path from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
@@ -756,6 +758,94 @@ test('Web API supports adding photos while drafting and deleting listings from t
   assert.match(js, /Drafting in progress — you can still add more photos now\./);
 });
 
+test('WebServer serves native HTTPS with reloadable TLS context and formats HTTPS URLs', async (t) => {
+  const httpsUrls = discoverUrls('0.0.0.0', 3000, { scheme: 'https', tlsHost: 'app.home.example.com' });
+  assert.equal(httpsUrls.local, 'https://localhost:3000');
+  assert.equal(httpsUrls.tls, 'https://app.home.example.com:3000');
+  const port443 = discoverUrls('127.0.0.1', 443, { scheme: 'https', tlsHost: 'app.home.example.com' });
+  assert.equal(port443.local, 'https://localhost');
+  assert.equal(port443.tls, 'https://app.home.example.com');
+
+  const dir = tempDir(t);
+  const keyFile = path.join(dir, 'test.key');
+  const certFile = path.join(dir, 'test.crt');
+  execFileSync('openssl', [
+    'req',
+    '-x509',
+    '-newkey',
+    'ec',
+    '-pkeyopt',
+    'ec_paramgen_curve:prime256v1',
+    '-keyout',
+    keyFile,
+    '-out',
+    certFile,
+    '-days',
+    '1',
+    '-nodes',
+    '-subj',
+    '/CN=localhost',
+    '-addext',
+    'subjectAltName=DNS:localhost,IP:127.0.0.1',
+  ]);
+
+  const dataDir = tempDir(t);
+  const store = new ListingStore(path.join(dataDir, 'listings.json'));
+  const queue = new JobQueue();
+  const activity = new ActivityLog({ file: path.join(dataDir, 'activity.json') });
+  const app = new App(
+    { publishMode: 'draft', saleCheckIntervalMinutes: 0, dryRun: false, dataDir },
+    {
+      post: async () => {},
+      store,
+      queue,
+      drafts: new FakeDrafts(),
+      browser: new FakeBrowser(),
+      log: () => {},
+      images: (url) => new FakeImages().download(url),
+    },
+  );
+  const server = new WebServer({
+    host: '127.0.0.1',
+    port: 0,
+    tls: { certFile, keyFile, host: 'app.home.example.com' },
+    dataDir,
+    gmailEnabled: false,
+    app,
+    store,
+    queue,
+    activity,
+    heartbeatMs: 0,
+  });
+  await server.start();
+  t.after(async () => {
+    app.stop();
+    await server.stop();
+  });
+
+  assert.equal(server.tlsEnabled, true);
+  assert.equal(server.urls.tls, `https://app.home.example.com:${server.port}`);
+
+  const ca = readFileSync(certFile);
+  const res = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const req = httpsRequest(
+      { host: '127.0.0.1', port: server.port, path: '/api/auth/status', method: 'GET', ca },
+      (response) => {
+        let body = '';
+        response.on('data', (chunk) => {
+          body += chunk;
+        });
+        response.on('end', () => resolve({ status: response.statusCode ?? 0, body }));
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(JSON.parse(res.body), { authRequired: false, authenticated: true });
+  assert.equal(server.reloadTls(), true);
+});
+
 test('keyword search filters listings via API and ships search UI in the Web bundle', async (t) => {
   assert.deepEqual(tokenizeSearchQuery('  Patagonia   NAVY  '), ['patagonia', 'navy']);
   assert.deepEqual(tokenizeSearchQuery('   '), []);
@@ -872,4 +962,19 @@ test('keyword search filters listings via API and ships search UI in the Web bun
   assert.match(js, /function matchesListingSearch/);
   assert.match(js, /function populateHomeListRegion/);
   assert.match(js, /Clear search/);
+});
+
+test('Web UI ships a copy-item-ID button with clipboard fallback', async (t) => {
+  const h = await webHarness(t);
+
+  const css = await (await fetch(`${h.baseUrl}/styles.css`)).text();
+  assert.match(css, /\.copy-id-btn/);
+  assert.match(css, /\.copy-id-btn\.copied/);
+
+  const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
+  assert.match(js, /async function copyText/);
+  assert.match(js, /navigator\.clipboard\.writeText/);
+  assert.match(js, /function renderCopyIdButton/);
+  assert.match(js, /renderCopyIdButton\(listing\.id\)/);
+  assert.match(js, /Copied ID:/);
 });

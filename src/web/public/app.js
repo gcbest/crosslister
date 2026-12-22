@@ -101,6 +101,37 @@ function showToast(message, kind = 'info', durationMs = 3600) {
   }, durationMs);
 }
 
+async function copyText(text) {
+  const value = String(text ?? '');
+  if (!value) return false;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch {
+      // Fall back to execCommand for non-HTTPS LAN origins or restricted contexts
+    }
+  }
+  const textarea = document.createElement('textarea');
+  textarea.value = value;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.top = '-9999px';
+  textarea.style.left = '-9999px';
+  textarea.style.opacity = '0';
+  document.body.append(textarea);
+  try {
+    textarea.focus();
+    textarea.select();
+    textarea.setSelectionRange(0, value.length);
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    textarea.remove();
+  }
+}
+
 function formatPrice(value) {
   if (typeof value !== 'number' || !Number.isFinite(value)) return '';
   return `$${Number.isInteger(value) ? value : value.toFixed(2)}`;
@@ -594,6 +625,11 @@ function svgIcon(kind, className = '') {
   } else if (kind === 'search') {
     add('circle', { cx: '11', cy: '11', r: '7' });
     add('line', { x1: '21', y1: '21', x2: '16.65', y2: '16.65' });
+  } else if (kind === 'copy') {
+    add('rect', { x: '9', y: '9', width: '13', height: '13', rx: '2', ry: '2' });
+    add('path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' });
+  } else if (kind === 'check') {
+    add('polyline', { points: '20 6 9 17 4 12' });
   }
   return svg;
 }
@@ -1918,6 +1954,43 @@ function renderCreateLinkForm() {
 
 // ---- Listing Detail View ------------------------------------------------------------------------
 
+function renderCopyIdButton(id) {
+  let resetTimer = null;
+  const label = el('span', { text: `ID ${id}` });
+  const iconSlot = el('span', { className: 'copy-id-icon-wrap' }, [svgIcon('copy', 'copy-id-icon')]);
+  const btn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'copy-id-btn',
+      'aria-label': `Copy item ID ${id}`,
+      title: 'Copy item ID',
+      onClick: async () => {
+        const ok = await copyText(id);
+        if (!ok) {
+          showToast('Could not copy ID.', 'error');
+          return;
+        }
+        showToast(`Copied ID: ${id}`, 'ok', 2200);
+        if (!btn.isConnected) return;
+        btn.classList.add('copied');
+        label.textContent = 'Copied';
+        iconSlot.replaceChildren(svgIcon('check', 'copy-id-icon'));
+        if (resetTimer) clearTimeout(resetTimer);
+        resetTimer = setTimeout(() => {
+          resetTimer = null;
+          if (!btn.isConnected) return;
+          btn.classList.remove('copied');
+          label.textContent = `ID ${id}`;
+          iconSlot.replaceChildren(svgIcon('copy', 'copy-id-icon'));
+        }, 1800);
+      },
+    },
+    [label, iconSlot],
+  );
+  return btn;
+}
+
 function renderDetailView(listingId) {
   const listing = state.listings.find((l) => l.id === listingId);
   if (!listing) {
@@ -1962,7 +2035,7 @@ function renderDetailView(listingId) {
     el('h2', { style: 'margin:4px 0 0;font-size:18px;word-break:break-word', text: title }),
     el('div', { className: 'row' }, [
       priceSummary ? el('span', { className: 'price-text', text: priceSummary }) : null,
-      el('span', { className: 'muted', text: `ID ${listing.id}` }),
+      renderCopyIdButton(listing.id),
     ]),
     headerComp,
   ]);
