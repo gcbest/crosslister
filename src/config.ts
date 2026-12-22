@@ -2,12 +2,26 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_DECISIONS_MIN_CONFIDENCE,
+  DEFAULT_GEMINI_DECISIONS_MODEL,
+  resolveGeminiDecisionsApiKey,
+} from './gemini-decisions.ts';
+import type { ApiKeySource } from './gemini-decisions.ts';
 import { ALL_PLATFORMS, DEFAULT_PLATFORMS, parsePlatformList } from './platforms.ts';
 import type { Platform, PublishMode } from './types.ts';
 
 export type Env = Record<string, string | undefined>;
 
 export const PROJECT_ROOT = fileURLToPath(new URL('..', import.meta.url));
+
+export interface GeminiDecisionsConfig {
+  enabled: boolean;
+  apiKey?: string;
+  apiKeySource?: ApiKeySource;
+  model: string;
+  minConfidence: number;
+}
 
 export interface GmailConfig {
   user: string;
@@ -17,10 +31,17 @@ export interface GmailConfig {
   port: number;
 }
 
+export interface WebTlsConfig {
+  certFile: string;
+  keyFile: string;
+  host?: string;
+}
+
 export interface WebConfig {
   port: number;
   host: string;
   password?: string;
+  tls?: WebTlsConfig;
 }
 
 export interface Config {
@@ -44,6 +65,7 @@ export interface Config {
   browserTimeoutMs: number;
   dataDir: string;
   gmail?: GmailConfig;
+  geminiDecisions: GeminiDecisionsConfig;
 }
 
 export function parseEnvFile(text: string): Record<string, string> {
@@ -120,7 +142,27 @@ export function loadConfig(env: Env = process.env): Config {
   if (/[\r\n\s]/.test(host)) problems.push('WEB_HOST looks wrong');
   const password = get('WEB_PASSWORD') || undefined;
   if (password && /[\r\n]/.test(password)) problems.push('WEB_PASSWORD must be a single line');
-  const web: WebConfig = { port, host, ...(password ? { password } : {}) };
+  const rawTlsCert = get('WEB_TLS_CERT');
+  const rawTlsKey = get('WEB_TLS_KEY');
+  const rawTlsHost = get('WEB_TLS_HOST');
+  let tls: WebTlsConfig | undefined;
+  if (rawTlsCert || rawTlsKey) {
+    if (!rawTlsCert) problems.push('WEB_TLS_CERT is required when WEB_TLS_KEY is set');
+    if (!rawTlsKey) problems.push('WEB_TLS_KEY is required when WEB_TLS_CERT is set');
+    if (/[\r\n]/.test(rawTlsCert)) problems.push('WEB_TLS_CERT must be a single line');
+    if (/[\r\n]/.test(rawTlsKey)) problems.push('WEB_TLS_KEY must be a single line');
+    if (rawTlsHost && /[\r\n\s/]/.test(rawTlsHost)) problems.push('WEB_TLS_HOST must be a hostname (without https:// or path)');
+    if (rawTlsCert && rawTlsKey) {
+      tls = {
+        certFile: path.resolve(PROJECT_ROOT, rawTlsCert),
+        keyFile: path.resolve(PROJECT_ROOT, rawTlsKey),
+        ...(rawTlsHost ? { host: rawTlsHost } : {}),
+      };
+    }
+  } else if (rawTlsHost) {
+    problems.push('WEB_TLS_CERT and WEB_TLS_KEY are required when WEB_TLS_HOST is set');
+  }
+  const web: WebConfig = { port, host, ...(password ? { password } : {}), ...(tls ? { tls } : {}) };
 
   const rawPlatforms = get('PLATFORMS');
   let platforms: Platform[] = [...DEFAULT_PLATFORMS];
@@ -148,6 +190,11 @@ export function loadConfig(env: Env = process.env): Config {
     }
   }
 
+  const decisionsEnabled = choice('GEMINI_DECISIONS_ENABLED', ['true', 'false'], 'true') === 'true';
+  const decisionsModel = get('GEMINI_DECISIONS_MODEL') || DEFAULT_GEMINI_DECISIONS_MODEL;
+  const decisionsMinConfidence = number('GEMINI_DECISIONS_MIN_CONFIDENCE', DEFAULT_DECISIONS_MIN_CONFIDENCE, 0.1, 0.99);
+  const resolvedDecisionsKey = decisionsEnabled ? resolveGeminiDecisionsApiKey(env) : undefined;
+
   const config: Config = {
     web,
     platforms,
@@ -165,6 +212,12 @@ export function loadConfig(env: Env = process.env): Config {
     browserTimeoutMs: number('OPENCODE_BROWSER_TIMEOUT_MINUTES', 20, 1, 120) * 60_000,
     dataDir: path.resolve(PROJECT_ROOT, get('DATA_DIR') || 'data'),
     gmail,
+    geminiDecisions: {
+      enabled: decisionsEnabled && Boolean(resolvedDecisionsKey),
+      ...(resolvedDecisionsKey ? { apiKey: resolvedDecisionsKey.key, apiKeySource: resolvedDecisionsKey.source } : {}),
+      model: decisionsModel,
+      minConfidence: decisionsMinConfidence,
+    },
   };
   if (problems.length > 0) throw new ConfigError(`Invalid configuration:\n- ${problems.join('\n- ')}`);
   return config;

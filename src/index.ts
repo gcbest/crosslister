@@ -4,9 +4,11 @@ import path from 'node:path';
 import { App } from './app.ts';
 import { OpencodeBrowser } from './browser.ts';
 import { ConfigError, loadConfig, loadEnvFile, PROJECT_ROOT } from './config.ts';
+import { createDecisionPublishers } from './decision-publisher.ts';
 import { OpencodeDraftWriter } from './draft.ts';
 import { findEbaySoldCompViaBrowse } from './ebay-comp.ts';
 import { checkEbaySalesViaBrowse } from './ebay-sales.ts';
+import { GeminiDecisionsClient } from './gemini-decisions.ts';
 import { GmailImapWatcher, ImapError } from './gmail-imap.ts';
 import { OpencodeCli } from './opencode.ts';
 import { formatReport, hasFailure, localChecks, runPreflight } from './preflight.ts';
@@ -103,6 +105,19 @@ async function main(): Promise<void> {
   const activity = new ActivityLog({ file: path.join(config.dataDir, 'activity.json'), log });
   await activity.load();
 
+  const directPublishers =
+    config.geminiDecisions.enabled && config.geminiDecisions.apiKey
+      ? createDecisionPublishers({
+          decisions: new GeminiDecisionsClient({
+            apiKey: config.geminiDecisions.apiKey,
+            model: config.geminiDecisions.model,
+            log,
+          }),
+          minConfidence: config.geminiDecisions.minConfidence,
+          log,
+        })
+      : undefined;
+
   const app = new App(
     {
       platforms: config.platforms,
@@ -129,6 +144,7 @@ async function main(): Promise<void> {
         salesCheckers: {
           ebay: () => checkEbaySalesViaBrowse({ timeoutMs: config.compTimeoutMs, log }),
         },
+        directPublishers,
         log,
       }),
       images: (url) => fetchRemoteImage(url),
@@ -139,6 +155,7 @@ async function main(): Promise<void> {
     host: config.web.host,
     port: config.web.port,
     password: config.web.password,
+    tls: config.web.tls,
     dataDir: config.dataDir,
     gmailEnabled: Boolean(config.gmail),
     app,
@@ -176,6 +193,9 @@ async function main(): Promise<void> {
   };
   process.on('SIGINT', () => void shutDown('SIGINT'));
   process.on('SIGTERM', () => void shutDown('SIGTERM'));
+  process.on('SIGHUP', () => {
+    web.reloadTls();
+  });
 
   // Listing can wait for a fix, so problems here are reported without holding up the Web UI.
   void localChecks().then((results) => {
@@ -191,11 +211,15 @@ async function main(): Promise<void> {
   const gmailNote = config.gmail ? ` Gmail watch: ${config.gmail.mailbox} (IMAP IDLE, starting in the background).` : '';
   await startRuntime({ app, web, gmail, log });
   const urls = web.urls;
+  const primary = urls.tls ?? urls.local;
   const lan = urls.lan.length > 0 ? ` | LAN: ${urls.lan.join(', ')}` : '';
   const authNote = web.authEnabled ? 'password protected' : 'no WEB_PASSWORD set';
-  log(`Web UI ready: ${urls.local}${lan} (${authNote}).`);
+  log(`Web UI ready: ${primary}${lan} (${authNote}).`);
+  const decisionsNote = config.geminiDecisions.enabled
+    ? ` Direct publish: ${config.geminiDecisions.model} (key: ${config.geminiDecisions.apiKeySource}).`
+    : '';
   log(
-    `Platforms: ${config.platforms.join(', ')}. Publish mode: ${config.publishMode}. Sale checks: ${checks}.${gmailNote}${config.autoDelistDryRun ? ' Automatic delisting is a dry run.' : ''}`,
+    `Platforms: ${config.platforms.join(', ')}. Publish mode: ${config.publishMode}. Sale checks: ${checks}.${decisionsNote}${gmailNote}${config.autoDelistDryRun ? ' Automatic delisting is a dry run.' : ''}`,
   );
 }
 

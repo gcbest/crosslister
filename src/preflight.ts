@@ -6,6 +6,7 @@ import { BROWSER_AGENT } from './browser.ts';
 import { defaultOpencodeBin, loadConfig, parseModelList, PROJECT_ROOT } from './config.ts';
 import type { Config, Env, GmailConfig, WebConfig } from './config.ts';
 import { DRAFT_AGENT } from './draft.ts';
+import { DEFAULT_GEMINI_DECISIONS_MODEL, resolveGeminiDecisionsApiKey } from './gemini-decisions.ts';
 import { verifyGmailImap } from './gmail-imap.ts';
 import { sanitizedEnv } from './opencode.ts';
 
@@ -59,13 +60,23 @@ export async function runPreflight(deps: PreflightDeps = {}): Promise<CheckResul
     results.push(webCheck(config.web));
     if (config.gmail) results.push(await gmailCheck(config.gmail, deps));
   }
-  const secrets = [config?.gmail?.appPassword, config?.web.password].filter((value): value is string => Boolean(value));
+  const secrets = [
+    config?.gmail?.appPassword,
+    config?.web.password,
+    config?.geminiDecisions.apiKey,
+  ].filter((value): value is string => Boolean(value));
   return results.map((result) => ({ ...result, detail: redact(result.detail, secrets) }));
 }
 
 /** Checks that need neither network services nor a valid configuration. Never throws, and never runs a model. */
 export async function localChecks(deps: PreflightDeps = {}): Promise<CheckResult[]> {
-  const checks = await Promise.all([checkOpencode(deps), checkDraftModel(deps), checkBrowserModel(deps), checkBrowse(deps)]);
+  const checks = await Promise.all([
+    checkOpencode(deps),
+    checkDraftModel(deps),
+    checkBrowserModel(deps),
+    checkGeminiDecisions(deps),
+    checkBrowse(deps),
+  ]);
   return checks.flat();
 }
 
@@ -137,6 +148,33 @@ async function checkBrowserModel(deps: PreflightDeps): Promise<CheckResult[]> {
   return models.length > 0 ? [{ name: 'Browser model', status: 'pass', detail: models.join(' -> ') }] : [];
 }
 
+async function checkGeminiDecisions(deps: PreflightDeps): Promise<CheckResult[]> {
+  const env = deps.env ?? process.env;
+  const rawEnabled = (env['GEMINI_DECISIONS_ENABLED'] ?? '').trim().toLowerCase();
+  const model = (env['GEMINI_DECISIONS_MODEL'] ?? '').trim() || DEFAULT_GEMINI_DECISIONS_MODEL;
+  if (rawEnabled === 'false') {
+    return [{ name: 'Gemini Decisions', status: 'pass', detail: 'disabled (GEMINI_DECISIONS_ENABLED=false)' }];
+  }
+  const resolved = resolveGeminiDecisionsApiKey(env, deps.homeDir ?? homedir());
+  if (!resolved) {
+    if (rawEnabled === 'true') {
+      return [
+        {
+          name: 'Gemini Decisions',
+          status: 'warn',
+          detail: 'GEMINI_DECISIONS_ENABLED=true but no API key found; set GEMINI_DECISIONS_API_KEY (Google AI Studio free-tier key)',
+        },
+      ];
+    }
+    return [];
+  }
+  const tierHint =
+    resolved.source === 'opencode-auth'
+      ? ' (from OpenCode Google auth; set GEMINI_DECISIONS_API_KEY to pin a dedicated free-tier AI Studio key)'
+      : ` (from ${resolved.source})`;
+  return [{ name: 'Gemini Decisions', status: 'pass', detail: `${model}${tierHint}` }];
+}
+
 async function checkBrowse(deps: PreflightDeps): Promise<CheckResult> {
   const name = 'OpenCode Browse';
   const bin = findBrowse(deps);
@@ -169,18 +207,29 @@ function isExecutable(file: string): boolean {
 }
 
 function webCheck(web: WebConfig): CheckResult {
+  if (web.tls) {
+    const missing = [web.tls.certFile, web.tls.keyFile].filter((file) => !existsSync(file));
+    if (missing.length > 0) {
+      return {
+        name: 'Web UI',
+        status: 'fail',
+        detail: `TLS file missing: ${missing.join(', ')}`,
+      };
+    }
+  }
   const localOnly = web.host === '127.0.0.1' || web.host === 'localhost' || web.host === '::1';
+  const tlsLabel = web.tls ? `, HTTPS${web.tls.host ? ` (${web.tls.host})` : ''}` : '';
   if (!web.password && !localOnly) {
     return {
       name: 'Web UI',
       status: 'warn',
-      detail: `${web.host}:${web.port} with no WEB_PASSWORD set (set WEB_PASSWORD before exposing via cloudflared or untrusted Wi-Fi)`,
+      detail: `${web.host}:${web.port}${tlsLabel} with no WEB_PASSWORD set (set WEB_PASSWORD before exposing via cloudflared or untrusted Wi-Fi)`,
     };
   }
   return {
     name: 'Web UI',
     status: 'pass',
-    detail: `${web.host}:${web.port} (${web.password ? 'password protected' : 'loopback only'})`,
+    detail: `${web.host}:${web.port}${tlsLabel} (${web.password ? 'password protected' : 'loopback only'})`,
   };
 }
 

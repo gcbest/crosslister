@@ -478,3 +478,69 @@ test('checkSales uses direct salesChecker when configured and falls back to LLM 
   assert.equal((await disconnectedAgent.checkSales('ebay')).status, 'error');
   assert.equal(connLlmCalls, 0);
 });
+
+test('publish uses directPublishers when configured and falls back cleanly with draftUrl when deferred', async () => {
+  let llmCalls = 0;
+  let capturedPrompt = '';
+  const directAgent = new OpencodeBrowser(
+    {
+      run: async (req) => {
+        llmCalls += 1;
+        capturedPrompt = req.prompt;
+        return {
+          text: json({ status: 'draft', url: 'https://www.ebay.com/lstng?draftId=555&mode=AddItem' }),
+          completedTools: ['browse_navigate'],
+        };
+      },
+    },
+    {
+      timeoutMs: 1000,
+      directPublishers: {
+        mercari: async () => ({
+          outcome: 'done',
+          result: { status: 'draft', url: 'https://www.mercari.com/mypage/listings/draft/ready-to-list/' },
+        }),
+        ebay: async () => ({
+          outcome: 'fallback',
+          reason: 'low confidence on required Brand specific',
+          draftUrl: 'https://www.ebay.com/lstng?draftId=555&mode=AddItem',
+        }),
+      },
+    },
+  );
+
+  // Direct publisher success makes zero OpenCode LLM calls
+  const mercariRes = await directAgent.publish(fresh(), 'mercari', 'draft');
+  assert.equal(mercariRes.status, 'draft');
+  assert.equal(llmCalls, 0);
+
+  // Fallback forwards draftUrl so OpenCode resumes the existing draft instead of duplicating
+  const ebayRes = await directAgent.publish(fresh(), 'ebay', 'draft');
+  assert.equal(ebayRes.status, 'draft');
+  assert.equal(llmCalls, 1);
+  assert.match(capturedPrompt, /https:\/\/www\.ebay\.com\/lstng\?draftId=555&mode=AddItem/);
+  assert.match(capturedPrompt, /Never create a duplicate/);
+
+  // needs_human from direct publisher never falls back to OpenCode
+  let gateLlmCalls = 0;
+  const gateAgent = new OpencodeBrowser(
+    {
+      run: async () => {
+        gateLlmCalls += 1;
+        return { text: json({ status: 'draft' }), completedTools: ['browse_navigate'] };
+      },
+    },
+    {
+      timeoutMs: 1000,
+      directPublishers: {
+        ebay: async () => ({
+          outcome: 'done',
+          result: { status: 'needs_human', detail: 'eBay CAPTCHA shown' },
+        }),
+      },
+    },
+  );
+  const gateRes = await gateAgent.publish(fresh(), 'ebay', 'draft');
+  assert.equal(gateRes.status, 'needs_human');
+  assert.equal(gateLlmCalls, 0);
+});

@@ -6,6 +6,7 @@ import type { JsonObject } from './json.ts';
 import { OpencodeError, OpencodeShutdownError, OpencodeTimeoutError } from './opencode.ts';
 import type { OpencodeResult, OpencodeRunner } from './opencode.ts';
 import { cleanTitle, parseCondition, parsePrice, parseShipping } from './draft.ts';
+import type { DirectPublisherFn } from './decision-publisher.ts';
 import { getPlatform, MAX_IMPORTED_PHOTOS, upgradePlatformImageUrl } from './platforms.ts';
 import { buildCompSearchQuery, compSearchPrompt, delistPrompt, importPrompt, publishPrompt, salesPrompt, updatePrompt } from './prompts.ts';
 import { isAllowedImageUrl } from './remote-images.ts';
@@ -52,6 +53,8 @@ export interface OpencodeBrowserOptions {
   compFinder?: (item: Draft, note: string) => Promise<CompLookupResult>;
   /** Optional direct sale checkers (e.g. via `browse` CLI) that avoid browser-LLM calls; falls back to LLM on DOM errors. */
   salesCheckers?: Partial<Record<Platform, () => Promise<SalesResult>>>;
+  /** Optional direct publishers (e.g. `browse` CLI + Gemini Decision 2); falls back cleanly to browser agent on unhandled layouts/quota. */
+  directPublishers?: Partial<Record<Platform, DirectPublisherFn>>;
   log?: Logger;
 }
 
@@ -68,7 +71,40 @@ export class OpencodeBrowser implements BrowserAgent {
   async publish(listing: Listing, platform: Platform, mode: PublishMode): Promise<PublishResult> {
     const allowedPhotos = listing.photos.slice(0, getPlatform(platform).maxPhotos);
     return this.#withStagedPhotos(allowedPhotos, async (photos) => {
-      const prompt = publishPrompt(listing, platform, mode, photos);
+      let targetListing = listing;
+      const direct = this.#options.directPublishers?.[platform];
+      if (direct) {
+        await this.#pace(platform);
+        try {
+          const outcome = await direct(listing, mode, photos);
+          if (outcome.outcome === 'done') return outcome.result;
+          this.#options.log?.(
+            `publish ${platform}: direct decision publisher deferred (${outcome.reason}); falling back to browser agent`,
+          );
+          if (outcome.draftUrl || outcome.platformItemId) {
+            const existing = listing.platforms[platform];
+            targetListing = {
+              ...listing,
+              platforms: {
+                ...listing.platforms,
+                [platform]: {
+                  ...(existing ?? { status: 'publishing', attempts: 1, updatedAt: new Date().toISOString() }),
+                  ...(outcome.draftUrl ? { url: outcome.draftUrl } : {}),
+                  ...(outcome.platformItemId ? { platformItemId: outcome.platformItemId } : {}),
+                },
+              },
+            };
+          }
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          this.#options.log?.(
+            `publish ${platform}: direct decision publisher threw (${detail}); falling back to browser agent`,
+          );
+        } finally {
+          this.#lastSiteRun.set(platform, Date.now());
+        }
+      }
+      const prompt = publishPrompt(targetListing, platform, mode, photos);
       const reply = await this.#ask(prompt, `crosslister: publish ${platform}`, true, platform);
       if ('status' in reply) return reply;
       return parsePublish(reply.json, platform, mode);
