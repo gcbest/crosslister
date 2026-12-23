@@ -119,9 +119,9 @@ test('Etsy URLs, item IDs, image hosts, photo upscaling, prompts, and Gmail sale
   assert.match(delistPrompt(listing, 'etsy'), /Remove exactly one Etsy listing[\s\S]*deactivate the listing/);
   assert.match(importPrompt(ETSY_LINK, 'etsy'), /Read one Etsy listing[\s\S]*numeric listing ID/);
 
-  // OpencodeBrowser enforces per-platform maxPhotos when staging photos for Etsy (10 max)
+  // OpencodeBrowser enforces per-platform maxPhotos when staging photos for Etsy (20 max)
   const dir = tempDir(t);
-  const twelvePhotos = Array.from({ length: 12 }, (_, i) => {
+  const twentyTwoPhotos = Array.from({ length: 22 }, (_, i) => {
     const file = path.join(dir, `${String(i + 1).padStart(2, '0')}-p.jpg`);
     writeFileSync(file, `img-${i + 1}`);
     return file;
@@ -134,11 +134,11 @@ test('Etsy URLs, item IDs, image hosts, photo upscaling, prompts, and Gmail sale
     },
   };
   const browser = new OpencodeBrowser(runner, { timeoutMs: 1000 });
-  await browser.publish(makeListing({ photos: twelvePhotos }), 'etsy', 'draft');
+  await browser.publish(makeListing({ photos: twentyTwoPhotos }), 'etsy', 'draft');
   const staged = [...requests[0]!.prompt.matchAll(/^- (\/.*\.jpg)$/gm)].map((m) => path.basename(m[1]!));
-  assert.equal(staged.length, 10, 'Etsy publish stages at most 10 photos');
+  assert.equal(staged.length, 20, 'Etsy publish stages at most 20 photos');
   assert.equal(staged[0], '01-p.jpg');
-  assert.equal(staged[9], '10-p.jpg');
+  assert.equal(staged[19], '20-p.jpg');
 
   // Gmail IMAP classification for Etsy
   assert.equal(classifySaleEmail({ from: 'Etsy Transactions <transaction@etsy.com>', subject: 'You made a sale on Etsy!' }, 'INBOX'), 'etsy');
@@ -293,17 +293,17 @@ test('3-platform sale delists both other sites, including via Gmail email trigge
 test('3-platform cross-listing from links: all other sites, selective target, Etsy source, and photo limits', async (t) => {
   const platforms: Platform[] = ['ebay', 'mercari', 'etsy'];
 
-  // Bare eBay link cross-lists to both Mercari and Etsy, noting Etsy's 10-photo limit when 15 photos exist
+  // Bare eBay link cross-lists to both Mercari and Etsy, noting Mercari's 12-photo limit when 22 photos exist
   const all = await harness(t, { platforms });
   all.browser.onImport = (url, on) =>
-    importedListing(url, on, { photoUrls: Array.from({ length: 15 }, (_, i) => `https://i.ebayimg.com/images/g/${i}/s-l1600.jpg`) });
+    importedListing(url, on, { photoUrls: Array.from({ length: 22 }, (_, i) => `https://i.ebayimg.com/images/g/${i}/s-l1600.jpg`) });
   await all.app.createListingFromLink(EBAY_LINK);
   await all.app.idle();
   assert.deepEqual(all.browser.calls, [`import ebay ${EBAY_LINK}`, 'publish mercari draft', 'publish etsy draft']);
-  assert.equal(all.listing().photos.length, 12, 'downloads up to max across targets (12 for Mercari)');
-  assert.equal(all.listing().platforms.mercari?.uploadedPhotoCount, 12);
-  assert.equal(all.listing().platforms.etsy?.uploadedPhotoCount, 10, 'Etsy caps at 10 photos');
-  assert.match(all.posts.items[1]!.text, /Etsy takes at most 10 photos, so it will use the first 10/);
+  assert.equal(all.listing().photos.length, 20, 'downloads up to max across targets (20 for Etsy)');
+  assert.equal(all.listing().platforms.mercari?.uploadedPhotoCount, 12, 'Mercari caps at 12 photos');
+  assert.equal(all.listing().platforms.etsy?.uploadedPhotoCount, 20, 'Etsy caps at 20 photos');
+  assert.match(all.posts.items[1]!.text, /Mercari takes at most 12 photos, so it will use the first 12/);
 
   // Selective cross-list: eBay link -> Etsy only
   const onlyEtsy = await harness(t, { platforms });

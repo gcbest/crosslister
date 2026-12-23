@@ -1305,6 +1305,47 @@ body.photo-reordering * {
 }
 
 /* Activity log */
+.activity-card[open] .activity-list {
+  margin-top: 12px;
+}
+
+.activity-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.activity-summary::-webkit-details-marker {
+  display: none;
+}
+
+.activity-summary-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.activity-count {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.activity-chevron {
+  display: inline-block;
+  font-size: 18px;
+  line-height: 1;
+  color: var(--muted);
+  transition: transform 0.15s ease;
+}
+
+.activity-card[open] .activity-chevron {
+  transform: rotate(90deg);
+}
+
 .activity-list {
   display: flex;
   flex-direction: column;

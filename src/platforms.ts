@@ -189,7 +189,7 @@ export const PLATFORM_REGISTRY = {
     domains: ['etsy.com'],
     listingPathPattern: /\/listing\/(\d{7,})/,
     itemIdPattern: /^\d{7,}$/,
-    maxPhotos: 10,
+    maxPhotos: 20,
     imageHostDomains: ['etsystatic.com', 'etsy.com'],
     upgradeImageUrl(url: URL): void {
       // Etsy serves thumbnails such as il_340x270 or il_794xN; il_fullxfull is the full-size photo.

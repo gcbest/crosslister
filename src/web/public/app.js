@@ -33,7 +33,7 @@ const state = {
   listings: [],
   queueSize: 0,
   activity: [],
-  homeTab: 'open', // 'open' | 'all' | 'activity'
+  homeTab: 'open', // 'open' | 'all'
   searchQuery: '',
   createTab: 'photos', // 'photos' | 'link'
   createFiles: [], // { file, previewUrl }
@@ -632,8 +632,8 @@ function connectSse() {
       showToast(entry.text.split('\n')[0], 'ok', 5000);
     }
     const r = route();
-    if ((r.name === 'home' && state.homeTab === 'activity') || (r.name === 'detail' && (!entry.listingId || entry.listingId === r.id))) {
-      updateActivityDom(r.name === 'detail' ? r.id : null);
+    if (r.name === 'detail' && (!entry.listingId || entry.listingId === r.id)) {
+      updateActivityDom(r.id);
     }
   });
 
@@ -641,9 +641,7 @@ function connectSse() {
     const payload = JSON.parse(event.data);
     state.activity = Array.isArray(payload.activity) ? payload.activity : [];
     const r = route();
-    if (r.name === 'home' && state.homeTab === 'activity') {
-      updateActivityDom(null);
-    } else if (r.name === 'detail') {
+    if (r.name === 'detail') {
       updateActivityDom(r.id);
     }
   });
@@ -1587,23 +1585,12 @@ function renderHomeView() {
         renderHomeView();
       },
     }),
-    el('button', {
-      type: 'button',
-      className: `seg-btn${state.homeTab === 'activity' ? ' active' : ''}`,
-      text: 'Activity',
-      onClick: () => {
-        state.homeTab = 'activity';
-        renderHomeView();
-      },
-    }),
   ]);
 
   const nodes = [summary, tabs];
   let searchInput = null;
 
-  if (state.homeTab === 'activity') {
-    nodes.push(renderActivityCard(null));
-  } else {
+  {
     const listRegion = el('div', { id: 'home-list-region', className: 'stack-sm' });
     const clearBtn = el('button', {
       id: 'listing-search-clear',
@@ -3750,20 +3737,29 @@ function renderCommandCard(listing) {
 
 function renderActivityCard(listingId) {
   const container = el('div', { id: 'activity-list', className: 'activity-list' });
-  populateActivityList(container, listingId);
-  return el('section', { className: 'card stack-sm' }, [
-    el('div', { className: 'card-header' }, [
+  const countBadge = el('span', { id: 'activity-count', className: 'muted activity-count' });
+  populateActivityList(container, listingId, countBadge);
+  return el('details', { className: 'card activity-card' }, [
+    el('summary', { className: 'activity-summary' }, [
       el('h3', { text: listingId ? 'Thread & Activity Log' : 'Recent Activity & Alerts' }),
+      el('span', { className: 'activity-summary-meta' }, [
+        countBadge,
+        el('span', { className: 'activity-chevron', 'aria-hidden': 'true', text: '›' }),
+      ]),
     ]),
     container,
   ]);
 }
 
-function populateActivityList(container, listingId) {
+function populateActivityList(container, listingId, countBadge = document.getElementById('activity-count')) {
   const listing = listingId ? state.listings.find((l) => l.id === listingId) : null;
   const entries = listingId
     ? state.activity.filter((e) => e.listingId === listingId)
     : [...state.activity].reverse();
+
+  if (countBadge) {
+    countBadge.textContent = entries.length === 0 ? '' : `${entries.length}`;
+  }
 
   if (entries.length === 0) {
     container.replaceChildren(el('p', { className: 'muted', text: 'No messages yet.' }));
