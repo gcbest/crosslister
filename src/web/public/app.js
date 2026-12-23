@@ -4008,16 +4008,37 @@ function renderDraftEditorCard(listing) {
   };
 
   const titleCount = el('span', { text: `${draft.title.length}/80` });
-  const titleInput = el('input', {
-    type: 'text',
+  const titleInput = el('textarea', {
+    className: 'title-textarea',
+    rows: 2,
     maxlength: 80,
-    value: draft.title,
     required: true,
+    onKeydown: (event) => {
+      if (event.key === 'Enter') event.preventDefault();
+    },
     onInput: () => {
+      if (/[\r\n]/.test(titleInput.value)) {
+        const start = titleInput.selectionStart;
+        const next = titleInput.value.replace(/[\r\n]+/g, ' ');
+        const diff = titleInput.value.length - next.length;
+        titleInput.value = next;
+        if (typeof start === 'number') {
+          const pos = Math.max(0, start - diff);
+          titleInput.setSelectionRange(pos, pos);
+        }
+      }
       markDirty();
       titleCount.textContent = `${titleInput.value.length}/80`;
+      autoResizeTitle();
     },
   });
+  titleInput.value = draft.title;
+  const autoResizeTitle = () => {
+    if (titleInput.scrollHeight === 0) return;
+    titleInput.style.height = 'auto';
+    titleInput.style.height = `${Math.max(44, titleInput.scrollHeight)}px`;
+  };
+  requestAnimationFrame(autoResizeTitle);
 
   const priceInput = el('input', {
     type: 'number',
@@ -4172,12 +4193,16 @@ function renderDraftEditorCard(listing) {
     ],
   );
 
-  return renderCollapsibleCard({
+  const card = renderCollapsibleCard({
     key: 'draft',
     title: 'Draft Details',
     bodyClass: 'stack',
     bodyChildren: [form],
   });
+  card.addEventListener('toggle', () => {
+    if (card.open) autoResizeTitle();
+  });
+  return card;
 }
 
 function renderCommandCard(listing) {
