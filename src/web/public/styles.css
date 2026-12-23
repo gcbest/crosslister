@@ -1335,6 +1335,11 @@ body.photo-reordering * {
   margin-top: 12px;
 }
 
+.collapsible-card[open] > .collapsible-body {
+  margin-top: 12px;
+}
+
+.collapsible-summary,
 .activity-summary {
   display: flex;
   align-items: center;
@@ -1345,10 +1350,17 @@ body.photo-reordering * {
   user-select: none;
 }
 
+.collapsible-summary h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.collapsible-summary::-webkit-details-marker,
 .activity-summary::-webkit-details-marker {
   display: none;
 }
 
+.collapsible-summary-meta,
 .activity-summary-meta {
   display: flex;
   align-items: center;
@@ -1360,6 +1372,7 @@ body.photo-reordering * {
   font-weight: 600;
 }
 
+.collapsible-chevron,
 .activity-chevron {
   display: inline-block;
   font-size: 18px;
@@ -1368,6 +1381,7 @@ body.photo-reordering * {
   transition: transform 0.15s ease;
 }
 
+.collapsible-card[open] > .collapsible-summary .collapsible-chevron,
 .activity-card[open] .activity-chevron {
   transform: rotate(90deg);
 }

@@ -2853,6 +2853,56 @@ function getSelectedSitesForListing(listing, selectable) {
   return selected;
 }
 
+const DETAIL_SECTIONS_STORAGE_KEY = 'crosslister.detailSections';
+
+function getDetailSectionOpen(key, defaultOpen = true) {
+  if (!state.detailSectionOpen) {
+    try {
+      state.detailSectionOpen = JSON.parse(localStorage.getItem(DETAIL_SECTIONS_STORAGE_KEY) || '{}') || {};
+    } catch {
+      state.detailSectionOpen = {};
+    }
+  }
+  return Object.prototype.hasOwnProperty.call(state.detailSectionOpen, key)
+    ? Boolean(state.detailSectionOpen[key])
+    : defaultOpen;
+}
+
+function setDetailSectionOpen(key, isOpen) {
+  if (!state.detailSectionOpen) state.detailSectionOpen = {};
+  state.detailSectionOpen[key] = Boolean(isOpen);
+  try {
+    localStorage.setItem(DETAIL_SECTIONS_STORAGE_KEY, JSON.stringify(state.detailSectionOpen));
+  } catch {
+    // Ignore storage quota/privacy errors
+  }
+}
+
+function renderCollapsibleCard({ id, key, title, meta = null, bodyChildren = [], bodyClass = 'stack-sm', defaultOpen = true }) {
+  const details = el(
+    'details',
+    {
+      ...(id ? { id } : {}),
+      className: 'card collapsible-card',
+      open: getDetailSectionOpen(key, defaultOpen),
+    },
+    [
+      el('summary', { className: 'collapsible-summary' }, [
+        el('h3', { text: title }),
+        el('span', { className: 'collapsible-summary-meta' }, [
+          meta,
+          el('span', { className: 'collapsible-chevron', 'aria-hidden': 'true', text: '›' }),
+        ]),
+      ]),
+      el('div', { className: `collapsible-body ${bodyClass}` }, bodyChildren),
+    ],
+  );
+  details.addEventListener('toggle', () => {
+    setDetailSectionOpen(key, details.open);
+  });
+  return details;
+}
+
 function renderPlatformsCard(listing) {
   const isClosed = ['sold', 'delisted', 'cancelled'].includes(listing.status);
   const canPublish = Boolean(listing.draft && listing.open && !isClosed);
@@ -3091,14 +3141,13 @@ function renderPlatformsCard(listing) {
     ]);
   }
 
-  return el('section', { id: 'platforms-card', className: 'card stack-sm' }, [
-    el('div', { className: 'card-header' }, [
-      el('h3', { text: 'Marketplaces' }),
-      canPublish && selectable.length > 0 ? el('span', { className: 'muted', text: 'Check sites to list' }) : null,
-    ]),
-    list,
-    publishBar,
-  ]);
+  return renderCollapsibleCard({
+    id: 'platforms-card',
+    key: 'platforms',
+    title: 'Marketplaces',
+    meta: canPublish && selectable.length > 0 ? el('span', { className: 'muted', text: 'Check sites to list' }) : null,
+    bodyChildren: [list, publishBar],
+  });
 }
 
 function makeActionButton({ title, description, variant = 'default', disabled = false, onClick }) {
@@ -3307,10 +3356,11 @@ function renderActionsCard(listing) {
     }
   }
 
-  return el('section', { className: 'card stack-sm' }, [
-    el('div', { className: 'card-header' }, [el('h3', { text: 'Listing Actions' })]),
-    ...content,
-  ]);
+  return renderCollapsibleCard({
+    key: 'actions',
+    title: 'Listing Actions',
+    bodyChildren: content,
+  });
 }
 
 async function uploadListingPhotos(listingId, files) {
@@ -3478,9 +3528,11 @@ function renderPhotosCard(listing) {
     });
   }
 
-  return el('section', { id: 'photos-card', className: 'card stack-sm' }, [
-    el('div', { className: 'card-header' }, [
-      el('h3', { text: `Photos (${listing.photos.length})` }),
+  return renderCollapsibleCard({
+    id: 'photos-card',
+    key: 'photos',
+    title: `Photos (${listing.photos.length})`,
+    bodyChildren: [
       canAddPhotos
         ? el('div', { className: 'row' }, [
             el('button', {
@@ -3502,28 +3554,28 @@ function renderPhotosCard(listing) {
             }),
           ])
         : null,
-    ]),
-    isPhotoDrafting
-      ? el('p', {
-          className: 'muted',
-          style: 'margin:0;font-size:13px',
-          text: 'Drafting in progress — you can still add more photos now.',
-        })
-      : null,
-    showReorderControls
-      ? renderPhotoReorderBar({
-          active: reorderActive,
-          showCoverBadge: true,
-          saving: isSavingOrder,
-          onToggle: () => {
-            state.photoReorderEnabled = !state.photoReorderEnabled;
-            refreshPhotosCardInPlace(listing);
-          },
-        })
-      : null,
-    addInput,
-    listing.photos.length > 0 ? grid : el('p', { className: 'muted', text: 'No photos saved yet.' }),
-  ]);
+      isPhotoDrafting
+        ? el('p', {
+            className: 'muted',
+            style: 'margin:0;font-size:13px',
+            text: 'Drafting in progress — you can still add more photos now.',
+          })
+        : null,
+      showReorderControls
+        ? renderPhotoReorderBar({
+            active: reorderActive,
+            showCoverBadge: true,
+            saving: isSavingOrder,
+            onToggle: () => {
+              state.photoReorderEnabled = !state.photoReorderEnabled;
+              refreshPhotosCardInPlace(listing);
+            },
+          })
+        : null,
+      addInput,
+      listing.photos.length > 0 ? grid : el('p', { className: 'muted', text: 'No photos saved yet.' }),
+    ],
+  });
 }
 
 function renderCompBox(comp) {
@@ -3685,17 +3737,16 @@ function renderDraftEditorCard(listing) {
 
   const hasLiveOrDraft = listing.trackedPlatforms.some((p) => ['published', 'draft'].includes(listing.platforms[p]?.status));
 
-  return el(
+  const form = el(
     'form',
     {
-      className: 'card stack',
+      className: 'stack',
       onSubmit: (event) => {
         event.preventDefault();
         void saveDraft(false);
       },
     },
     [
-      el('div', { className: 'card-header' }, [el('h3', { text: 'Draft Details' })]),
       renderCompBox(listing.comp),
       staleBanner,
       el('label', { className: 'field' }, [el('span', {}, ['Title', titleCount]), titleInput]),
@@ -3724,6 +3775,13 @@ function renderDraftEditorCard(listing) {
       ]),
     ],
   );
+
+  return renderCollapsibleCard({
+    key: 'draft',
+    title: 'Draft Details',
+    bodyClass: 'stack',
+    bodyChildren: [form],
+  });
 }
 
 function renderCommandCard(listing) {
@@ -3733,30 +3791,33 @@ function renderCommandCard(listing) {
   });
   const submit = el('button', { type: 'submit', className: 'btn btn-primary', text: 'Send' });
 
-  return el('section', { className: 'card stack-sm' }, [
-    el('div', { className: 'card-header' }, [el('h3', { text: 'Command / AI Edit' })]),
-    el(
-      'form',
-      {
-        className: 'command-form',
-        onSubmit: async (event) => {
-          event.preventDefault();
-          const text = input.value.trim();
-          if (!text) return;
-          submit.disabled = true;
-          submit.textContent = '…';
-          try {
-            await sendCommand(listing.id, text);
-            input.value = '';
-          } finally {
-            submit.disabled = false;
-            submit.textContent = 'Send';
-          }
+  return renderCollapsibleCard({
+    key: 'command',
+    title: 'Command / AI Edit',
+    bodyChildren: [
+      el(
+        'form',
+        {
+          className: 'command-form',
+          onSubmit: async (event) => {
+            event.preventDefault();
+            const text = input.value.trim();
+            if (!text) return;
+            submit.disabled = true;
+            submit.textContent = '…';
+            try {
+              await sendCommand(listing.id, text);
+              input.value = '';
+            } finally {
+              submit.disabled = false;
+              submit.textContent = 'Send';
+            }
+          },
         },
-      },
-      [input, submit],
-    ),
-  ]);
+        [input, submit],
+      ),
+    ],
+  });
 }
 
 function renderActivityCard(listingId) {
