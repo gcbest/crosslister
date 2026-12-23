@@ -1,6 +1,6 @@
 import { BrowseCliError, BrowseClient, findAllNodes, findNode, findSectionNodes, parseSnapshot } from './browse-client.ts';
 import type { SnapshotNode } from './browse-client.ts';
-import { detectSecurityGate } from './ebay-comp.ts';
+import { detectSecurityGate, makeBrowseTabGroup } from './ebay-comp.ts';
 import type { BrowseCommandRunner } from './ebay-comp.ts';
 import {
   DecisionsApiError,
@@ -213,17 +213,20 @@ export async function publishMercariWithDecisions(
     return { outcome: 'fallback', reason: error instanceof Error ? error.message : String(error) };
   }
 
+  const tabGroup = makeBrowseTabGroup('mercari-pub');
   let tab: number | string | undefined;
   let keepTabOpen = false;
+  let navAttempted = false;
+  let browseDisconnected = false;
   let liveSubmitClicked = false;
 
   try {
     const itemInput = buildItemDecisionInput(listing, 'mercari', stagedPhotos, options.includeCoverPhoto ?? true);
+    navAttempted = true;
     const nav = await browse.navigate({
       url: MERCARI_SELL_URL,
-      group: 'mercari-publish',
+      group: tabGroup,
       allowedOrigins: MERCARI_ALLOWED_ORIGINS,
-      keepOpen: true,
     });
     tab = nav.tab;
     await browse.waitFor(tab, { load: 'settle', timeout: 12_000 }).catch(() => undefined);
@@ -582,12 +585,16 @@ export async function publishMercariWithDecisions(
       },
     };
   } catch (error) {
+    if (error instanceof BrowseCliError && error.disconnected) browseDisconnected = true;
     return handlePublisherError(error, 'Mercari', liveSubmitClicked, undefined, () => {
       keepTabOpen = true;
     });
   } finally {
-    if (tab !== undefined && !keepTabOpen) {
-      await browse.closeTab(tab);
+    if (!keepTabOpen && !browseDisconnected && navAttempted) {
+      const closed = await browse.closeGroup(tabGroup);
+      if (!closed && tab !== undefined) {
+        await browse.closeTab(tab);
+      }
     }
   }
 }
@@ -1076,18 +1083,21 @@ export async function publishEbayWithDecisions(
     return { outcome: 'fallback', reason: error instanceof Error ? error.message : String(error) };
   }
 
+  const tabGroup = makeBrowseTabGroup('ebay-pub');
   let tab: number | string | undefined;
   let keepTabOpen = false;
+  let navAttempted = false;
+  let browseDisconnected = false;
   let draftUrl: string | undefined;
   let liveSubmitClicked = false;
 
   try {
     const itemInput = buildItemDecisionInput(listing, 'ebay', stagedPhotos, options.includeCoverPhoto ?? true);
+    navAttempted = true;
     const nav = await browse.navigate({
       url: EBAY_PRELIST_URL,
-      group: 'ebay-publish',
+      group: tabGroup,
       allowedOrigins: EBAY_ALLOWED_ORIGINS,
-      keepOpen: true,
     });
     tab = nav.tab;
     await browse.waitFor(tab, { load: 'settle', timeout: 12_000 }).catch(() => undefined);
@@ -1428,12 +1438,16 @@ export async function publishEbayWithDecisions(
       },
     };
   } catch (error) {
+    if (error instanceof BrowseCliError && error.disconnected) browseDisconnected = true;
     return handlePublisherError(error, 'eBay', liveSubmitClicked, draftUrl, () => {
       keepTabOpen = true;
     });
   } finally {
-    if (tab !== undefined && !keepTabOpen) {
-      await browse.closeTab(tab);
+    if (!keepTabOpen && !browseDisconnected && navAttempted) {
+      const closed = await browse.closeGroup(tabGroup);
+      if (!closed && tab !== undefined) {
+        await browse.closeTab(tab);
+      }
     }
   }
 }

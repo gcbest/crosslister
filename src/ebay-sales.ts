@@ -1,8 +1,10 @@
 import {
+  closeDirectBrowseTab,
   computeBrowseNavTimeouts,
   detectSecurityGate,
   findBrowseBin,
   formatCommandFailure,
+  makeBrowseTabGroup,
   parseJsonStdout,
   runBrowseCommand,
 } from './ebay-comp.ts';
@@ -14,7 +16,6 @@ import { listingLink, normalizeItemId, platformUrl } from './urls.ts';
 const EBAY_ALLOWED_ORIGINS = ['ebay.com', '*.ebay.com', 'www.ebay.com'];
 const DEFAULT_SALES_TIMEOUT_MS = 60_000;
 const PER_CALL_TIMEOUT_MS = 20_000;
-const CLOSE_TIMEOUT_MS = 10_000;
 const HYDRATE_POLL_ATTEMPTS = 5;
 const HYDRATE_POLL_DELAY_MS = 1200;
 const MAX_SOLD_ITEMS = 50;
@@ -268,21 +269,26 @@ export async function checkEbaySalesViaBrowse(options: BrowseEbaySalesOptions = 
   const deadline = Date.now() + (options.timeoutMs ?? DEFAULT_SALES_TIMEOUT_MS);
   const remaining = () => Math.max(2000, Math.min(PER_CALL_TIMEOUT_MS, deadline - Date.now()));
 
+  const tabGroup = makeBrowseTabGroup('ebay-sales');
   let tabId: number | string | undefined;
   let keepTabOpen = false;
+  let navAttempted = false;
+  let disconnected = false;
 
   try {
     const { browseTimeoutMs, procTimeoutMs } = computeBrowseNavTimeouts(deadline - Date.now());
     const navPayload = {
       url: EBAY_ALL_ORDERS_URL,
-      group: 'ebay-sales',
+      group: tabGroup,
       allowedOrigins: EBAY_ALLOWED_ORIGINS,
       timeout: browseTimeoutMs,
     };
+    navAttempted = true;
     const navRes = await run(bin, ['navigate', '--json', JSON.stringify(navPayload)], procTimeoutMs);
     if (navRes.code !== 0) {
       const err = formatCommandFailure(navRes);
       if (/not connected|no browser|disconnected|not paired/i.test(err)) {
+        disconnected = true;
         return { status: 'error', items: [], detail: `Chrome is not connected to OpenCode Browse (${err})` };
       }
       return { status: 'error', items: [], detail: `eBay orders navigation failed (${err})` };
@@ -346,12 +352,17 @@ export async function checkEbaySalesViaBrowse(options: BrowseEbaySalesOptions = 
     const items = normalizeEbayOrderRows(rawRows, now());
     return { status: 'ok', items };
   } finally {
-    if (tabId !== undefined && !keepTabOpen) {
-      await run(bin, ['tabs', '--json', JSON.stringify({ action: 'close', tab: tabId })], CLOSE_TIMEOUT_MS).catch(
-        (error: unknown) => {
-          options.log?.(`sales: failed to close eBay tab ${String(tabId)}: ${error instanceof Error ? error.message : String(error)}`);
-        },
-      );
+    if (!keepTabOpen) {
+      await closeDirectBrowseTab({
+        bin,
+        run,
+        tabId,
+        group: tabGroup,
+        navAttempted,
+        disconnected,
+        log: options.log,
+        label: 'sales',
+      });
     }
   }
 }
@@ -496,11 +507,15 @@ export async function listEbayActiveListingsViaBrowse(options: BrowseEbaySalesOp
   const deadline = Date.now() + (options.timeoutMs ?? DEFAULT_SALES_TIMEOUT_MS);
   const remaining = () => Math.max(2000, Math.min(PER_CALL_TIMEOUT_MS, deadline - Date.now()));
 
+  const tabGroup = makeBrowseTabGroup('ebay-active');
   let tabId: number | string | undefined;
   let keepTabOpen = false;
+  let navAttempted = false;
+  let disconnected = false;
 
   try {
     const { browseTimeoutMs, procTimeoutMs } = computeBrowseNavTimeouts(deadline - Date.now());
+    navAttempted = true;
     const navRes = await run(
       bin,
       [
@@ -508,7 +523,7 @@ export async function listEbayActiveListingsViaBrowse(options: BrowseEbaySalesOp
         '--json',
         JSON.stringify({
           url: EBAY_ACTIVE_LISTINGS_URL,
-          group: 'ebay-active',
+          group: tabGroup,
           allowedOrigins: EBAY_ALLOWED_ORIGINS,
           timeout: browseTimeoutMs,
         }),
@@ -518,6 +533,7 @@ export async function listEbayActiveListingsViaBrowse(options: BrowseEbaySalesOp
     if (navRes.code !== 0) {
       const err = formatCommandFailure(navRes);
       if (/not connected|no browser|disconnected|not paired/i.test(err)) {
+        disconnected = true;
         return { status: 'error', items: [], detail: `Chrome is not connected to OpenCode Browse (${err})` };
       }
       return { status: 'error', items: [], detail: `eBay active listings navigation failed (${err})` };
@@ -599,12 +615,17 @@ export async function listEbayActiveListingsViaBrowse(options: BrowseEbaySalesOp
 
     return { status: 'ok', items: normalizeEbayActiveRows(allRows) };
   } finally {
-    if (tabId !== undefined && !keepTabOpen) {
-      await run(bin, ['tabs', '--json', JSON.stringify({ action: 'close', tab: tabId })], CLOSE_TIMEOUT_MS).catch(
-        (error: unknown) => {
-          options.log?.(`sales: failed to close eBay active tab ${String(tabId)}: ${error instanceof Error ? error.message : String(error)}`);
-        },
-      );
+    if (!keepTabOpen) {
+      await closeDirectBrowseTab({
+        bin,
+        run,
+        tabId,
+        group: tabGroup,
+        navAttempted,
+        disconnected,
+        log: options.log,
+        label: 'sales',
+      });
     }
   }
 }

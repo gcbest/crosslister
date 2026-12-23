@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { BrowseClient, findNode, findSectionNodes, parseSnapshot } from '../src/browse-client.ts';
+import { BrowseClient, findNode, findSectionNodes, parseSnapshot, selectRunTabsToClose } from '../src/browse-client.ts';
 import { publishEbayWithDecisions, publishMercariWithDecisions } from '../src/decision-publisher.ts';
 import type { BrowseCommandRunner } from '../src/ebay-comp.ts';
 import { DecisionsRateLimitError } from '../src/gemini-decisions.ts';
@@ -1346,4 +1346,125 @@ test('publishEbayWithDecisions falls back cleanly with draftUrl when dimension o
   assert.equal(missingService.outcome, 'fallback');
   assert.equal(missingService.draftUrl, 'https://www.ebay.com/lstng?draftId=888&mode=AddItem');
   assert.match(missingService.reason, /shipping service selector not found/i);
+});
+
+test('decision publishers omit keepOpen, use unique cl-* groups, close group on finish/timeout, fallback to closeTab, and skip when disconnected', async () => {
+  // 1. Mercari navigate timeout after creating a tab still closes the unique group (and never sets keepOpen)
+  const timeoutCalls: { cmd: string; payload: Record<string, unknown> }[] = [];
+  const timeoutRunner: BrowseCommandRunner = async (_bin, args) => {
+    const cmd = args[0]!;
+    const payload = JSON.parse(args[2]!) as Record<string, unknown>;
+    timeoutCalls.push({ cmd, payload });
+    if (cmd === 'navigate') return { code: 1, stdout: '', stderr: 'timed out waiting for page load' };
+    return { code: 0, stdout: JSON.stringify({ closed: [1] }), stderr: '' };
+  };
+  const mercariTimeout = await publishMercariWithDecisions(freshListing(), 'draft', [], {
+    decisions: fakeDecisions(),
+    bin: '/fake/browse',
+    run: timeoutRunner,
+    includeCoverPhoto: false,
+    settleDelayMs: 0,
+  });
+  assert.equal(mercariTimeout.outcome, 'fallback');
+  assert.equal(timeoutCalls[0]!.payload['keepOpen'], undefined);
+  const mercariGroup = timeoutCalls[0]!.payload['group'];
+  assert.match(String(mercariGroup), /^cl-mercari-pub-[a-f0-9]{8}$/);
+  assert.deepEqual(timeoutCalls[1], { cmd: 'tabs', payload: { action: 'close', group: mercariGroup } });
+
+  // 2. Disconnected navigate skips close
+  const discCalls: string[] = [];
+  const discRunner: BrowseCommandRunner = async (_bin, args) => {
+    discCalls.push(args[0]!);
+    return { code: 1, stdout: '', stderr: 'Chrome is not connected' };
+  };
+  const discRes = await publishEbayWithDecisions(freshListing(), 'draft', [], {
+    decisions: fakeDecisions(),
+    bin: '/fake/browse',
+    run: discRunner,
+    includeCoverPhoto: false,
+    settleDelayMs: 0,
+  });
+  assert.equal(discRes.outcome, 'done');
+  assert.equal(discRes.result.status, 'error');
+  assert.deepEqual(discCalls, ['navigate']);
+
+  // 3. Fallback closes group, and falls back to closeTab(tab) when closeGroup fails
+  const ebayCalls: { cmd: string; payload: Record<string, unknown> }[] = [];
+  const fallbackRunner: BrowseCommandRunner = async (_bin, args) => {
+    const cmd = args[0]!;
+    const payload = JSON.parse(args[2]!) as Record<string, unknown>;
+    ebayCalls.push({ cmd, payload });
+    if (cmd === 'navigate') return { code: 0, stdout: JSON.stringify({ tab: 912, url: 'https://www.ebay.com/other' }), stderr: '' };
+    if (cmd === 'eval') return { code: 0, stdout: JSON.stringify({ value: { url: 'https://www.ebay.com/other', title: 'Other', bodySnippet: '' } }), stderr: '' };
+    if (cmd === 'snapshot') return { code: 0, stdout: '', stderr: '' };
+    if (cmd === 'tabs' && payload['group']) return { code: 1, stdout: '', stderr: 'group close failed' };
+    return { code: 0, stdout: JSON.stringify({ closed: [912] }), stderr: '' };
+  };
+  const ebayFallback = await publishEbayWithDecisions(freshListing(), 'draft', [], {
+    decisions: fakeDecisions(),
+    bin: '/fake/browse',
+    run: fallbackRunner,
+    includeCoverPhoto: false,
+    settleDelayMs: 0,
+  });
+  assert.equal(ebayFallback.outcome, 'fallback');
+  assert.equal(ebayCalls[0]!.payload['keepOpen'], undefined);
+  const ebayGroup = ebayCalls[0]!.payload['group'];
+  assert.match(String(ebayGroup), /^cl-ebay-pub-[a-f0-9]{8}$/);
+  assert.deepEqual(ebayCalls.slice(-2), [
+    { cmd: 'tabs', payload: { action: 'close', group: ebayGroup } },
+    { cmd: 'tabs', payload: { action: 'close', tab: 912 } },
+  ]);
+});
+
+test('BrowseClient preserves tab metadata, logs non-zero close errors, and selectRunTabsToClose handles edge cases', async () => {
+  const logs: string[] = [];
+  const client = new BrowseClient({
+    bin: '/fake/browse',
+    log: (m) => logs.push(m),
+    run: async (_bin, args) => {
+      const payload = JSON.parse(args[2]!) as Record<string, unknown>;
+      if (payload['action'] === 'list') {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            tabs: [
+              { tab: 10, url: 'https://www.ebay.com/sh/lst/drafts', title: 'Drafts', group: 'g1', opener: 9, lent: false, busy: false, handoff: { message: 'wait' }, keepOpen: true },
+              { tab: 11, url: 'https://www.ebay.com/sh/ord', title: 'Orders', lent: true, busy: true },
+            ],
+          }),
+          stderr: '',
+        };
+      }
+      return { code: 1, stdout: '', stderr: 'tab already gone' };
+    },
+  });
+
+  const listed = await client.listTabs();
+  assert.deepEqual(listed, [
+    { tab: 10, url: 'https://www.ebay.com/sh/lst/drafts', title: 'Drafts', group: 'g1', opener: 9, lent: false, busy: false, handoff: { message: 'wait' }, keepOpen: true },
+    { tab: 11, url: 'https://www.ebay.com/sh/ord', title: 'Orders', lent: true, busy: true },
+  ]);
+  assert.equal(await client.closeTab(10), false);
+  assert.equal(await client.closeTabs([10, 11]), false);
+  assert.equal(await client.closeGroup('g1'), false);
+  assert.equal(await client.closeTabs([]), true);
+  assert.equal(logs.length, 3);
+  for (const msg of logs) assert.match(msg, /tab already gone/);
+
+  const selected = selectRunTabsToClose(
+    [
+      { tab: 1, url: 'https://www.ebay.com/itm/1', title: 'Old' },
+      { tab: 2, url: 'https://www.ebay.com/itm/2', title: 'Grouped', group: 'run-a' },
+      { tab: 3, url: 'https://other.example/x', title: 'Popup', opener: 2 },
+      { tab: 4, url: 'https://other.example/y', title: 'Handoff popup', opener: 3, handoff: true },
+      { tab: 5, url: 'https://www.ebay.com/itm/5', title: 'New ungrouped' },
+      { tab: 6, url: 'https://www.ebay.com/itm/6', title: 'Lent', lent: true },
+      { tab: 7, url: 'about:blank', title: 'Other group blank', group: 'run-b' },
+      { tab: 8, url: 'about:blank', title: 'Free blank' },
+    ],
+    new Set(['1']),
+    { group: 'run-a', hostPattern: /(?:^|\.)ebay\.com$/ },
+  );
+  assert.deepEqual(selected, [2, 3, 5, 8]);
 });

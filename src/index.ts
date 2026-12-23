@@ -2,11 +2,12 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { App } from './app.ts';
+import { BrowseClient } from './browse-client.ts';
 import { OpencodeBrowser } from './browser.ts';
 import { ConfigError, loadConfig, loadEnvFile, PROJECT_ROOT } from './config.ts';
 import { createDecisionPublishers } from './decision-publisher.ts';
 import { OpencodeDraftWriter } from './draft.ts';
-import { findEbaySoldCompViaBrowse } from './ebay-comp.ts';
+import { findBrowseBin, findEbaySoldCompViaBrowse } from './ebay-comp.ts';
 import { checkEbaySalesViaBrowse, listEbayActiveListingsViaBrowse } from './ebay-sales.ts';
 import { checkMercariSalesViaBrowse, listMercariActiveListingsViaBrowse } from './mercari-sales.ts';
 import { GeminiDecisionsClient } from './gemini-decisions.ts';
@@ -118,6 +119,8 @@ async function main(): Promise<void> {
           log,
         })
       : undefined;
+  const browseBin = findBrowseBin();
+  const browseClient = browseBin ? new BrowseClient({ bin: browseBin, log }) : undefined;
 
   const app = new App(
     {
@@ -156,6 +159,7 @@ async function main(): Promise<void> {
           mercari: () => listMercariActiveListingsViaBrowse({ timeoutMs: config.compTimeoutMs, log }),
         },
         directPublishers,
+        browse: browseClient,
         log,
       }),
       images: (url) => fetchRemoteImage(url),

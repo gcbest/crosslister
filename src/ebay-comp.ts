@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { accessSync, constants, existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -305,6 +306,58 @@ export function computeBrowseNavTimeouts(
   return { browseTimeoutMs, procTimeoutMs };
 }
 
+/** Generates a unique lowercase browse tab group label for one job run. */
+export function makeBrowseTabGroup(prefix: string): string {
+  return `cl-${prefix}-${randomBytes(4).toString('hex')}`;
+}
+
+/**
+ * Best-effort tab cleanup for direct `browse` CLI helpers.
+ * Closes by exact tab ID when known (logging non-zero exit codes), or falls back to closing
+ * the unique run `group` if `navigate()` was attempted but did not return a tab ID.
+ */
+export async function closeDirectBrowseTab(options: {
+  bin: string;
+  run: BrowseCommandRunner;
+  tabId?: number | string;
+  group: string;
+  navAttempted: boolean;
+  disconnected: boolean;
+  log?: Logger;
+  label: string;
+}): Promise<void> {
+  if (options.disconnected) return;
+  if (options.tabId !== undefined) {
+    try {
+      const res = await options.run(
+        options.bin,
+        ['tabs', '--json', JSON.stringify({ action: 'close', tab: options.tabId })],
+        CLOSE_TIMEOUT_MS,
+      );
+      if (res.code !== 0) {
+        options.log?.(`${options.label}: failed to close tab ${String(options.tabId)} (${formatCommandFailure(res)})`);
+      }
+    } catch (error) {
+      options.log?.(
+        `${options.label}: failed to close tab ${String(options.tabId)}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    return;
+  }
+  if (!options.navAttempted) return;
+  try {
+    await options.run(
+      options.bin,
+      ['tabs', '--json', JSON.stringify({ action: 'close', group: options.group })],
+      CLOSE_TIMEOUT_MS,
+    );
+  } catch (error) {
+    options.log?.(
+      `${options.label}: failed to close tab group ${options.group}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
 /**
  * Searches eBay Sold & Completed directly through OpenCode Browse's CLI (zero LLM calls, ~2–4s).
  * Returns top verified eBay sold candidates so the vision model can select the closest match.
@@ -328,8 +381,11 @@ export async function findEbaySoldCompViaBrowse(
   const deadline = Date.now() + (options.timeoutMs ?? DEFAULT_COMP_TIMEOUT_MS);
   const remaining = () => Math.max(2000, Math.min(PER_CALL_TIMEOUT_MS, deadline - Date.now()));
 
+  const tabGroup = makeBrowseTabGroup('ebay-comp');
   let tabId: number | string | undefined;
   let keepTabOpen = false;
+  let navAttempted = false;
+  let disconnected = false;
   const allCards: RawEbaySearchCard[] = [];
   let usedQuery = primaryQuery;
 
@@ -352,14 +408,16 @@ export async function findEbaySoldCompViaBrowse(
       const { browseTimeoutMs, procTimeoutMs } = computeBrowseNavTimeouts(deadline - Date.now());
       const navPayload =
         tabId === undefined
-          ? { url: searchUrl, group: 'ebay-comp', allowedOrigins: EBAY_ALLOWED_ORIGINS, timeout: browseTimeoutMs }
+          ? { url: searchUrl, group: tabGroup, allowedOrigins: EBAY_ALLOWED_ORIGINS, timeout: browseTimeoutMs }
           : { tab: tabId, url: searchUrl, timeout: browseTimeoutMs };
 
       lastEbayNavAt = Date.now();
+      navAttempted = true;
       const navRes = await run(bin, ['navigate', '--json', JSON.stringify(navPayload)], procTimeoutMs);
       if (navRes.code !== 0) {
         const err = formatCommandFailure(navRes);
         if (/not connected|no browser|disconnected|not paired/i.test(err)) {
+          disconnected = true;
           return { status: 'error', query, detail: `Chrome is not connected to OpenCode Browse (${err})` };
         }
         return { status: 'error', query, detail: `eBay navigation failed (${err})` };
@@ -405,12 +463,17 @@ export async function findEbaySoldCompViaBrowse(
     }
     return { status: 'found', query: usedQuery, comp: candidates[0]!, candidates };
   } finally {
-    if (tabId !== undefined && !keepTabOpen) {
-      await run(bin, ['tabs', '--json', JSON.stringify({ action: 'close', tab: tabId })], CLOSE_TIMEOUT_MS).catch(
-        (error: unknown) => {
-          options.log?.(`comp: failed to close eBay tab ${String(tabId)}: ${error instanceof Error ? error.message : String(error)}`);
-        },
-      );
+    if (!keepTabOpen) {
+      await closeDirectBrowseTab({
+        bin,
+        run,
+        tabId,
+        group: tabGroup,
+        navAttempted,
+        disconnected,
+        log: options.log,
+        label: 'comp',
+      });
     }
   }
 }

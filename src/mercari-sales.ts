@@ -1,8 +1,10 @@
 import {
+  closeDirectBrowseTab,
   computeBrowseNavTimeouts,
   detectSecurityGate,
   findBrowseBin,
   formatCommandFailure,
+  makeBrowseTabGroup,
   parseJsonStdout,
   runBrowseCommand,
 } from './ebay-comp.ts';
@@ -14,7 +16,6 @@ import { listingLink, normalizeItemId, platformUrl } from './urls.ts';
 const MERCARI_ALLOWED_ORIGINS = ['mercari.com', '*.mercari.com', 'www.mercari.com'];
 const DEFAULT_MERCARI_TIMEOUT_MS = 60_000;
 const PER_CALL_TIMEOUT_MS = 20_000;
-const CLOSE_TIMEOUT_MS = 10_000;
 const HYDRATE_POLL_ATTEMPTS = 5;
 const HYDRATE_POLL_DELAY_MS = 1200;
 const MAX_SOLD_ITEMS = 50;
@@ -359,11 +360,15 @@ export async function checkMercariSalesViaBrowse(options: BrowseMercariOptions =
   const deadline = Date.now() + (options.timeoutMs ?? DEFAULT_MERCARI_TIMEOUT_MS);
   const remaining = () => Math.max(2000, Math.min(PER_CALL_TIMEOUT_MS, deadline - Date.now()));
 
+  const tabGroup = makeBrowseTabGroup('mercari-sales');
   let tabId: number | string | undefined;
   let keepTabOpen = false;
+  let navAttempted = false;
+  let disconnected = false;
 
   try {
     const { browseTimeoutMs, procTimeoutMs } = computeBrowseNavTimeouts(deadline - Date.now());
+    navAttempted = true;
     const navRes = await run(
       bin,
       [
@@ -371,7 +376,7 @@ export async function checkMercariSalesViaBrowse(options: BrowseMercariOptions =
         '--json',
         JSON.stringify({
           url: MERCARI_IN_PROGRESS_URL,
-          group: 'mercari-sales',
+          group: tabGroup,
           allowedOrigins: MERCARI_ALLOWED_ORIGINS,
           timeout: browseTimeoutMs,
         }),
@@ -381,6 +386,7 @@ export async function checkMercariSalesViaBrowse(options: BrowseMercariOptions =
     if (navRes.code !== 0) {
       const err = formatCommandFailure(navRes);
       if (/not connected|no browser|disconnected|not paired/i.test(err)) {
+        disconnected = true;
         return { status: 'error', items: [], detail: `Chrome is not connected to OpenCode Browse (${err})` };
       }
       return { status: 'error', items: [], detail: `Mercari sales navigation failed (${err})` };
@@ -438,12 +444,17 @@ export async function checkMercariSalesViaBrowse(options: BrowseMercariOptions =
 
     return { status: 'ok', items: normalizeMercariSoldRows(combinedRows, currentNow) };
   } finally {
-    if (tabId !== undefined && !keepTabOpen) {
-      await run(bin, ['tabs', '--json', JSON.stringify({ action: 'close', tab: tabId })], CLOSE_TIMEOUT_MS).catch(
-        (error: unknown) => {
-          options.log?.(`sales: failed to close Mercari tab ${String(tabId)}: ${error instanceof Error ? error.message : String(error)}`);
-        },
-      );
+    if (!keepTabOpen) {
+      await closeDirectBrowseTab({
+        bin,
+        run,
+        tabId,
+        group: tabGroup,
+        navAttempted,
+        disconnected,
+        log: options.log,
+        label: 'sales',
+      });
     }
   }
 }
@@ -461,11 +472,15 @@ export async function listMercariActiveListingsViaBrowse(options: BrowseMercariO
   const deadline = Date.now() + (options.timeoutMs ?? DEFAULT_MERCARI_TIMEOUT_MS);
   const remaining = () => Math.max(2000, Math.min(PER_CALL_TIMEOUT_MS, deadline - Date.now()));
 
+  const tabGroup = makeBrowseTabGroup('mercari-active');
   let tabId: number | string | undefined;
   let keepTabOpen = false;
+  let navAttempted = false;
+  let disconnected = false;
 
   try {
     const { browseTimeoutMs, procTimeoutMs } = computeBrowseNavTimeouts(deadline - Date.now());
+    navAttempted = true;
     const navRes = await run(
       bin,
       [
@@ -473,7 +488,7 @@ export async function listMercariActiveListingsViaBrowse(options: BrowseMercariO
         '--json',
         JSON.stringify({
           url: MERCARI_ACTIVE_LISTINGS_URL,
-          group: 'mercari-active',
+          group: tabGroup,
           allowedOrigins: MERCARI_ALLOWED_ORIGINS,
           timeout: browseTimeoutMs,
         }),
@@ -483,6 +498,7 @@ export async function listMercariActiveListingsViaBrowse(options: BrowseMercariO
     if (navRes.code !== 0) {
       const err = formatCommandFailure(navRes);
       if (/not connected|no browser|disconnected|not paired/i.test(err)) {
+        disconnected = true;
         return { status: 'error', items: [], detail: `Chrome is not connected to OpenCode Browse (${err})` };
       }
       return { status: 'error', items: [], detail: `Mercari active listings navigation failed (${err})` };
@@ -526,12 +542,17 @@ export async function listMercariActiveListingsViaBrowse(options: BrowseMercariO
 
     return { status: 'ok', items: normalizeMercariActiveRows(allRows) };
   } finally {
-    if (tabId !== undefined && !keepTabOpen) {
-      await run(bin, ['tabs', '--json', JSON.stringify({ action: 'close', tab: tabId })], CLOSE_TIMEOUT_MS).catch(
-        (error: unknown) => {
-          options.log?.(`sales: failed to close Mercari active tab ${String(tabId)}: ${error instanceof Error ? error.message : String(error)}`);
-        },
-      );
+    if (!keepTabOpen) {
+      await closeDirectBrowseTab({
+        bin,
+        run,
+        tabId,
+        group: tabGroup,
+        navAttempted,
+        disconnected,
+        log: options.log,
+        label: 'sales',
+      });
     }
   }
 }

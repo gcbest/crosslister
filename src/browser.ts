@@ -5,9 +5,12 @@ import { findJsonObjects, optionalString } from './json.ts';
 import type { JsonObject } from './json.ts';
 import { OpencodeError, OpencodeShutdownError, OpencodeTimeoutError } from './opencode.ts';
 import type { OpencodeResult, OpencodeRunner } from './opencode.ts';
+import { BrowseCliError, selectRunTabsToClose } from './browse-client.ts';
+import type { BrowserTabManager } from './browse-client.ts';
 import { cleanTitle, parseCondition, parsePrice, parseShipping } from './draft.ts';
+import { makeBrowseTabGroup } from './ebay-comp.ts';
 import type { DirectPublisherFn } from './decision-publisher.ts';
-import { getPlatform, MAX_IMPORTED_PHOTOS, upgradePlatformImageUrl } from './platforms.ts';
+import { getPlatform, MAX_IMPORTED_PHOTOS, PLATFORM_HOSTS, upgradePlatformImageUrl } from './platforms.ts';
 import {
   activeListingsPrompt,
   buildCompSearchQuery,
@@ -69,6 +72,8 @@ export interface OpencodeBrowserOptions {
   activeListingCheckers?: Partial<Record<Platform, () => Promise<ActiveListingsResult>>>;
   /** Optional direct publishers (e.g. `browse` CLI + Gemini Decision 2); falls back cleanly to browser agent on unhandled layouts/quota. */
   directPublishers?: Partial<Record<Platform, DirectPublisherFn>>;
+  /** Optional browse tab manager used to close tabs left open after OpenCode browser runs. */
+  browse?: BrowserTabManager;
   log?: Logger;
 }
 
@@ -118,8 +123,12 @@ export class OpencodeBrowser implements BrowserAgent {
           this.#lastSiteRun.set(platform, Date.now());
         }
       }
-      const prompt = publishPrompt(targetListing, platform, mode, photos);
-      const reply = await this.#ask(prompt, `crosslister: publish ${platform}`, true, platform);
+      const reply = await this.#ask(
+        (tabGroup) => publishPrompt(targetListing, platform, mode, photos, tabGroup),
+        `crosslister: publish ${platform}`,
+        true,
+        platform,
+      );
       if ('status' in reply) return reply;
       return parsePublish(reply.json, platform, mode);
     });
@@ -128,8 +137,12 @@ export class OpencodeBrowser implements BrowserAgent {
   async update(listing: Listing, platform: Platform, photos: string[], sync: PhotoSync = 'append'): Promise<UpdateResult> {
     const allowedPhotos = sync === 'replace' ? photos.slice(0, getPlatform(platform).maxPhotos) : photos;
     return this.#withStagedPhotos(allowedPhotos, async (staged) => {
-      const prompt = updatePrompt(listing, platform, staged, sync);
-      const reply = await this.#ask(prompt, `crosslister: update ${platform}`, true, platform);
+      const reply = await this.#ask(
+        (tabGroup) => updatePrompt(listing, platform, staged, sync, tabGroup),
+        `crosslister: update ${platform}`,
+        true,
+        platform,
+      );
       if ('status' in reply) return reply;
       return parseUpdate(reply.json, platform);
     });
@@ -171,7 +184,12 @@ export class OpencodeBrowser implements BrowserAgent {
       if (/not connected|not installed|not paired|no browser/i.test(detail)) return directResult;
       this.#options.log?.(`sale check ${platform}: direct browse check failed (${detail}); falling back to browser agent`);
     }
-    const reply = await this.#ask(salesPrompt(platform), `crosslister: check ${platform} sales`, false, platform);
+    const reply = await this.#ask(
+      (tabGroup) => salesPrompt(platform, tabGroup),
+      `crosslister: check ${platform} sales`,
+      false,
+      platform,
+    );
     if ('status' in reply) return { ...reply, items: [] };
     return parseSales(reply.json, platform);
   }
@@ -193,18 +211,33 @@ export class OpencodeBrowser implements BrowserAgent {
       if (/not connected|not installed|not paired|no browser/i.test(detail)) return directResult;
       this.#options.log?.(`active listings ${platform}: direct browse check failed (${detail}); falling back to browser agent`);
     }
-    const reply = await this.#ask(activeListingsPrompt(platform), `crosslister: list ${platform} active`, false, platform);
+    const reply = await this.#ask(
+      (tabGroup) => activeListingsPrompt(platform, tabGroup),
+      `crosslister: list ${platform} active`,
+      false,
+      platform,
+    );
     if ('status' in reply) return { ...reply, items: [] };
     return parseActiveListings(reply.json, platform);
   }
 
   async delist(listing: Listing, platform: Platform): Promise<DelistResult> {
-    const reply = await this.#ask(delistPrompt(listing, platform), `crosslister: delist ${platform}`, true, platform);
+    const reply = await this.#ask(
+      (tabGroup) => delistPrompt(listing, platform, tabGroup),
+      `crosslister: delist ${platform}`,
+      true,
+      platform,
+    );
     return 'status' in reply ? reply : parseDelist(reply.json);
   }
 
   async importListing(url: string, platform: Platform): Promise<ImportResult> {
-    const reply = await this.#ask(importPrompt(url, platform), `crosslister: import ${platform}`, false, platform);
+    const reply = await this.#ask(
+      (tabGroup) => importPrompt(url, platform, tabGroup),
+      `crosslister: import ${platform}`,
+      false,
+      platform,
+    );
     return 'status' in reply ? reply : parseImport(reply.json, platform, url);
   }
 
@@ -220,7 +253,13 @@ export class OpencodeBrowser implements BrowserAgent {
     const query = buildCompSearchQuery(item, note);
     if (!query) return { status: 'not_found', detail: 'No search terms available for eBay comp lookup' };
     const timeoutMs = this.#options.compTimeoutMs ?? Math.min(this.#options.timeoutMs, DEFAULT_COMP_TIMEOUT_MS);
-    const reply = await this.#ask(compSearchPrompt(item, note), 'crosslister: find ebay comp', false, 'ebay', timeoutMs);
+    const reply = await this.#ask(
+      (tabGroup) => compSearchPrompt(item, note, tabGroup),
+      'crosslister: find ebay comp',
+      false,
+      'ebay',
+      timeoutMs,
+    );
     return 'status' in reply ? { ...reply, query } : parseSoldComp(reply.json, query);
   }
 
@@ -241,8 +280,47 @@ export class OpencodeBrowser implements BrowserAgent {
     if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
   }
 
+  async #snapshotTabIds(): Promise<Set<string> | undefined> {
+    const browse = this.#options.browse;
+    if (!browse) return undefined;
+    try {
+      const tabs = await browse.listTabs();
+      return new Set(tabs.map((t) => String(t.tab)));
+    } catch (error) {
+      if (!(error instanceof BrowseCliError && error.disconnected)) {
+        this.#options.log?.(
+          `browser: failed to snapshot tabs before run (${error instanceof Error ? error.message : String(error)})`,
+        );
+      }
+      return undefined;
+    }
+  }
+
+  async #cleanupRunTabs(
+    tabGroup: string,
+    platform: Platform,
+    beforeTabIds: ReadonlySet<string> | undefined,
+  ): Promise<void> {
+    const browse = this.#options.browse;
+    if (!browse) return;
+    try {
+      const afterTabs = await browse.listTabs();
+      const toClose = selectRunTabsToClose(afterTabs, beforeTabIds, {
+        group: tabGroup,
+        hostPattern: PLATFORM_HOSTS[platform],
+      });
+      if (toClose.length > 0) await browse.closeTabs(toClose);
+    } catch (error) {
+      if (error instanceof BrowseCliError && error.disconnected) return;
+      this.#options.log?.(
+        `browser: failed to list tabs after run (${error instanceof Error ? error.message : String(error)}); closing group ${tabGroup}`,
+      );
+      await browse.closeGroup(tabGroup);
+    }
+  }
+
   async #ask(
-    prompt: string,
+    buildPrompt: (tabGroup: string) => string,
     title: string,
     changesSomething: boolean,
     platform: Platform,
@@ -255,92 +333,112 @@ export class OpencodeBrowser implements BrowserAgent {
       const model = models[index];
       const next = models[index + 1];
       await this.#pace(platform);
-      let result: OpencodeResult;
+      const tabGroup = makeBrowseTabGroup(platform);
+      const prompt = buildPrompt(tabGroup);
+      const beforeTabIds = await this.#snapshotTabIds();
+      let keepTabsOpen = false;
       try {
-        result = await this.#runner.run({
-          prompt,
-          title,
-          agent: BROWSER_AGENT,
-          model,
-          timeoutMs,
-        });
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        if (error instanceof OpencodeShutdownError) {
-          return changesSomething
-            ? { status: 'needs_human', detail: `${detail}. ${HALF_DONE}` }
-            : { status: 'error', detail };
+        let result: OpencodeResult;
+        try {
+          result = await this.#runner.run({
+            prompt,
+            title,
+            agent: BROWSER_AGENT,
+            model,
+            timeoutMs,
+          });
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          if (error instanceof OpencodeShutdownError) {
+            if (changesSomething) {
+              keepTabsOpen = true;
+              return { status: 'needs_human', detail: `${detail}. ${HALF_DONE}` };
+            }
+            return { status: 'error', detail };
+          }
+          // Failing after a browser step on a mutating job may have changed the site: never auto-escalate.
+          if (changesSomething && mayHaveActed(error)) {
+            this.#lastSiteRun.set(platform, Date.now());
+            keepTabsOpen = true;
+            return { status: 'needs_human', detail: `${detail}. ${HALF_DONE}` };
+          }
+          if (error instanceof OpencodeError && usedBrowser(error.completedTools)) {
+            this.#lastSiteRun.set(platform, Date.now());
+          }
+          failures.push(model ? `${model}: ${detail}` : detail);
+          if (next) {
+            this.#options.log?.(`browser: ${model ?? 'default'} failed (${detail}); escalating to ${next}`);
+            continue;
+          }
+          return {
+            status: 'error',
+            detail: models.length > 1 ? `All browser models failed (${failures.join(' -> ')})` : detail,
+          };
         }
-        // Failing after a browser step on a mutating job may have changed the site: never auto-escalate.
-        if (changesSomething && mayHaveActed(error)) {
-          this.#lastSiteRun.set(platform, Date.now());
-          return { status: 'needs_human', detail: `${detail}. ${HALF_DONE}` };
-        }
-        if (error instanceof OpencodeError && usedBrowser(error.completedTools)) {
-          this.#lastSiteRun.set(platform, Date.now());
-        }
-        failures.push(model ? `${model}: ${detail}` : detail);
-        if (next) {
-          this.#options.log?.(`browser: ${model ?? 'default'} failed (${detail}); escalating to ${next}`);
-          continue;
-        }
-        return {
-          status: 'error',
-          detail: models.length > 1 ? `All browser models failed (${failures.join(' -> ')})` : detail,
-        };
-      }
 
-      const acted = usedBrowser(result.completedTools);
-      if (acted) this.#lastSiteRun.set(platform, Date.now());
+        const acted = usedBrowser(result.completedTools);
+        if (acted) this.#lastSiteRun.set(platform, Date.now());
 
-      const json = findJsonObjects(result.text).findLast((value) => typeof value['status'] === 'string');
-      if (!json) {
-        if (/NEEDS_HUMAN/i.test(result.text)) return { status: 'needs_human', detail: result.text.slice(0, 300) };
-        const detail = `Unreadable reply from opencode: ${result.text.slice(0, 200)}`;
-        if (changesSomething && acted) {
-          return { status: 'needs_human', detail: `${detail}. ${HALF_DONE}` };
+        const json = findJsonObjects(result.text).findLast((value) => typeof value['status'] === 'string');
+        if (!json) {
+          if (/NEEDS_HUMAN/i.test(result.text)) {
+            keepTabsOpen = true;
+            return { status: 'needs_human', detail: result.text.slice(0, 300) };
+          }
+          const detail = `Unreadable reply from opencode: ${result.text.slice(0, 200)}`;
+          if (changesSomething && acted) {
+            keepTabsOpen = true;
+            return { status: 'needs_human', detail: `${detail}. ${HALF_DONE}` };
+          }
+          failures.push(model ? `${model}: ${detail}` : detail);
+          if (next) {
+            this.#options.log?.(`browser: ${model ?? 'default'} failed (${detail}); escalating to ${next}`);
+            continue;
+          }
+          return {
+            status: 'error',
+            detail: models.length > 1 ? `All browser models failed (${failures.join(' -> ')})` : detail,
+          };
         }
-        failures.push(model ? `${model}: ${detail}` : detail);
-        if (next) {
-          this.#options.log?.(`browser: ${model ?? 'default'} failed (${detail}); escalating to ${next}`);
-          continue;
-        }
-        return {
-          status: 'error',
-          detail: models.length > 1 ? `All browser models failed (${failures.join(' -> ')})` : detail,
-        };
-      }
 
-      const status = statusOf(json);
-      if (status === 'needs_human') return { status, detail: detailOf(json) ?? 'No reason given' };
-      if (status === 'error') {
-        const detail = detailOf(json) ?? 'No reason given';
-        // If the browser actually ran and reported a site/form error, report it rather than re-running.
-        if (acted) return { status: 'error', detail };
-        failures.push(model ? `${model}: ${detail}` : detail);
-        if (next) {
-          this.#options.log?.(`browser: ${model ?? 'default'} failed (${detail}); escalating to ${next}`);
-          continue;
+        const status = statusOf(json);
+        if (status === 'needs_human') {
+          keepTabsOpen = true;
+          return { status, detail: detailOf(json) ?? 'No reason given' };
         }
-        return {
-          status: 'error',
-          detail: models.length > 1 ? `All browser models failed (${failures.join(' -> ')})` : detail,
-        };
-      }
+        if (status === 'error') {
+          const detail = detailOf(json) ?? 'No reason given';
+          // If the browser actually ran and reported a site/form error, report it rather than re-running.
+          if (acted) return { status: 'error', detail };
+          failures.push(model ? `${model}: ${detail}` : detail);
+          if (next) {
+            this.#options.log?.(`browser: ${model ?? 'default'} failed (${detail}); escalating to ${next}`);
+            continue;
+          }
+          return {
+            status: 'error',
+            detail: models.length > 1 ? `All browser models failed (${failures.join(' -> ')})` : detail,
+          };
+        }
 
-      // Any claim of success must be backed by a real browser call; models can make one up.
-      if (!acted) {
-        failures.push(model ? `${model}: ${NO_BROWSER}` : NO_BROWSER);
-        if (next) {
-          this.#options.log?.(`browser: ${model ?? 'default'} did not use the browser; escalating to ${next}`);
-          continue;
+        // Any claim of success must be backed by a real browser call; models can make one up.
+        if (!acted) {
+          failures.push(model ? `${model}: ${NO_BROWSER}` : NO_BROWSER);
+          if (next) {
+            this.#options.log?.(`browser: ${model ?? 'default'} did not use the browser; escalating to ${next}`);
+            continue;
+          }
+          return {
+            status: 'error',
+            detail: models.length > 1 ? `All browser models failed (${failures.join(' -> ')})` : NO_BROWSER,
+          };
         }
-        return {
-          status: 'error',
-          detail: models.length > 1 ? `All browser models failed (${failures.join(' -> ')})` : NO_BROWSER,
-        };
+        return { json };
+      } finally {
+        if (!keepTabsOpen) {
+          await this.#cleanupRunTabs(tabGroup, platform, beforeTabIds);
+        }
       }
-      return { json };
     }
 
     return { status: 'error', detail: 'No browser models configured' };

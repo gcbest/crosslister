@@ -187,3 +187,25 @@ test('findEbaySoldCompViaBrowse leaves tab open on security gate (needs_human)',
   assert.equal(result.status, 'needs_human');
   assert.deepEqual(calls, ['navigate', 'eval'], 'tab is left open for the user on needs_human');
 });
+
+test('findEbaySoldCompViaBrowse closes unique run group on navigate timeout and skips close when disconnected', async () => {
+  const timeoutCalls: { cmd: string; payload: Record<string, unknown> }[] = [];
+  const timeoutRun: BrowseCommandRunner = async (_bin, args) => {
+    timeoutCalls.push({ cmd: args[0]!, payload: JSON.parse(args[2]!) as Record<string, unknown> });
+    return { code: 1, stdout: '', stderr: 'timed out' };
+  };
+  const timeoutRes = await findEbaySoldCompViaBrowse(DRAFT, '', { bin: '/usr/local/bin/browse', run: timeoutRun });
+  assert.equal(timeoutRes.status, 'error');
+  const group = timeoutCalls[0]!.payload['group'];
+  assert.match(String(group), /^cl-ebay-comp-[a-f0-9]{8}$/);
+  assert.deepEqual(timeoutCalls[1], { cmd: 'tabs', payload: { action: 'close', group } });
+
+  const discCalls: string[] = [];
+  const discRun: BrowseCommandRunner = async (_bin, args) => {
+    discCalls.push(args[0]!);
+    return { code: 1, stdout: '', stderr: 'not connected' };
+  };
+  const discRes = await findEbaySoldCompViaBrowse(DRAFT, '', { bin: '/usr/local/bin/browse', run: discRun });
+  assert.equal(discRes.status, 'error');
+  assert.deepEqual(discCalls, ['navigate']);
+});

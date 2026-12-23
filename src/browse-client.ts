@@ -31,6 +31,25 @@ export interface BrowseNavigateResult {
   raw: Record<string, unknown>;
 }
 
+export interface BrowseTabInfo {
+  tab: number | string;
+  url: string;
+  title: string;
+  group?: string;
+  opener?: number | string;
+  lent?: boolean;
+  busy?: boolean;
+  handoff?: unknown;
+  keepOpen?: boolean;
+}
+
+export interface BrowserTabManager {
+  listTabs(timeoutMs?: number): Promise<BrowseTabInfo[]>;
+  closeTab(tab: number | string): Promise<boolean>;
+  closeTabs(tabs: readonly (number | string)[]): Promise<boolean>;
+  closeGroup(group: string): Promise<boolean>;
+}
+
 export class BrowseCliError extends Error {
   readonly disconnected: boolean;
   constructor(message: string, disconnected = false) {
@@ -58,7 +77,7 @@ export interface BrowseSnapshotOptions {
   mode?: 'compact' | 'aria';
 }
 
-export class BrowseClient {
+export class BrowseClient implements BrowserTabManager {
   readonly #bin: string;
   readonly #run: BrowseCommandRunner;
   readonly #defaultTimeoutMs: number;
@@ -203,28 +222,115 @@ export class BrowseClient {
     return parseJsonStdout(stdout) ?? {};
   }
 
-  async listTabs(timeoutMs = CLOSE_TIMEOUT_MS): Promise<{ tab: number | string; url: string; title: string }[]> {
+  async listTabs(timeoutMs = CLOSE_TIMEOUT_MS): Promise<BrowseTabInfo[]> {
     const stdout = await this.#exec('tabs', { action: 'list' }, timeoutMs);
     const parsed = parseJsonStdout(stdout);
     const raw = parsed?.['tabs'];
     if (!Array.isArray(raw)) return [];
     return raw
       .filter((entry): entry is Record<string, unknown> => entry !== null && typeof entry === 'object')
-      .map((entry) => ({
-        tab: entry['tab'] as number | string,
-        url: typeof entry['url'] === 'string' ? entry['url'] : '',
-        title: typeof entry['title'] === 'string' ? entry['title'] : '',
-      }))
+      .map((entry): BrowseTabInfo => {
+        const info: BrowseTabInfo = {
+          tab: entry['tab'] as number | string,
+          url: typeof entry['url'] === 'string' ? entry['url'] : '',
+          title: typeof entry['title'] === 'string' ? entry['title'] : '',
+        };
+        if (typeof entry['group'] === 'string') info.group = entry['group'];
+        if (typeof entry['opener'] === 'number' || typeof entry['opener'] === 'string') info.opener = entry['opener'];
+        if (typeof entry['lent'] === 'boolean') info.lent = entry['lent'];
+        if (typeof entry['busy'] === 'boolean') info.busy = entry['busy'];
+        if (entry['handoff'] !== undefined && entry['handoff'] !== null && entry['handoff'] !== false) {
+          info.handoff = entry['handoff'];
+        }
+        if (typeof entry['keepOpen'] === 'boolean') info.keepOpen = entry['keepOpen'];
+        return info;
+      })
       .filter((entry) => typeof entry.tab === 'number' || typeof entry.tab === 'string');
   }
 
-  async closeTab(tab: number | string): Promise<void> {
-    await this.#run(this.#bin, ['tabs', '--json', JSON.stringify({ action: 'close', tab })], CLOSE_TIMEOUT_MS).catch(
-      (error: unknown) => {
-        this.#log?.(`browse: failed to close tab ${String(tab)}: ${error instanceof Error ? error.message : String(error)}`);
-      },
-    );
+  async #close(payload: Record<string, unknown>, label: string): Promise<boolean> {
+    try {
+      const res = await this.#run(this.#bin, ['tabs', '--json', JSON.stringify(payload)], CLOSE_TIMEOUT_MS);
+      if (res.code !== 0) {
+        this.#log?.(`browse: failed to close ${label}: ${formatCommandFailure(res)}`);
+        return false;
+      }
+      return true;
+    } catch (error) {
+      this.#log?.(`browse: failed to close ${label}: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
   }
+
+  async closeTab(tab: number | string): Promise<boolean> {
+    return this.#close({ action: 'close', tab }, `tab ${String(tab)}`);
+  }
+
+  async closeTabs(tabs: readonly (number | string)[]): Promise<boolean> {
+    if (tabs.length === 0) return true;
+    if (tabs.length === 1) return this.closeTab(tabs[0]!);
+    return this.#close({ action: 'close', tabs }, `tabs [${tabs.map(String).join(', ')}]`);
+  }
+
+  async closeGroup(group: string): Promise<boolean> {
+    return this.#close({ action: 'close', group }, `group ${group}`);
+  }
+}
+
+/**
+ * Selects agent tabs created by a single job run that are safe to close:
+ * - Never touches lent, busy, or handoff tabs.
+ * - Matches tabs carrying the run's unique `group`.
+ * - When `beforeTabIds` is available, also catches newly opened tabs on `hostPattern`
+ *   (or ungrouped `about:blank` tabs) even if the agent ignored the requested group.
+ * - Transitively includes popup/child tabs opened via `opener` from any selected tab.
+ */
+export function selectRunTabsToClose(
+  afterTabs: readonly BrowseTabInfo[],
+  beforeTabIds: ReadonlySet<string> | undefined,
+  options: { group?: string; hostPattern?: RegExp },
+): (number | string)[] {
+  const eligible = afterTabs.filter((t) => t.lent !== true && t.busy !== true && !t.handoff);
+  const toClose = new Set<string>();
+
+  for (const t of eligible) {
+    const id = String(t.tab);
+    if (options.group && t.group === options.group) {
+      toClose.add(id);
+      continue;
+    }
+    if (beforeTabIds !== undefined && !beforeTabIds.has(id)) {
+      if (!t.url || t.url === 'about:blank') {
+        if (!t.group) toClose.add(id);
+        continue;
+      }
+      if (options.hostPattern) {
+        try {
+          const parsed = new URL(t.url);
+          if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && options.hostPattern.test(parsed.hostname.toLowerCase())) {
+            toClose.add(id);
+          }
+        } catch {
+          // Ignore unparseable URLs.
+        }
+      }
+    }
+  }
+
+  let added = true;
+  while (added) {
+    added = false;
+    for (const t of eligible) {
+      const id = String(t.tab);
+      if (toClose.has(id)) continue;
+      if (t.opener !== undefined && toClose.has(String(t.opener))) {
+        toClose.add(id);
+        added = true;
+      }
+    }
+  }
+
+  return eligible.filter((t) => toClose.has(String(t.tab))).map((t) => t.tab);
 }
 
 /**

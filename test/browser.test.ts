@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
+import { BrowseCliError } from '../src/browse-client.ts';
+import type { BrowseTabInfo, BrowserTabManager } from '../src/browse-client.ts';
 import { OpencodeBrowser, parseImport, parseSoldComp } from '../src/browser.ts';
 import { OpencodeError, OpencodeShutdownError, OpencodeTimeoutError } from '../src/opencode.ts';
 import type { OpencodeRequest, OpencodeRunner } from '../src/opencode.ts';
@@ -9,9 +11,11 @@ import {
   activeListingsPrompt,
   buildCompSearchQuery,
   compSearchPrompt,
+  delistPrompt,
   ebaySoldSearchUrl,
   importPrompt,
   publishPrompt,
+  salesPrompt,
   updatePrompt,
 } from '../src/prompts.ts';
 import { DRAFT, makeListing, platform, tempDir } from './helpers.ts';
@@ -625,4 +629,299 @@ test('publishPrompt, updatePrompt, importPrompt, and parseImport handle exact we
   assert.equal(parsed.draft?.shippingTier, 'small');
   assert.deepEqual(parsed.draft?.weight, { lbs: 0, oz: 12 });
   assert.deepEqual(parsed.draft?.dimensions, { length: 8, width: 6, height: 4 });
+});
+
+test('prompts forbid keepOpen: true, assign unique tab group, and instruct closing tabs when done', () => {
+  const prompts = [
+    publishPrompt(fresh(), 'ebay', 'draft', ['/tmp/a.jpg'], 'cl-ebay-1111aaaa'),
+    updatePrompt(makeListing(), 'mercari', [], 'append', 'cl-mercari-2222bbbb'),
+    delistPrompt(makeListing(), 'etsy', 'cl-etsy-3333cccc'),
+    salesPrompt('ebay', 'cl-ebay-4444dddd'),
+    activeListingsPrompt('etsy', 'cl-etsy-5555eeee'),
+    importPrompt('https://www.ebay.com/itm/123456789012', 'ebay', 'cl-ebay-6666ffff'),
+    compSearchPrompt(DRAFT, '', 'cl-ebay-77770000'),
+  ];
+  const groups = [
+    'cl-ebay-1111aaaa',
+    'cl-mercari-2222bbbb',
+    'cl-etsy-3333cccc',
+    'cl-ebay-4444dddd',
+    'cl-etsy-5555eeee',
+    'cl-ebay-6666ffff',
+    'cl-ebay-77770000',
+  ];
+  for (let i = 0; i < prompts.length; i += 1) {
+    const prompt = prompts[i]!;
+    const group = groups[i]!;
+    assert.doesNotMatch(prompt, /with keepOpen:\s*true/i);
+    assert.match(prompt, /do NOT set keepOpen: true/);
+    assert.ok(prompt.includes(`with group "${group}"`), `expected group ${group} in prompt ${i}`);
+    assert.ok(prompt.includes(`action "close" and group "${group}"`), `expected close instruction for ${group}`);
+    assert.match(prompt, /CAPTCHA[\s\S]*STOP at once[\s\S]*leave that tab open[\s\S]*needs_human/);
+  }
+});
+
+function fakeTabManager(
+  snapshots: BrowseTabInfo[][],
+  overrides: {
+    listErrorAt?: number;
+    listError?: Error;
+  } = {},
+) {
+  let listCalls = 0;
+  const closedTabs: (number | string)[][] = [];
+  const closedGroups: string[] = [];
+  const manager: BrowserTabManager = {
+    listTabs: async () => {
+      const idx = listCalls;
+      listCalls += 1;
+      if (overrides.listErrorAt === idx) {
+        throw overrides.listError ?? new Error('list failed');
+      }
+      return snapshots[Math.min(idx, snapshots.length - 1)] ?? [];
+    },
+    closeTab: async (tab) => {
+      closedTabs.push([tab]);
+      return true;
+    },
+    closeTabs: async (tabs) => {
+      closedTabs.push([...tabs]);
+      return true;
+    },
+    closeGroup: async (group) => {
+      closedGroups.push(group);
+      return true;
+    },
+  };
+  return { manager, closedTabs, closedGroups, getListCalls: () => listCalls };
+}
+
+test('OpencodeBrowser cleans up grouped tabs, ungrouped platform tabs, and popups while protecting unrelated tabs', async () => {
+  const preExisting: BrowseTabInfo = { tab: 1, url: 'https://www.ebay.com/sh/ord', title: 'Orders', keepOpen: true };
+  const lentTab: BrowseTabInfo = { tab: 2, url: 'https://www.mercari.com/sell/', title: 'User', lent: true };
+  const busyTab: BrowseTabInfo = { tab: 3, url: 'https://www.mercari.com/sell/', title: 'Busy', busy: true };
+  const handoffTab: BrowseTabInfo = { tab: 4, url: 'https://www.mercari.com/sell/', title: 'Handoff', handoff: { message: '2FA' } };
+  const otherSiteTab: BrowseTabInfo = { tab: 5, url: 'https://news.ycombinator.com/', title: 'HN' };
+  const otherGroupedBlank: BrowseTabInfo = { tab: 6, url: 'about:blank', title: '', group: 'other-agent' };
+
+  let capturedGroup = '';
+  const tabs = fakeTabManager([
+    [preExisting],
+    [
+      preExisting,
+      lentTab,
+      busyTab,
+      handoffTab,
+      otherSiteTab,
+      otherGroupedBlank,
+      { tab: 10, url: 'https://www.mercari.com/sell/', title: 'Grouped', group: 'PLACEHOLDER' },
+      { tab: 11, url: 'https://www.mercari.com/sell/draft/abc/', title: 'Ungrouped platform' },
+      { tab: 12, url: 'https://www.google.com/popup', title: 'Popup from grouped', opener: 10 },
+      { tab: 13, url: 'about:blank', title: 'Transitive popup', opener: 12 },
+      { tab: 14, url: 'about:blank', title: 'Ungrouped blank' },
+    ],
+  ]);
+
+  // Populate the captured group dynamically once the prompt is built.
+  const dynamicTabs: BrowserTabManager = {
+    ...tabs.manager,
+    listTabs: async () => {
+      const list = await tabs.manager.listTabs();
+      return list.map((t) => (t.group === 'PLACEHOLDER' ? { ...t, group: capturedGroup } : t));
+    },
+  };
+
+  const agent = new OpencodeBrowser(
+    {
+      run: async (req) => {
+        capturedGroup = /with group "(cl-mercari-[a-f0-9]+)"/.exec(req.prompt)?.[1] ?? '';
+        return { text: json({ status: 'draft', url: 'https://www.mercari.com/sell/draft/abc/' }), completedTools: ['browse_navigate'] };
+      },
+    },
+    { timeoutMs: 1000, browse: dynamicTabs },
+  );
+
+  const res = await agent.publish(fresh(), 'mercari', 'draft');
+  assert.equal(res.status, 'draft');
+  assert.ok(capturedGroup.startsWith('cl-mercari-'));
+  assert.deepEqual(tabs.closedTabs, [[10, 11, 12, 13, 14]]);
+  assert.deepEqual(tabs.closedGroups, []);
+
+  // Zero close calls when the agent already closed its tabs
+  const alreadyClosed = fakeTabManager([[preExisting], [preExisting]]);
+  const cleanAgent = new OpencodeBrowser(
+    {
+      run: async () => ({ text: json({ status: 'ok', items: [] }), completedTools: ['browse_navigate'] }),
+    },
+    { timeoutMs: 1000, browse: alreadyClosed.manager },
+  );
+  assert.equal((await cleanAgent.checkSales('ebay')).status, 'ok');
+  assert.deepEqual(alreadyClosed.closedTabs, []);
+  assert.deepEqual(alreadyClosed.closedGroups, []);
+});
+
+test('OpencodeBrowser leaves tabs open on every needs_human path and closes them on errors and escalations', async () => {
+  const newTab: BrowseTabInfo = { tab: 42, url: 'https://www.ebay.com/splashui/captcha', title: 'Verify' };
+
+  const needsHumanCases: Array<{
+    name: string;
+    run: () => Promise<{ text: string; completedTools: string[] }>;
+    action: (a: OpencodeBrowser) => Promise<{ status: string }>;
+  }> = [
+    {
+      name: 'JSON needs_human',
+      run: async () => ({ text: json({ status: 'needs_human', error: 'CAPTCHA' }), completedTools: ['browse_navigate'] }),
+      action: (a) => a.checkSales('ebay'),
+    },
+    {
+      name: 'bare NEEDS_HUMAN',
+      run: async () => ({ text: 'NEEDS_HUMAN: solve captcha', completedTools: ['browse_navigate'] }),
+      action: (a) => a.publish(fresh(), 'ebay', 'draft'),
+    },
+    {
+      name: 'mutating timeout',
+      run: async () => {
+        throw new OpencodeTimeoutError('timed out', ['browse_navigate']);
+      },
+      action: (a) => a.publish(fresh(), 'ebay', 'live'),
+    },
+    {
+      name: 'mutating error after browser action',
+      run: async () => {
+        throw new OpencodeError('crashed', ['browse_click']);
+      },
+      action: (a) => a.update(makeListing(), 'ebay', []),
+    },
+    {
+      name: 'mutating unreadable reply after browser action',
+      run: async () => ({ text: 'confused reply', completedTools: ['browse_navigate'] }),
+      action: (a) => a.delist(makeListing(), 'ebay'),
+    },
+    {
+      name: 'mutating shutdown',
+      run: async () => {
+        throw new OpencodeShutdownError('shutting down', []);
+      },
+      action: (a) => a.publish(fresh(), 'ebay', 'draft'),
+    },
+  ];
+
+  for (const tc of needsHumanCases) {
+    const tabs = fakeTabManager([[], [newTab]]);
+    const agent = new OpencodeBrowser({ run: tc.run }, { timeoutMs: 1000, browse: tabs.manager });
+    const res = await tc.action(agent);
+    assert.equal(res.status, 'needs_human', tc.name);
+    assert.deepEqual(tabs.closedTabs, [], `${tc.name} must keep tabs open`);
+    assert.deepEqual(tabs.closedGroups, [], `${tc.name} must not close tab group`);
+  }
+
+  // Error, read-only timeout, read-only shutdown, and pre-action escalation all close tabs
+  const closeCases: Array<{
+    name: string;
+    models?: string[];
+    run: (req: OpencodeRequest) => Promise<{ text: string; completedTools: string[] }>;
+    action: (a: OpencodeBrowser) => Promise<{ status: string }>;
+  }> = [
+    {
+      name: 'JSON error after action',
+      run: async () => ({ text: json({ status: 'error', error: 'bad form' }), completedTools: ['browse_navigate'] }),
+      action: (a) => a.publish(fresh(), 'ebay', 'draft'),
+    },
+    {
+      name: 'read-only timeout',
+      run: async () => {
+        throw new OpencodeTimeoutError('timed out', ['browse_navigate']);
+      },
+      action: (a) => a.checkSales('ebay'),
+    },
+    {
+      name: 'read-only shutdown',
+      run: async () => {
+        throw new OpencodeShutdownError('shutting down', ['browse_navigate']);
+      },
+      action: (a) => a.findSoldComp(DRAFT),
+    },
+    {
+      name: 'escalation attempt closes tabs from failed attempt',
+      models: ['model-a', 'model-b'],
+      run: async (req) => {
+        if (req.model === 'model-a') return { text: json({ status: 'error', error: 'no browser' }), completedTools: [] };
+        return { text: json({ status: 'ok', items: [] }), completedTools: ['browse_navigate'] };
+      },
+      action: (a) => a.checkSales('ebay'),
+    },
+  ];
+
+  for (const tc of closeCases) {
+    const tabs = fakeTabManager([[], [newTab]]);
+    const agent = new OpencodeBrowser(
+      { run: tc.run },
+      { timeoutMs: 1000, models: tc.models, browse: tabs.manager },
+    );
+    await tc.action(agent);
+    assert.ok(tabs.closedTabs.length >= 1, `${tc.name} must close tabs`);
+    assert.deepEqual(tabs.closedTabs[0], [42], tc.name);
+  }
+});
+
+test('OpencodeBrowser handles listTabs failures safely before and after a run', async () => {
+  // 1. Pre-run listTabs error: only closes tabs matching the run's group (never pre-existing tabs)
+  let capturedGroup = '';
+  const preFailRaw = fakeTabManager([
+    [],
+    [
+      { tab: 100, url: 'https://www.ebay.com/sh/ord', title: 'Existing' },
+      { tab: 101, url: 'https://www.ebay.com/sh/lst/drafts', title: 'Run tab', group: 'PLACEHOLDER' },
+    ],
+  ], { listErrorAt: 0 });
+  const preFailManager: BrowserTabManager = {
+    ...preFailRaw.manager,
+    listTabs: async () => {
+      const list = await preFailRaw.manager.listTabs();
+      return list.map((t) => (t.group === 'PLACEHOLDER' ? { ...t, group: capturedGroup } : t));
+    },
+  };
+  const preFailLogs: string[] = [];
+  const preFailAgent = new OpencodeBrowser(
+    {
+      run: async (req) => {
+        capturedGroup = /with group "(cl-ebay-[a-f0-9]+)"/.exec(req.prompt)?.[1] ?? '';
+        return { text: json({ status: 'ok', items: [] }), completedTools: ['browse_navigate'] };
+      },
+    },
+    { timeoutMs: 1000, browse: preFailManager, log: (m) => preFailLogs.push(m) },
+  );
+  assert.equal((await preFailAgent.checkSales('ebay')).status, 'ok');
+  assert.deepEqual(preFailRaw.closedTabs, [[101]]);
+  assert.equal(preFailLogs.length, 1);
+
+  // 2. Post-run non-disconnect listTabs error: falls back to closeGroup(tabGroup)
+  let postGroup = '';
+  const postFail = fakeTabManager([[]], { listErrorAt: 1, listError: new Error('boom') });
+  const postFailAgent = new OpencodeBrowser(
+    {
+      run: async (req) => {
+        postGroup = /with group "(cl-ebay-[a-f0-9]+)"/.exec(req.prompt)?.[1] ?? '';
+        return { text: json({ status: 'ok', items: [] }), completedTools: ['browse_navigate'] };
+      },
+    },
+    { timeoutMs: 1000, browse: postFail.manager },
+  );
+  assert.equal((await postFailAgent.checkSales('ebay')).status, 'ok');
+  assert.deepEqual(postFail.closedGroups, [postGroup]);
+
+  // 3. Post-run disconnected error: skips closeGroup
+  const disconnected = fakeTabManager([[]], {
+    listErrorAt: 1,
+    listError: new BrowseCliError('Chrome not connected', true),
+  });
+  const disconnectedAgent = new OpencodeBrowser(
+    {
+      run: async () => ({ text: json({ status: 'ok', items: [] }), completedTools: ['browse_navigate'] }),
+    },
+    { timeoutMs: 1000, browse: disconnected.manager },
+  );
+  assert.equal((await disconnectedAgent.checkSales('ebay')).status, 'ok');
+  assert.deepEqual(disconnected.closedGroups, []);
+  assert.deepEqual(disconnected.closedTabs, []);
 });

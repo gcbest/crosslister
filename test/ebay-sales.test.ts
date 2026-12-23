@@ -614,3 +614,34 @@ test('EXTRACT_EBAY_ACTIVE_EXPRESSION and normalizeEbayActiveRows extract SKU fro
   assert.equal('sku' in normalized[3]!, false);
   assert.equal(normalized[4]!.sku, 'CL-2026-12-22-900d2333');
 });
+
+test('eBay browse readers close unique group on navigate timeout and skip close when disconnected', async () => {
+  for (const [fn, prefix] of [
+    [checkEbaySalesViaBrowse, 'cl-ebay-sales-'],
+    [listEbayActiveListingsViaBrowse, 'cl-ebay-active-'],
+  ] as const) {
+    const calls: { cmd: string; payload: Record<string, unknown> }[] = [];
+    const timeoutRes = await fn({
+      bin: '/usr/local/bin/browse',
+      run: async (_bin, args) => {
+        calls.push({ cmd: args[0]!, payload: JSON.parse(args[2]!) as Record<string, unknown> });
+        return { code: 1, stdout: '', stderr: 'timed out' };
+      },
+    });
+    assert.equal(timeoutRes.status, 'error');
+    const group = String(calls[0]!.payload['group']);
+    assert.ok(group.startsWith(prefix), `expected ${group} to start with ${prefix}`);
+    assert.deepEqual(calls[1], { cmd: 'tabs', payload: { action: 'close', group } });
+
+    const discCalls: string[] = [];
+    const discRes = await fn({
+      bin: '/usr/local/bin/browse',
+      run: async (_bin, args) => {
+        discCalls.push(args[0]!);
+        return { code: 1, stdout: '', stderr: 'Chrome disconnected' };
+      },
+    });
+    assert.equal(discRes.status, 'error');
+    assert.deepEqual(discCalls, ['navigate']);
+  }
+});

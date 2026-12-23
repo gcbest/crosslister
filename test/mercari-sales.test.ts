@@ -309,3 +309,34 @@ test('listMercariActiveListingsViaBrowse paginates page 1 -> page 2 and closes t
     assert.ok((t.browseTimeout as number) < t.procTimeout);
   }
 });
+
+test('Mercari browse readers close unique group on navigate timeout and skip close when disconnected', async () => {
+  for (const [fn, prefix] of [
+    [checkMercariSalesViaBrowse, 'cl-mercari-sales-'],
+    [listMercariActiveListingsViaBrowse, 'cl-mercari-active-'],
+  ] as const) {
+    const calls: { cmd: string; payload: Record<string, unknown> }[] = [];
+    const timeoutRes = await fn({
+      bin: '/usr/local/bin/browse',
+      run: async (_bin, args) => {
+        calls.push({ cmd: args[0]!, payload: JSON.parse(args[2]!) as Record<string, unknown> });
+        return { code: 1, stdout: '', stderr: 'timed out' };
+      },
+    });
+    assert.equal(timeoutRes.status, 'error');
+    const group = String(calls[0]!.payload['group']);
+    assert.ok(group.startsWith(prefix), `expected ${group} to start with ${prefix}`);
+    assert.deepEqual(calls[1], { cmd: 'tabs', payload: { action: 'close', group } });
+
+    const discCalls: string[] = [];
+    const discRes = await fn({
+      bin: '/usr/local/bin/browse',
+      run: async (_bin, args) => {
+        discCalls.push(args[0]!);
+        return { code: 1, stdout: '', stderr: 'browser not connected' };
+      },
+    });
+    assert.equal(discRes.status, 'error');
+    assert.deepEqual(discCalls, ['navigate']);
+  }
+});
