@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { OpencodeBrowser, parseSoldComp } from '../src/browser.ts';
 import { OpencodeError, OpencodeShutdownError, OpencodeTimeoutError } from '../src/opencode.ts';
 import type { OpencodeRequest, OpencodeRunner } from '../src/opencode.ts';
-import { buildCompSearchQuery, compSearchPrompt, ebaySoldSearchUrl } from '../src/prompts.ts';
+import { activeListingsPrompt, buildCompSearchQuery, compSearchPrompt, ebaySoldSearchUrl, publishPrompt } from '../src/prompts.ts';
 import { DRAFT, makeListing, platform, tempDir } from './helpers.ts';
 
 function browser(reply: string | Error, tools = ['browse_navigate'], onRun: (request: OpencodeRequest) => void = () => {}) {
@@ -543,4 +543,30 @@ test('publish uses directPublishers when configured and falls back cleanly with 
   const gateRes = await gateAgent.publish(fresh(), 'ebay', 'draft');
   assert.equal(gateRes.status, 'needs_human');
   assert.equal(gateLlmCalls, 0);
+});
+
+test('publishPrompt includes SKU hint for eBay and Etsy only, and listActiveListings parses sku while stripping placeholders', async () => {
+  const listing = fresh({ id: '2026-12-23-abcdef12' });
+  assert.match(publishPrompt(listing, 'ebay', 'draft', ['/tmp/a.jpg']), /Custom label \(SKU\)[\s\S]*CL-2026-12-23-abcdef12/);
+  assert.match(publishPrompt(listing, 'etsy', 'draft', ['/tmp/a.jpg']), /"SKU"[\s\S]*CL-2026-12-23-abcdef12/);
+  assert.doesNotMatch(publishPrompt(listing, 'mercari', 'draft', ['/tmp/a.jpg']), /CL-2026-12-23-abcdef12|Custom label/);
+
+  assert.match(activeListingsPrompt('etsy'), /"sku":/);
+
+  const { agent } = browser(
+    json({
+      status: 'ok',
+      items: [
+        { title: 'Etsy Item One', url: 'https://www.etsy.com/listing/1234567890/etsy-item', platformItemId: '1234567890', sku: 'CL-2026-12-23-abcdef12', price: 32 },
+        { title: 'Etsy Item Two', url: 'https://www.etsy.com/listing/2234567890/etsy-item-two', platformItemId: '2234567890', sku: '--', price: 18 },
+        { title: 'Etsy Item Three', url: 'https://www.etsy.com/listing/3234567890/etsy-item-three', platformItemId: '3234567890', sku: 'N/A', price: 15 },
+      ],
+    }),
+  );
+  const res = await agent.listActiveListings('etsy');
+  assert.equal(res.status, 'ok');
+  assert.equal(res.items.length, 3);
+  assert.equal(res.items[0]!.sku, 'CL-2026-12-23-abcdef12');
+  assert.equal('sku' in res.items[1]!, false);
+  assert.equal('sku' in res.items[2]!, false);
 });

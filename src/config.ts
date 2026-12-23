@@ -52,6 +52,8 @@ export interface Config {
   saleCheckIntervalMinutes: number;
   /** Optional local wall-clock HH:MM times to run daily sale checks (overrides interval when non-empty). */
   saleCheckTimes: string[];
+  /** Minutes between automatic draft-to-live and price syncs (0 disables; runs before daily sale checks when SALE_CHECK_TIMES is set). */
+  statusSyncIntervalMinutes: number;
   autoDelistDryRun: boolean;
   /** Also watch enabled marketplaces for sales of listings created outside Crosslister. */
   watchUntrackedSales: boolean;
@@ -203,6 +205,7 @@ export function loadConfig(env: Env = process.env): Config {
     publishMode: choice('PUBLISH_MODE', ['draft', 'live'], 'draft'),
     saleCheckIntervalMinutes: number('SALE_CHECK_INTERVAL_MINUTES', 20, 0, 1440),
     saleCheckTimes,
+    statusSyncIntervalMinutes: number('STATUS_SYNC_INTERVAL_MINUTES', 60, 0, 1440),
     autoDelistDryRun: choice('AUTO_DELIST_DRY_RUN', ['true', 'false'], 'false') === 'true',
     watchUntrackedSales: choice('WATCH_UNTRACKED_SALES', ['true', 'false'], 'false') === 'true',
     opencodeBin: get('OPENCODE_BIN') || defaultOpencodeBin(),

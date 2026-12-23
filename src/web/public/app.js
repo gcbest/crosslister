@@ -70,6 +70,7 @@ const loginSubmit = document.getElementById('login-submit');
 const appView = document.getElementById('app-view');
 const mainContent = document.getElementById('main-content');
 const sseDot = document.getElementById('sse-dot');
+const btnSyncStatus = document.getElementById('btn-sync-status');
 const btnCheckSales = document.getElementById('btn-check-sales');
 const btnNew = document.getElementById('btn-new');
 const btnLogout = document.getElementById('btn-logout');
@@ -1603,7 +1604,17 @@ function renderHomeView() {
     }),
   ]);
 
-  const nodes = [summary, tabs];
+  const nodes = [summary];
+  if (openListings.length > 0) {
+    nodes.push(
+      el('p', { className: 'sync-explainer' }, [
+        'Published a draft or changed a price in a marketplace app? ',
+        el('strong', { text: 'Refresh Status' }),
+        ' pulls updates from sites (read-only).',
+      ]),
+    );
+  }
+  nodes.push(tabs);
   let searchInput = null;
 
   {
@@ -2942,7 +2953,8 @@ function renderPlatformsCard(listing) {
           el('button', {
             type: 'button',
             className: 'btn btn-secondary btn-xs',
-            text: 'Sync Edits',
+            text: 'Push Edits',
+            title: `Send your saved Crosslister edits and photos to ${platformName(platform)}`,
             onClick: () => sendCommand(listing.id, `update ${platform}`),
           }),
           el('button', {
@@ -3007,7 +3019,7 @@ function renderPlatformsCard(listing) {
         pState?.update
           ? el('div', {
               className: 'platform-detail',
-              text: `Sync status: ${pState.update.status}${pState.update.detail ? ` (${pState.update.detail})` : ''}`,
+              text: `Push status: ${pState.update.status}${pState.update.detail ? ` (${pState.update.detail})` : ''}`,
             })
           : null,
         pState?.delist
@@ -3050,7 +3062,7 @@ function renderPlatformsCard(listing) {
     const summaryText = busy
       ? listing.status === 'publishing'
         ? 'Publishing in progress…'
-        : 'Syncing edits to sites…'
+        : 'Pushing edits to sites…'
       : selectedList.length > 0
         ? `Selected: ${formatSiteList(selectedList)}`
         : 'Check one or more sites above to list this item.';
@@ -3144,7 +3156,7 @@ function renderActionsCard(listing) {
     } else if (hasUpdateFailed) {
       retryButtons.push(
         makeActionButton({
-          title: 'Retry Sync',
+          title: 'Retry Push',
           description: 'Retry pushing failed edits to your listings',
           variant: 'warn',
           onClick: () => sendCommand(listing.id, 'retry'),
@@ -3189,9 +3201,14 @@ function renderActionsCard(listing) {
     if (hasOnSite) {
       manageButtons.push(
         makeActionButton({
-          title: 'Sync Edits to Sites',
-          description: 'Push your saved draft and photo changes to live or draft sites',
+          title: 'Push Edits to Sites',
+          description: 'Send your saved Crosslister edits & photos out to live or draft listings',
           onClick: () => sendCommand(listing.id, 'update'),
+        }),
+        makeActionButton({
+          title: 'Refresh Status from Sites',
+          description: 'Pull live status & price changes made in marketplace apps into Crosslister (read-only)',
+          onClick: () => void triggerStatusRefresh(),
         }),
       );
     }
@@ -3204,7 +3221,7 @@ function renderActionsCard(listing) {
     );
   }
   if (manageButtons.length > 0) {
-    groups.push({ label: 'Edit & Sync', buttons: manageButtons });
+    groups.push({ label: 'Update & Refresh', buttons: manageButtons });
   }
 
   // 3. Close / Take Down actions
@@ -3283,7 +3300,7 @@ function renderActionsCard(listing) {
         ? 'Stopping after the current site finishes…'
         : 'Publishing in progress…';
     } else if (isListingUpdating(listing)) {
-      statusNote = 'Syncing edits to your listings…';
+      statusNote = 'Pushing edits to your listings…';
     } else if (isClosed) {
       statusNote = `This listing is ${listing.status}. No further actions needed.`;
     }
@@ -3357,7 +3374,7 @@ async function reorderListingPhotos(listingId, nextOrder, options = {}) {
       ['published', 'draft'].includes(updatedListing.platforms[p]?.status),
     );
     showToast(
-      hasOnSite ? 'Photo order saved. Click "Sync Edits" to update sites.' : 'Photo order saved.',
+      hasOnSite ? 'Photo order saved. Click "Push Edits" to send changes to sites.' : 'Photo order saved.',
       'ok',
       hasOnSite ? 4000 : 2400,
     );
@@ -3709,7 +3726,7 @@ function renderDraftEditorCard(listing) {
               type: 'button',
               className: 'btn btn-secondary',
               style: 'flex:1',
-              text: 'Save & Sync to Sites',
+              text: 'Save & Push to Sites',
               onClick: () => void saveDraft(true),
             })
           : null,
@@ -3933,7 +3950,7 @@ function openDropModal(listing) {
                 type: 'button',
                 className: 'btn btn-ok',
                 style: 'flex:1',
-                text: 'Lower & Sync to Sites',
+                text: 'Lower & Push to Sites',
                 onClick: async () => {
                   if (!amountInput.value.trim()) return;
                   closeModal();
@@ -4096,7 +4113,7 @@ function openMarkLiveModal(listingId, platform) {
     [
       el('p', {
         className: 'muted',
-        text: `Already published this ${platformName(platform)} draft yourself? Mark it as live so Crosslister watches it for sales.`,
+        text: `Already published this ${platformName(platform)} draft yourself? Mark it live now, or tap "Refresh Status" in the top bar to pull newly live listings & price changes automatically.`,
       }),
       el('label', { className: 'field' }, [el('span', { text: 'Listing URL (optional)' }), urlInput]),
       el('button', { type: 'submit', className: 'btn btn-ok btn-block', text: `Mark ${platformName(platform)} as Live` }),
@@ -4116,6 +4133,20 @@ btnRefreshApp?.addEventListener('click', () => {
   btnRefreshApp.textContent = 'Refreshing…';
   window.location.reload();
 });
+
+async function triggerStatusRefresh(buttonEl = null) {
+  if (buttonEl) buttonEl.disabled = true;
+  try {
+    await api('/api/sync', { method: 'POST' });
+    showToast('Checking marketplaces for newly live drafts & price changes (read-only)…', 'ok', 3500);
+  } catch (error) {
+    showToast(error.message, 'error');
+  } finally {
+    if (buttonEl) buttonEl.disabled = false;
+  }
+}
+
+btnSyncStatus?.addEventListener('click', () => void triggerStatusRefresh(btnSyncStatus));
 
 btnCheckSales.addEventListener('click', async () => {
   btnCheckSales.disabled = true;

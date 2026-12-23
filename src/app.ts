@@ -55,6 +55,8 @@ export interface AppOptions {
   saleCheckIntervalMinutes: number;
   /** Optional local daily wall-clock HH:MM times (overrides saleCheckIntervalMinutes when non-empty). */
   saleCheckTimes?: readonly string[];
+  /** Minutes between automatic status & price syncs (0 disables; runs before daily sale checks when saleCheckTimes is set). */
+  statusSyncIntervalMinutes?: number;
   dryRun: boolean;
   /** Also check configured marketplaces for sales of items created outside Crosslister. */
   watchUntrackedSales?: boolean;
@@ -133,6 +135,7 @@ export class App {
   readonly #locks = new Map<string, Promise<void>>();
   readonly #background = new Set<Promise<void>>();
   #timer: NodeJS.Timeout | undefined;
+  #syncTimer: NodeJS.Timeout | undefined;
   #scheduleTimer: NodeJS.Timeout | undefined;
   #delistTimer: NodeJS.Timeout | undefined;
   #stopped = false;
@@ -151,11 +154,15 @@ export class App {
 
   /** Call after `recover()`. Starts the timers and finishes any delist a restart cut short. */
   start(): void {
+    const syncMinutes = this.#options.statusSyncIntervalMinutes ?? 0;
     if (this.#saleCheckTimes.length > 0) {
       this.#armSchedule(nextScheduledRun(this.#saleCheckTimes, this.#now()));
     } else {
       const minutes = this.#options.saleCheckIntervalMinutes;
       if (minutes > 0) this.#timer = setInterval(() => this.#run('sale check', () => this.#sales.tick()), minutes * 60_000);
+      if (syncMinutes > 0) {
+        this.#syncTimer = setInterval(() => this.#run('status sync', () => this.#sales.syncStatus()), syncMinutes * 60_000);
+      }
     }
     // Its own timer, so failed delists are retried even with sale checks turned off.
     const retry = () => this.#run('delist retry', () => this.#sales.retryFailedDelists());
@@ -171,7 +178,11 @@ export class App {
       if (this.#stopped) return;
       const now = this.#now();
       if (now.getTime() >= target.getTime()) {
-        this.#run('sale check', () => this.#sales.tick());
+        const runSync = (this.#options.statusSyncIntervalMinutes ?? 0) > 0;
+        this.#run('sale check', async () => {
+          if (runSync) await this.#sales.syncStatus();
+          await this.#sales.tick();
+        });
         this.#armSchedule(nextScheduledRun(this.#saleCheckTimes, now));
       } else {
         this.#armSchedule(target);
@@ -182,6 +193,7 @@ export class App {
   stop(): void {
     this.#stopped = true;
     clearInterval(this.#timer);
+    clearInterval(this.#syncTimer);
     clearTimeout(this.#scheduleTimer);
     clearInterval(this.#delistTimer);
   }
@@ -189,6 +201,11 @@ export class App {
   /** One background sale check, as the timer does it. */
   tick(): Promise<void> {
     return this.#sales.tick();
+  }
+
+  /** One background status & price sync across all active/draft platforms. */
+  syncStatus(): Promise<void> {
+    return this.#sales.syncStatus();
   }
 
   get platforms(): readonly Platform[] {
@@ -211,10 +228,20 @@ export class App {
     return this.#saleCheckTimes;
   }
 
+  get statusSyncIntervalMinutes(): number {
+    return this.#options.statusSyncIntervalMinutes ?? 0;
+  }
+
   /** Triggers an immediate sale check across live listings. */
   checkSalesNow(): void {
     this.#recordUserMessage('check sales');
     this.#run('sale check', () => this.#sales.checkNow());
+  }
+
+  /** Triggers an immediate status & price sync across all draft/live listings. */
+  syncStatusNow(): void {
+    this.#recordUserMessage('sync');
+    this.#run('status sync', () => this.#sales.syncStatusNow());
   }
 
   /** Creates a listing directly from uploaded photos and starts drafting in the background. */
@@ -1270,6 +1297,9 @@ export class App {
         return say(channelHelp(this.#platforms));
       case 'check_sales':
         this.#run('sale check', () => this.#sales.checkNow());
+        return;
+      case 'sync_status':
+        this.#run('status sync', () => this.#sales.syncStatusNow());
         return;
       case 'status':
         return say(`${listingStage(listing)}\n${platformLines(listing, this.#platforms)}`);

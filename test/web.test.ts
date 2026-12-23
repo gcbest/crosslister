@@ -157,6 +157,7 @@ test('authentication protects all API, SSE, and photo routes, signs HttpOnly coo
     ['GET', '/api/listings'],
     ['GET', '/api/events'],
     ['POST', '/api/sales/check'],
+    ['POST', '/api/sync'],
     ['GET', '/api/listings/item-1/photos/01-front.jpg'],
   ] as const) {
     const res = await fetch(`${h.baseUrl}${url}`, { method });
@@ -227,6 +228,12 @@ test('authentication protects all API, SSE, and photo routes, signs HttpOnly coo
     headers: { cookie, origin: 'https://evil.example' },
   });
   assert.equal(csrfRes.status, 403);
+
+  const syncCsrfRes = await fetch(`${h.baseUrl}/api/sync`, {
+    method: 'POST',
+    headers: { cookie, origin: 'https://evil.example' },
+  });
+  assert.equal(syncCsrfRes.status, 403);
 
   // Expired cookie is rejected
   clock += 4000_000;
@@ -1441,4 +1448,75 @@ test('WebServer.reloadUi atomically reloads assets, broadcasts ui_version over S
     controller.abort();
     reader.releaseLock();
   }
+});
+
+test('POST /api/sync promotes drafts, syncs prices, exposes statusSyncIntervalMinutes, and ships Sync button in UI', async (t) => {
+  const h = await webHarness(t);
+  await h.store.insert({
+    id: '2026-12-23-sync1',
+    note: '',
+    photos: [],
+    draft: {
+      title: 'Jellycat Love Bug Plush Red Black',
+      description: 'Cute plush',
+      price: 50,
+      condition: 'Good',
+      categoryHint: 'Toys',
+      shippingTier: 'small',
+    },
+    status: 'listed',
+    mode: 'draft',
+    platforms: {
+      ebay: {
+        status: 'draft',
+        attempts: 1,
+        url: 'https://www.ebay.com/lstng?draftId=555&mode=AddItem',
+        updatedAt: '2026-12-23T00:00:00.000Z',
+      },
+    },
+    delistedFrom: [],
+    saleKeys: [],
+    createdAt: '2026-12-23T00:00:00.000Z',
+    updatedAt: '2026-12-23T00:00:00.000Z',
+  });
+  h.browser.onActiveListings = (on) =>
+    on === 'ebay'
+      ? {
+          status: 'ok',
+          items: [
+            {
+              title: 'Jellycat Love Bug Plush Red Black',
+              url: 'https://www.ebay.com/itm/198999888777',
+              platformItemId: '198999888777',
+              sku: 'CL-2026-12-23-sync1',
+              price: 44,
+            },
+          ],
+        }
+      : { status: 'ok', items: [] };
+
+  const html = await (await fetch(`${h.baseUrl}/`)).text();
+  assert.match(html, /id="btn-sync-status"[^>]*>Refresh Status<\/button>/);
+  assert.match(html, /id="btn-sync-status"[^>]*read-only/i);
+  const appJs = await (await fetch(`${h.baseUrl}/app.js`)).text();
+  assert.match(appJs, /\/api\/sync/);
+  assert.match(appJs, /Push Edits/);
+  assert.match(appJs, /Push Edits to Sites/);
+  assert.match(appJs, /Refresh Status from Sites/);
+  assert.match(appJs, /sync-explainer/);
+
+  const stateRes = (await (await fetch(`${h.baseUrl}/api/state`)).json()) as {
+    config: { statusSyncIntervalMinutes: number };
+  };
+  assert.equal(stateRes.config.statusSyncIntervalMinutes, 0);
+
+  const syncRes = await fetch(`${h.baseUrl}/api/sync`, { method: 'POST' });
+  assert.equal(syncRes.status, 202);
+  await h.app.idle();
+
+  const updated = h.store.get('2026-12-23-sync1')!;
+  assert.equal(updated.platforms.ebay?.status, 'published');
+  assert.equal(updated.platforms.ebay?.url, 'https://www.ebay.com/itm/198999888777');
+  assert.equal(updated.platforms.ebay?.platformItemId, '198999888777');
+  assert.equal(updated.draft?.price, 44);
 });

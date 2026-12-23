@@ -125,6 +125,7 @@ async function main(): Promise<void> {
       publishMode: config.publishMode,
       saleCheckIntervalMinutes: config.saleCheckIntervalMinutes,
       saleCheckTimes: config.saleCheckTimes,
+      statusSyncIntervalMinutes: config.statusSyncIntervalMinutes,
       dryRun: config.autoDelistDryRun,
       watchUntrackedSales: config.watchUntrackedSales,
       dataDir: config.dataDir,
@@ -221,6 +222,12 @@ async function main(): Promise<void> {
       : config.saleCheckIntervalMinutes > 0
         ? `every ${config.saleCheckIntervalMinutes} min`
         : 'off';
+  const statusSync =
+    config.statusSyncIntervalMinutes > 0
+      ? config.saleCheckTimes.length > 0
+        ? `with sale checks`
+        : `every ${config.statusSyncIntervalMinutes} min`
+      : 'off';
   const gmailNote = config.gmail ? ` Gmail watch: ${config.gmail.mailbox} (IMAP IDLE, starting in the background).` : '';
   await startRuntime({ app, web, gmail, log });
   const urls = web.urls;
@@ -237,7 +244,7 @@ async function main(): Promise<void> {
       : ' Untracked sales: auto-delist.'
     : '';
   log(
-    `Platforms: ${config.platforms.join(', ')}. Publish mode: ${config.publishMode}. Sale checks: ${checks}.${decisionsNote}${gmailNote}${config.autoDelistDryRun ? ' Automatic delisting is a dry run.' : ''}${untrackedNote}`,
+    `Platforms: ${config.platforms.join(', ')}. Publish mode: ${config.publishMode}. Sale checks: ${checks}. Status sync: ${statusSync}.${decisionsNote}${gmailNote}${config.autoDelistDryRun ? ' Automatic delisting is a dry run.' : ''}${untrackedNote}`,
   );
 }
 

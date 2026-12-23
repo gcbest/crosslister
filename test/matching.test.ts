@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { externalSaleKey, matchExternalListing, matchSoldItem, saleKey, titleSimilarity } from '../src/matching.ts';
+import {
+  externalSaleKey,
+  listingSku,
+  matchActiveListings,
+  matchExternalListing,
+  matchSoldItem,
+  saleKey,
+  skuMatchesListing,
+  titleSimilarity,
+} from '../src/matching.ts';
 import { DRAFT, makeListing, platform } from './helpers.ts';
 
 const titled = (id: string, title: string, extra = {}) =>
@@ -197,4 +206,116 @@ test('matchExternalListing auto-matches only safe high-confidence unique listing
     'mercari',
   );
   assert.ok(rivals.kind === 'ambiguous' && rivals.candidates.length === 2);
+});
+
+test('listingSku and skuMatchesListing normalize CL- prefixed, raw, and cl: SKUs', () => {
+  assert.equal(listingSku('2026-12-21-ab92bc7b'), 'CL-2026-12-21-ab92bc7b');
+  assert.equal(listingSku('CL-2026-12-21-ab92bc7b'), 'CL-2026-12-21-ab92bc7b');
+  assert.equal(listingSku('cl-custom-123'), 'cl-custom-123');
+  assert.equal(listingSku('123456789012345678901234567890123456').length, 32);
+
+  assert.equal(skuMatchesListing('CL-2026-12-21-ab92bc7b', '2026-12-21-ab92bc7b'), true);
+  assert.equal(skuMatchesListing('cl-2026-12-21-AB92BC7B', '2026-12-21-ab92bc7b'), true);
+  assert.equal(skuMatchesListing('2026-12-21-ab92bc7b', '2026-12-21-ab92bc7b'), true);
+  assert.equal(skuMatchesListing('cl:2026-12-21-ab92bc7b', '2026-12-21-ab92bc7b'), true);
+  assert.equal(skuMatchesListing('CL-other-id', '2026-12-21-ab92bc7b'), false);
+  assert.equal(skuMatchesListing(undefined, '2026-12-21-ab92bc7b'), false);
+  assert.equal(skuMatchesListing('   ', '2026-12-21-ab92bc7b'), false);
+});
+
+test('matchActiveListings reconciles by ID/URL ownership, SKU metadata, and safe title matching', () => {
+  const closed = makeListing({
+    id: 'closed-1',
+    status: 'sold',
+    draft: { ...DRAFT, title: 'Patagonia Better Sweater Fleece Jacket Mens Navy' },
+    platforms: {
+      ebay: platform('sold', { url: 'https://www.ebay.com/itm/111111111111', platformItemId: '111111111111' }),
+    },
+  });
+  const draftSameTitle = makeListing({
+    id: 'draft-1',
+    draft: { ...DRAFT, title: 'Patagonia Better Sweater Fleece Jacket Mens Navy' },
+    platforms: {
+      ebay: platform('draft', { url: 'https://www.ebay.com/lstng?draftId=555&mode=AddItem' }),
+    },
+  });
+  const draftRewritten = makeListing({
+    id: '2026-12-21-ab92bc7b',
+    draft: { ...DRAFT, title: 'Jellycat Red Love Bug Plush' },
+    platforms: {
+      ebay: platform('draft', { url: 'https://www.ebay.com/lstng?draftId=777&mode=AddItem' }),
+    },
+  });
+  const draftOtherSku = makeListing({
+    id: 'draft-other-sku',
+    draft: { ...DRAFT, title: 'Vintage Wooden Train Engine Toy Brio' },
+    platforms: {
+      ebay: platform('draft', { url: 'https://www.ebay.com/lstng?draftId=888&mode=AddItem' }),
+    },
+  });
+  const draftTitle = makeListing({
+    id: 'draft-title',
+    draft: { ...DRAFT, title: 'Fisher Price Little People Castle Playset' },
+    platforms: {
+      ebay: platform('draft', { url: 'https://www.ebay.com/lstng?draftId=999&mode=AddItem' }),
+    },
+  });
+  const pendingOnly = makeListing({
+    id: 'pending-only',
+    draft: { ...DRAFT, title: 'Disney Mickey Mouse Ceramic Coffee Mug' },
+    platforms: {
+      ebay: platform('pending'),
+    },
+  });
+
+  const plan = matchActiveListings(
+    [closed, draftSameTitle, draftRewritten, draftOtherSku, draftTitle, pendingOnly],
+    'ebay',
+    [
+      // Owned by closed-1: must NOT be stolen by draftSameTitle
+      { title: 'Patagonia Better Sweater Fleece Jacket Mens Navy', url: 'https://www.ebay.com/itm/111111111111', platformItemId: '111111111111', price: 45 },
+      // Completely rewritten title, matched via SKU
+      { title: 'Cute Red Plush Bug Toy Gift', url: 'https://www.ebay.com/itm/222222222222', platformItemId: '222222222222', sku: 'CL-2026-12-21-ab92bc7b', price: 52 },
+      // Has a mismatched CL- SKU: must NOT be title-matched to draftOtherSku
+      { title: 'Vintage Wooden Train Engine Toy Brio', url: 'https://www.ebay.com/itm/333333333333', platformItemId: '333333333333', sku: 'CL-someone-else', price: 30 },
+      // Exact title match with no SKU
+      { title: 'Fisher Price Little People Castle Playset', url: 'https://www.ebay.com/itm/444444444444', platformItemId: '444444444444', price: 40 },
+      // Pending listing without matching SKU must be ignored by title pass
+      { title: 'Disney Mickey Mouse Ceramic Coffee Mug', url: 'https://www.ebay.com/itm/555555555555', platformItemId: '555555555555', price: 15 },
+    ],
+  );
+
+  assert.deepEqual(
+    plan.matches.map((m) => [m.listing.id, m.active.platformItemId, m.via]).sort(),
+    [
+      ['2026-12-21-ab92bc7b', '222222222222', 'sku'],
+      ['draft-title', '444444444444', 'title'],
+    ],
+  );
+  assert.deepEqual(plan.ambiguous, []);
+
+  // Twin drafts competing for one active listing are downgraded to ambiguous by reverse conflict guard
+  const twinA = makeListing({
+    id: 'twin-a',
+    draft: { ...DRAFT, title: 'Nike Hoodie Mens Black Fleece Pullover' },
+    platforms: { mercari: platform('draft') },
+  });
+  const twinB = makeListing({
+    id: 'twin-b',
+    draft: { ...DRAFT, title: 'Nike Hoodie Mens Black Fleece Pullover' },
+    platforms: { mercari: platform('draft') },
+  });
+  const twinPlan = matchActiveListings([twinA, twinB], 'mercari', [
+    { title: 'Nike Hoodie Mens Black Fleece Pullover', url: 'https://www.mercari.com/us/item/m12345678901/', platformItemId: 'm12345678901', price: 35 },
+  ]);
+  assert.equal(twinPlan.matches.length, 0);
+  assert.equal(twinPlan.ambiguous.length, 2);
+  assert.equal(twinPlan.ambiguous[0]!.reason, 'several listings have similar titles');
+
+  // Pending listing WITH matching SKU is allowed
+  const pendingSku = matchActiveListings([pendingOnly], 'ebay', [
+    { title: 'Completely Different Mug Title', url: 'https://www.ebay.com/itm/666666666666', platformItemId: '666666666666', sku: 'pending-only', price: 18 },
+  ]);
+  assert.equal(pendingSku.matches.length, 1);
+  assert.equal(pendingSku.matches[0]!.via, 'sku');
 });

@@ -9,6 +9,7 @@ import {
   loadImageInputPart,
 } from './gemini-decisions.ts';
 import type { ChoiceQuestionSpec, DecisionInputPart, DecisionsClient, NoulQuestionSpec } from './gemini-decisions.ts';
+import { listingSku } from './matching.ts';
 import { getPlatform } from './platforms.ts';
 import { priceForPlatform } from './types.ts';
 import type { Draft, Listing, Logger, Platform, PublishMode, PublishResult, ShippingTier } from './types.ts';
@@ -1071,6 +1072,10 @@ export async function publishEbayWithDecisions(
       return { outcome: 'fallback', reason: 'eBay Item title textbox not found', draftUrl };
     }
     await browse.fill(tab, { ref: titleBox.ref, value: draft.title });
+    const skuBox = findNode(snap, 'textbox', /custom label|\bsku\b/i);
+    if (skuBox?.ref && !skuBox.value) {
+      await browse.fill(tab, { ref: skuBox.ref, value: listingSku(listing.id) }).catch(() => undefined);
+    }
     await sleep(Math.min(settleMs, 600));
     snap = parseSnapshot(await browse.snapshot(tab));
 

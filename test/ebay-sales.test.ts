@@ -530,3 +530,87 @@ test('checkEbaySalesViaBrowse aligns navigate timeout below process timeout and 
   assert.equal(evalCount, 2);
   assert.equal(closed, true);
 });
+
+test('EXTRACT_EBAY_ACTIVE_EXPRESSION and normalizeEbayActiveRows extract SKU from customLabel cell or inline title and strip placeholders', () => {
+  const rowWithCell = {
+    getAttribute: (name: string) => (name === 'data-id' ? '198829600022' : null),
+    querySelector: (selector: string) => {
+      if (selector === 'td.shui-dt-column__title a[href*="/itm/"]') {
+        return { innerText: 'Jellycat Plush Love Bug', href: 'https://www.ebay.com/itm/198829600022', getAttribute: () => null };
+      }
+      if (selector === 'td.shui-dt-column__customLabel, td[class*="customLabel"], td[class*="sku"]') {
+        return { innerText: 'CL-2026-12-21-ab92bc7b' };
+      }
+      if (selector === 'td.shui-dt-column__price') return { innerText: '$50.00' };
+      if (selector === 'td.shui-dt-column__availableQuantity') return { innerText: '1' };
+      return null;
+    },
+  };
+  const rowWithInline = {
+    getAttribute: (name: string) => (name === 'data-id' ? '198829600033' : null),
+    querySelector: (selector: string) => {
+      if (selector === 'td.shui-dt-column__title a[href*="/itm/"]') {
+        return { innerText: 'Disney Tigger Wall Hanger', href: 'https://www.ebay.com/itm/198829600033', getAttribute: () => null };
+      }
+      if (selector === 'td.shui-dt-column__title') {
+        return { innerText: 'Disney Tigger Wall Hanger Custom label (SKU): CL-2026-12-21-7234eeb2' };
+      }
+      if (selector === 'td.shui-dt-column__price') return { innerText: '$18.00' };
+      return null;
+    },
+  };
+  const gridTable = {
+    querySelectorAll: (selector: string) => (selector === 'tr.grid-row' ? [rowWithCell, rowWithInline] : []),
+  };
+  const extracted = JSON.parse(
+    JSON.stringify(
+      vm.runInNewContext(EXTRACT_EBAY_ACTIVE_EXPRESSION, {
+        location: { href: EBAY_ACTIVE_LISTINGS_URL },
+        document: {
+          title: 'Active listings',
+          body: { innerText: 'Manage active listings(2)' },
+          querySelector: (selector: string) => {
+            if (selector === 'table[id*="@grid-table"]') return gridTable;
+            if (selector === '.results-count') return { innerText: '(2)' };
+            return null;
+          },
+          querySelectorAll: () => [],
+        },
+      }),
+    ),
+  ) as { rows: Array<{ itemId: string; title: string; href: string; priceText: string; qtyText: string; skuText?: string }> };
+
+  assert.equal(extracted.rows[0]!.skuText, 'CL-2026-12-21-ab92bc7b');
+  assert.equal(extracted.rows[1]!.skuText, 'CL-2026-12-21-7234eeb2');
+
+  const normalized = normalizeEbayActiveRows([
+    ...extracted.rows,
+    {
+      itemId: '198829600044',
+      href: 'https://www.ebay.com/itm/198829600044',
+      title: 'Placeholder SKU Item',
+      skuText: '--',
+      priceText: '$12.00',
+    },
+    {
+      itemId: '198829600055',
+      href: 'https://www.ebay.com/itm/198829600055',
+      title: 'Add SKU Item',
+      skuText: 'Add SKU',
+      priceText: '$14.00',
+    },
+    {
+      itemId: '198829600066',
+      href: 'https://www.ebay.com/itm/198829600066',
+      title: 'Prefixed SKU Item',
+      skuText: 'SKU: CL-2026-12-22-900d2333',
+      priceText: '$22.00',
+    },
+  ]);
+
+  assert.equal(normalized[0]!.sku, 'CL-2026-12-21-ab92bc7b');
+  assert.equal(normalized[1]!.sku, 'CL-2026-12-21-7234eeb2');
+  assert.equal('sku' in normalized[2]!, false);
+  assert.equal('sku' in normalized[3]!, false);
+  assert.equal(normalized[4]!.sku, 'CL-2026-12-22-900d2333');
+});

@@ -1,3 +1,4 @@
+import { listingSku } from './matching.ts';
 import { getPlatform } from './platforms.ts';
 import { priceForPlatform } from './types.ts';
 import type { Draft, Listing, PhotoSync, Platform, PublishMode } from './types.ts';
@@ -46,6 +47,9 @@ export function publishPrompt(listing: Listing, platform: Platform, mode: Publis
       ? 'Fill in the title exactly. Skip the description field (leave it blank). Only if the site refuses to save a draft without a description, enter the flaws (if any) or the title.'
       : 'Fill in the title exactly. No description was drafted; if the site requires a description to publish, enter the flaws (if any) or the title.';
   const extraStep = spec.prompts.publishExtraNote ? `\n   ${spec.prompts.publishExtraNote}` : '';
+  const skuStep = spec.skuField
+    ? ` If the "${spec.skuField}" field is visible, enter ${listingSku(listing.id)} so Crosslister can sync this item automatically (skip it if the field is hidden or unavailable).`
+    : '';
   return `Create one ${spec.name} listing. Start at ${spec.urls.sell}.
 ${history}
 Item:
@@ -56,7 +60,7 @@ ${photos.map((photo) => `- ${photo}`).join('\n')}
 
 Steps:
 1. Start a new listing${spec.prompts.publishStartNote ?? ''} and upload every photo in a single browse_upload call by passing all paths together as a JSON array of strings (never a stringified array); only upload one by one if the site rejects multi-file upload. If any photo cannot be uploaded, do NOT return "published" or "draft"; return "error" (still include "url" and "platformItemId" if a draft was saved) and explain why the upload failed.
-2. ${step2}
+2. ${step2}${skuStep}
 3. Pick the closest equivalent category on ${spec.name} to the hint, the closest condition, and the brand (or "no brand" / unbranded). Fill other required fields only with facts from the item above. If a required field cannot be answered from it, choose the neutral option such as "Does not apply"; if there is none, return "error" and name the field.${extraStep}
 4. Fixed price (no auction) of ${draft.price} USD, quantity 1. No automatic price drops.
 5. Shipping tier is "${draft.shippingTier}" (small: under 1 lb, medium: 1-5 lb, heavy: over 5 lb). Pick the closest standard option.
@@ -84,12 +88,12 @@ export function activeListingsPrompt(platform: Platform): string {
   const spec = getPlatform(platform);
   return `Read currently active listings on ${spec.name}. This is read-only: change nothing.
 
-Open ${spec.urls.selling} and list every item currently active / for sale (paginating if there are multiple pages). Leave out drafts, inactive, ended, unsold, and sold items. Copy titles, item URLs, item IDs, and prices exactly as shown.
+Open ${spec.urls.selling} and list every item currently active / for sale (paginating if there are multiple pages). Leave out drafts, inactive, ended, unsold, and sold items. Copy titles, item URLs, item IDs, prices, and SKU / custom label (if shown) exactly as shown.
 
 ${rules(platform)}
 
 End with one JSON object ("items" is [] when no listings are active):
-{"status": "ok | needs_human | error", "items": [{"title": "...", "url": "item URL or null", "platformItemId": "${spec.prompts.salesItemIdLabel} or null", "price": 25}], "notes": "reason when needs_human or error, else null"}`;
+{"status": "ok | needs_human | error", "items": [{"title": "...", "url": "item URL or null", "platformItemId": "${spec.prompts.salesItemIdLabel} or null", "sku": "SKU or custom label if shown, else null", "price": 25}], "notes": "reason when needs_human or error, else null"}`;
 }
 
 export function delistPrompt(listing: Listing, platform: Platform): string {

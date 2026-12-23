@@ -30,11 +30,17 @@ test('simple commands', () => {
   assert.deepEqual(parseThreadCommand('Sold on Mercari!'), { kind: 'sold', platform: 'mercari' });
   assert.deepEqual(parseThreadCommand('status'), { kind: 'status' });
   assert.deepEqual(parseThreadCommand('check sales'), { kind: 'check_sales' });
+  assert.deepEqual(parseThreadCommand('sync'), { kind: 'sync_status' });
+  assert.deepEqual(parseThreadCommand('sync status'), { kind: 'sync_status' });
+  assert.deepEqual(parseThreadCommand('sync listings'), { kind: 'sync_status' });
   assert.deepEqual(parseThreadCommand('live https://www.mercari.com/us/item/m1/'), { kind: 'live', platform: 'mercari', url: 'https://www.mercari.com/us/item/m1/' });
 });
 
 test('channel commands', () => {
   assert.equal(parseChannelCommand('Check sales'), 'check_sales');
+  assert.equal(parseChannelCommand('sync'), 'sync_status');
+  assert.equal(parseChannelCommand('Sync Status'), 'sync_status');
+  assert.equal(parseChannelCommand('sync listings'), 'sync_status');
   assert.equal(parseChannelCommand('status'), 'status');
   assert.equal(parseChannelCommand('list'), 'status');
   assert.equal(parseChannelCommand('listen to this'), null);

@@ -424,10 +424,13 @@ function parseActiveListings(json: JsonObject, platform: Platform): ActiveListin
     const rawPrice = value['price'];
     const parsedPrice = typeof rawPrice === 'number' ? rawPrice : typeof rawPrice === 'string' ? parsePrice(rawPrice) : null;
     const price = parsedPrice !== null && Number.isFinite(parsedPrice) && parsedPrice > 0 ? parsedPrice : undefined;
+    const rawSku = optionalString(value['sku'])?.trim();
+    const sku = rawSku && !/^(-+|—|n\/a|none)$/i.test(rawSku) ? rawSku : undefined;
     items.push({
       title,
       ...(url ? { url } : {}),
       ...(platformItemId ? { platformItemId } : {}),
+      ...(sku ? { sku } : {}),
       ...(price !== undefined ? { price } : {}),
     });
   }

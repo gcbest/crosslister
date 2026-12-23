@@ -172,7 +172,7 @@ export function channelHelp(platforms: readonly Platform[] = DEFAULT_PLATFORMS):
   const soldExamples = platforms.map((platform) => `"sold ${platform}"`).join(', ');
   const siteList = formatPlatformList(platforms, 'or');
   return (
-    'Upload photos with an optional note to start a listing, or run "status" / "check sales".\n' +
+    'Upload photos with an optional note to start a listing, or run "status" / "sync" / "check sales".\n' +
     `Or paste a link to one of your live ${siteList} listings to cross-list it to your other enabled site(s) (PUBLISH_MODE, or add "live" / "draft"; add "review" to check it first; add "to <site>" to pick a target; edits like "price 40" apply to the copy).\n` +
     `Listing commands: "go", "go live", "go draft", "go ${sample}", edits, "price ${sample} 48", "drop 10%", "cover 2", "remove photo 3", "update" (or ${updateExamples}), "retry", "cancel", "live <link>", ${soldExamples}, "sold", "delist" (or "delist ${sample}").`
   );

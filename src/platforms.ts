@@ -19,6 +19,8 @@ export interface PlatformSpec {
   readonly itemIdPattern: RegExp;
   /** Maximum number of photos allowed on one listing. */
   readonly maxPhotos: number;
+  /** Optional seller-only SKU / custom label field name used to store Crosslister's listing ID. */
+  readonly skuField?: string;
   /** Domains (subdomains included) allowed when downloading imported listing photos. */
   readonly imageHostDomains: readonly string[];
   /** Optional rewrite to request the highest-resolution version of an imported photo URL. */
@@ -112,6 +114,7 @@ export const PLATFORM_REGISTRY = {
     listingPathPattern: /\/itm\/(?:[^/]+\/)?(\d{9,})/,
     itemIdPattern: /^\d{9,}$/,
     maxPhotos: 24,
+    skuField: 'Custom label (SKU)',
     imageHostDomains: ['ebayimg.com', 'ebaystatic.com'],
     upgradeImageUrl(url: URL): void {
       // eBay serves each photo in several sizes; s-l1600 is the largest.
@@ -190,6 +193,7 @@ export const PLATFORM_REGISTRY = {
     listingPathPattern: /\/listing\/(\d{7,})/,
     itemIdPattern: /^\d{7,}$/,
     maxPhotos: 20,
+    skuField: 'SKU',
     imageHostDomains: ['etsystatic.com', 'etsy.com'],
     upgradeImageUrl(url: URL): void {
       // Etsy serves thumbnails such as il_340x270 or il_794xN; il_fullxfull is the full-size photo.

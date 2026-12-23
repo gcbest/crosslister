@@ -141,3 +141,45 @@ test('App runs scheduled sale checks at wall-clock times', async (t) => {
   await h.app.idle();
   assert.deepEqual(h.browser.calls, ['sales ebay']);
 });
+
+test('App runs status sync immediately before scheduled wall-clock sale checks when enabled', async (t) => {
+  let fakeNow = new Date(2026, 11, 21, 7, 59, 59, 980);
+  const h = await harness(t, {
+    saleCheckIntervalMinutes: 0,
+    saleCheckTimes: ['00:00', '08:00', '16:00'],
+    statusSyncIntervalMinutes: 60,
+    now: () => fakeNow,
+  });
+  await h.store.insert({
+    id: '2026-12-21-s1',
+    status: 'listed',
+    mode: 'draft',
+    createdAt: fakeNow.toISOString(),
+    updatedAt: fakeNow.toISOString(),
+    photos: [],
+    note: '',
+    delistedFrom: [],
+    saleKeys: [],
+    draft: { title: 'Scheduled Sync Draft Item', description: 'Nice', price: 20, condition: 'Good', categoryHint: 'Misc', shippingTier: 'small' },
+    platforms: {
+      ebay: {
+        status: 'draft',
+        attempts: 1,
+        url: 'https://www.ebay.com/lstng?draftId=12345&mode=AddItem',
+        updatedAt: fakeNow.toISOString(),
+      },
+    },
+  });
+  h.browser.onActiveListings = () => ({
+    status: 'ok',
+    items: [{ title: 'Scheduled Sync Draft Item', url: 'https://www.ebay.com/itm/198111222333', platformItemId: '198111222333', price: 22 }],
+  });
+  h.app.start();
+  await new Promise((resolve) => setTimeout(resolve, 35));
+  fakeNow = new Date(2026, 11, 21, 8, 0, 0, 50);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  await h.app.idle();
+  assert.deepEqual(h.browser.calls, ['active ebay', 'sales ebay']);
+  assert.equal(h.listing('2026-12-21-s1').platforms.ebay?.status, 'published');
+  assert.equal(h.listing('2026-12-21-s1').draft?.price, 22);
+});

@@ -288,6 +288,60 @@ test('publishEbayWithDecisions walks prelist -> editor -> required specifics -> 
   assert.ok(clicked.includes('e863'), 'clicked Save for later');
 });
 
+test('publishEbayWithDecisions fills visible Custom label (SKU) textbox best-effort', async () => {
+  let stage: 'editor' | 'drafts' = 'editor';
+  const filled: { ref: string; value: string }[] = [];
+
+  const runner: BrowseCommandRunner = async (_bin, args) => {
+    const cmd = args[0]!;
+    const payload = JSON.parse(args[2] ?? '{}') as Record<string, unknown>;
+    if (cmd === 'navigate') {
+      return { code: 0, stdout: JSON.stringify({ tab: 205, url: 'https://www.ebay.com/lstng?draftId=5304388805999&mode=AddItem', title: 'eBay' }), stderr: '' };
+    }
+    if (cmd === 'eval') {
+      const url = stage === 'editor' ? 'https://www.ebay.com/lstng?draftId=5304388805999&mode=AddItem' : 'https://www.ebay.com/sh/lst/drafts';
+      return { code: 0, stdout: JSON.stringify({ value: { url, title: 'eBay', bodySnippet: 'Listing form' } }), stderr: '' };
+    }
+    if (cmd === 'snapshot') {
+      return {
+        code: 0,
+        stdout: [
+          '- textbox "Item title" [ref=e149]',
+          '- textbox "Custom label (SKU)" [ref=e155]',
+          '- button "Format Buy It Now" [ref=e640]',
+          '- textbox "Item price" [ref=e641]',
+          '- button "Save for later" [ref=e863]',
+        ].join('\n'),
+        stderr: '',
+      };
+    }
+    if (cmd === 'fill') {
+      if (Array.isArray(payload['fields'])) {
+        for (const f of payload['fields'] as { ref: string; value: string }[]) filled.push(f);
+      } else if (typeof payload['ref'] === 'string' && typeof payload['value'] === 'string') {
+        filled.push({ ref: payload['ref'], value: payload['value'] });
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    }
+    if (cmd === 'click' && payload['ref'] === 'e863') {
+      stage = 'drafts';
+      return { code: 0, stdout: JSON.stringify({ clicked: 'e863' }), stderr: '' };
+    }
+    return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+  };
+
+  const outcome = await publishEbayWithDecisions(
+    freshListing({ id: '2026-12-23-sku12345' }),
+    'draft',
+    [],
+    { decisions: fakeDecisions(), bin: '/fake/browse', run: runner, includeCoverPhoto: false, settleDelayMs: 0 },
+  );
+
+  assert.equal(outcome.outcome, 'done');
+  assert.equal(outcome.result.status, 'draft');
+  assert.ok(filled.some((f) => f.ref === 'e155' && f.value === 'CL-2026-12-23-sku12345'));
+});
+
 test('security gate returns needs_human and keeps tab open (never falls back)', async () => {
   let closed = false;
   const runner: BrowseCommandRunner = async (_bin, args) => {

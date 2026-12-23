@@ -124,7 +124,49 @@ textarea {
 .topbar-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 6px;
+}
+
+.topbar-actions .btn-sm {
+  white-space: nowrap;
+}
+
+@media (max-width: 500px) {
+  .topbar-inner {
+    padding: 10px 10px;
+    gap: 6px;
+  }
+
+  .brand-title {
+    display: none;
+  }
+
+  .topbar-actions {
+    gap: 5px;
+  }
+
+  .topbar-actions .btn-sm {
+    padding: 6px 8px;
+    font-size: 12.5px;
+  }
+}
+
+.sync-explainer {
+  margin: -4px 0 0;
+  padding: 7px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.sync-explainer strong {
+  color: var(--text);
+  font-weight: 600;
 }
 
 .update-banner {

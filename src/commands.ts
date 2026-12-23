@@ -44,9 +44,10 @@ export type ThreadCommand =
   | { kind: 'live'; platform?: Platform; url?: string }
   | { kind: 'status' }
   | { kind: 'check_sales' }
+  | { kind: 'sync_status' }
   | { kind: 'help' };
 
-export type ChannelCommand = 'check_sales' | 'status' | 'help';
+export type ChannelCommand = 'check_sales' | 'sync_status' | 'status' | 'help';
 
 const TARGET_PATTERN = `${PLATFORM_TOKEN_PATTERN}|both|all`;
 const SOLD_RE = new RegExp(`^sold(?: (?:on )?(${TARGET_PATTERN}))?$`);
@@ -77,6 +78,10 @@ export function parseChannelCommand(text: string): ChannelCommand | null {
     case 'check sales':
     case 'check sale':
       return 'check_sales';
+    case 'sync':
+    case 'sync status':
+    case 'sync listings':
+      return 'sync_status';
     case 'status':
     case 'list':
       return 'status';

@@ -182,6 +182,7 @@ export interface ActiveListingItem {
   title: string;
   url?: string;
   platformItemId?: string;
+  sku?: string;
   price?: number;
   quantity?: number;
 }

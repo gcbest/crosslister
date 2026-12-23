@@ -27,6 +27,7 @@ test('config defaults', () => {
   assert.deepEqual(config.platforms, ['ebay', 'mercari']);
   assert.equal(config.publishMode, 'draft');
   assert.equal(config.saleCheckIntervalMinutes, 20);
+  assert.equal(config.statusSyncIntervalMinutes, 60);
   assert.equal(config.compTimeoutMs, 60_000);
   assert.equal(config.autoDelistDryRun, false);
   assert.equal(config.watchUntrackedSales, false);
@@ -40,6 +41,7 @@ test('config overrides', () => {
     WEB_PASSWORD: 'secret-web-password',
     PUBLISH_MODE: 'LIVE',
     SALE_CHECK_INTERVAL_MINUTES: '0',
+    STATUS_SYNC_INTERVAL_MINUTES: '30',
     AUTO_DELIST_DRY_RUN: 'true',
     WATCH_UNTRACKED_SALES: 'true',
     OPENCODE_BIN: '/x/opencode',
@@ -49,6 +51,7 @@ test('config overrides', () => {
   assert.deepEqual(config.web, { port: 8080, host: '127.0.0.1', password: 'secret-web-password' });
   assert.equal(config.publishMode, 'live');
   assert.equal(config.saleCheckIntervalMinutes, 0);
+  assert.equal(config.statusSyncIntervalMinutes, 30);
   assert.equal(config.autoDelistDryRun, true);
   assert.equal(config.watchUntrackedSales, true);
   assert.equal(config.opencodeBin, '/x/opencode');
@@ -75,11 +78,12 @@ test('config reports every problem at once, without echoing secrets', () => {
         WEB_PASSWORD: 'my\nsecretwebpass',
         PUBLISH_MODE: 'maybe',
         SALE_CHECK_INTERVAL_MINUTES: '-5',
+        STATUS_SYNC_INTERVAL_MINUTES: '9999',
         AUTO_DELIST_DRY_RUN: 'yep',
         WATCH_UNTRACKED_SALES: 'maybe',
       }),
     (error: Error) => {
-      for (const key of ['WEB_PORT', 'WEB_HOST', 'WEB_PASSWORD', 'PUBLISH_MODE', 'SALE_CHECK_INTERVAL_MINUTES', 'AUTO_DELIST_DRY_RUN', 'WATCH_UNTRACKED_SALES']) {
+      for (const key of ['WEB_PORT', 'WEB_HOST', 'WEB_PASSWORD', 'PUBLISH_MODE', 'SALE_CHECK_INTERVAL_MINUTES', 'STATUS_SYNC_INTERVAL_MINUTES', 'AUTO_DELIST_DRY_RUN', 'WATCH_UNTRACKED_SALES']) {
         assert.match(error.message, new RegExp(key));
       }
       assert.doesNotMatch(error.message, /secretwebpass/);

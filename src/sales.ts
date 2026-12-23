@@ -1,10 +1,11 @@
 import { randomBytes } from 'node:crypto';
 import { formatPrice, listingTitle } from './messages.ts';
-import { externalSaleKey, matchExternalListing, matchSoldItem, saleKey } from './matching.ts';
+import { externalSaleKey, isSyncEligiblePlatform, matchActiveListings, matchExternalListing, matchSoldItem, saleKey } from './matching.ts';
 import {
   ALL_PLATFORMS,
   DEFAULT_PLATFORMS,
   formatPlatformList,
+  getPlatform,
   listingPlatforms,
   otherPlatforms,
   PLATFORM_NAMES,
@@ -17,6 +18,7 @@ import type {
   ActiveListingsResult,
   BrowserAgent,
   DelistResult,
+  Draft,
   Listing,
   Logger,
   Platform,
@@ -24,7 +26,7 @@ import type {
   SalesResult,
   SoldItem,
 } from './types.ts';
-import { normalizeItemId } from './urls.ts';
+import { itemIdFromUrl, normalizeItemId, platformUrl } from './urls.ts';
 
 export interface SalesDeps {
   store: ListingStore;
@@ -43,12 +45,48 @@ export interface SalesDeps {
 /** Automatic retries of a delist that failed. Anything needing a human waits for the human. */
 const MAX_DELIST_ATTEMPTS = 3;
 
+/**
+ * Updates `draft` with a marketplace's live price without clobbering other sites.
+ * Collapses `platformPrices` when every tracked site ends up at the same price.
+ */
+export function syncPlatformPrice(
+  draft: Draft,
+  platform: Platform,
+  livePrice: number,
+  trackedPlatforms: readonly Platform[],
+): { draft: Draft; oldPrice: number; changed: boolean } {
+  const rounded = Math.round(livePrice * 100) / 100;
+  const oldPrice = priceForPlatform(draft, platform);
+  if (!Number.isFinite(rounded) || !(rounded > 0) || rounded === oldPrice) {
+    return { draft, oldPrice, changed: false };
+  }
+  if (trackedPlatforms.length <= 1) {
+    const next: Draft = { ...draft, price: rounded };
+    delete next.platformPrices;
+    return { draft: next, oldPrice, changed: true };
+  }
+  const allEqual = trackedPlatforms.every((p) => (p === platform ? rounded : priceForPlatform(draft, p)) === rounded);
+  if (allEqual) {
+    const next: Draft = { ...draft, price: rounded };
+    delete next.platformPrices;
+    return { draft: next, oldPrice, changed: true };
+  }
+  const nextOwn: Partial<Record<Platform, number>> = { ...draft.platformPrices };
+  if (rounded === draft.price) delete nextOwn[platform];
+  else nextOwn[platform] = rounded;
+  const next: Draft = { ...draft };
+  if (Object.keys(nextOwn).length > 0) next.platformPrices = nextOwn;
+  else delete next.platformPrices;
+  return { draft: next, oldPrice, changed: true };
+}
+
 export class SalesMonitor {
   readonly #deps: SalesDeps;
   readonly #platforms: readonly Platform[];
   readonly #delisting = new Set<string>();
   readonly #pendingPlatforms = new Set<Platform>();
   #checking = false;
+  #syncing = false;
   #retrying = false;
 
   constructor(deps: SalesDeps) {
@@ -90,6 +128,181 @@ export class SalesMonitor {
     } finally {
       this.#checking = false;
     }
+  }
+
+  /** Background status & price sync across all platforms that have draft or live listings. */
+  async syncStatus(only?: readonly Platform[]): Promise<void> {
+    if (this.#syncing) return;
+    this.#syncing = true;
+    try {
+      await this.#sync(false, only);
+    } finally {
+      this.#syncing = false;
+    }
+  }
+
+  /** Manual status & price sync triggered by the user from the Web UI or a command. */
+  async syncStatusNow(only?: readonly Platform[]): Promise<void> {
+    const { post } = this.#deps;
+    if (this.#syncing) return post('A status sync is already queued or running.');
+    if (this.#syncablePlatforms(only).length === 0) return post('No draft or live listings to sync.');
+    this.#syncing = true;
+    try {
+      await post('Syncing listing statuses...');
+      const { lines } = await this.#sync(true, only);
+      await post(lines.length > 0 ? `Status sync done.\n${lines.join('\n')}` : 'Status sync done. No draft or live listings to sync.');
+    } finally {
+      this.#syncing = false;
+    }
+  }
+
+  #syncablePlatforms(only?: readonly Platform[]): Platform[] {
+    const listings = this.#deps.store.all();
+    const ordered = this.#orderedPlatforms();
+    const candidates = only ? ordered.filter((platform) => only.includes(platform)) : ordered;
+    return candidates.filter((platform) => listings.some((listing) => isSyncEligiblePlatform(listing, platform)));
+  }
+
+  async #sync(manual = false, only?: readonly Platform[]): Promise<{ lines: string[] }> {
+    const { store, queue, browser, log } = this.#deps;
+    const lines: string[] = [];
+    for (const platform of this.#syncablePlatforms(only)) {
+      const name = PLATFORM_NAMES[platform];
+      let result: ActiveListingsResult;
+      try {
+        result = await queue.run(() => browser.listActiveListings(platform));
+      } catch (error) {
+        result = { status: 'error', items: [], detail: error instanceof Error ? error.message : String(error) };
+      }
+      log(`status sync ${platform}: ${result.status}, ${result.items.length} active item(s)`);
+      const alertKey = `sync-check:${platform}`;
+      if (result.status !== 'ok') {
+        const advice = result.status === 'needs_human' ? 'needs you in Chrome (the tab is still open)' : 'failed';
+        const text = `${name} status sync ${advice}: ${result.detail ?? 'no reason given'}`;
+        lines.push(text);
+        if (manual) await store.addAlert(alertKey);
+        else await this.#alert(alertKey, `${text}\nDraft-to-live and price sync on ${name} are paused until this works again.`);
+        continue;
+      }
+      await store.clearAlert(alertKey);
+
+      const plan = matchActiveListings(store.all(), platform, result.items);
+      let promotedCount = 0;
+      let priceCount = 0;
+      let backfilledCount = 0;
+      const now = new Date().toISOString();
+
+      for (const match of plan.matches) {
+        const active = match.active;
+        const activeId = itemIdFromUrl(platform, active.url) ?? normalizeItemId(platform, active.platformItemId);
+        const liveUrl = platformUrl(platform, active.url);
+        const livePrice =
+          active.price !== undefined && Number.isFinite(active.price) && active.price > 0
+            ? Math.round(active.price * 100) / 100
+            : undefined;
+
+        const change: { promoted: boolean; backfilled: boolean; price: { from: number; to: number } | null } = {
+          promoted: false,
+          backfilled: false,
+          price: null,
+        };
+        let updatedListing: Listing | undefined;
+
+        try {
+          updatedListing = await store.update(match.listing.id, (current) => {
+            if (['sold', 'delisted', 'cancelled', 'drafting', 'publishing'].includes(current.status) || !current.draft) return;
+            const state = current.platforms[platform];
+            if (!state || state.delist || state.update?.status === 'queued' || state.update?.status === 'updating') return;
+            if (match.via !== 'sku' && !isSyncEligiblePlatform(current, platform)) return;
+            const knownId = itemIdFromUrl(platform, state.url) ?? normalizeItemId(platform, state.platformItemId);
+            if (state.status === 'published' && knownId && activeId && knownId !== activeId) return;
+
+            if (state.status !== 'published') {
+              change.promoted = true;
+              state.status = 'published';
+              state.detail = undefined;
+              state.publishedAt ??= now;
+              state.uploadedPhotoCount ??= Math.min(current.photos.length, getPlatform(platform).maxPhotos);
+              if (liveUrl) state.url = liveUrl;
+              if (activeId) state.platformItemId = activeId;
+              else if (!itemIdFromUrl(platform, state.url)) state.platformItemId = undefined;
+              current.status = 'listed';
+            } else {
+              if (!state.url && liveUrl) {
+                state.url = liveUrl;
+                change.backfilled = true;
+              }
+              if (!state.platformItemId && activeId) {
+                state.platformItemId = activeId;
+                change.backfilled = true;
+              }
+            }
+
+            if (livePrice !== undefined) {
+              const tracked = listingPlatforms(current, this.#platforms);
+              const priced = syncPlatformPrice(current.draft, platform, livePrice, tracked);
+              if (priced.changed) {
+                current.draft = priced.draft;
+                change.price = { from: priced.oldPrice, to: livePrice };
+              }
+            }
+
+            if (change.promoted || change.backfilled || change.price) state.updatedAt = now;
+          });
+        } catch (error) {
+          log(`status sync ${platform} ${match.listing.id} failed: ${error instanceof Error ? error.message : String(error)}`);
+          continue;
+        }
+
+        if (!updatedListing || (!change.promoted && !change.backfilled && !change.price)) continue;
+        const title = listingTitle(updatedListing);
+        if (change.promoted) {
+          promotedCount += 1;
+          if (change.price) priceCount += 1;
+          const priceNote = change.price ? ` (${formatPrice(change.price.from)} → ${formatPrice(change.price.to)})` : '';
+          await this.#say(
+            `"${title}" is now live on ${name}${priceNote} (matched by ${match.via})${liveUrl ? ` ${liveUrl}` : ''}.`,
+            updatedListing.id,
+          );
+        } else if (change.price) {
+          priceCount += 1;
+          const linkNote = change.backfilled && liveUrl ? ` ${liveUrl}` : '';
+          await this.#say(
+            `"${title}" price synced on ${name}: ${formatPrice(change.price.from)} → ${formatPrice(change.price.to)}.${linkNote}`,
+            updatedListing.id,
+          );
+        } else if (change.backfilled) {
+          backfilledCount += 1;
+          await this.#say(`"${title}" link updated on ${name}${liveUrl ? `: ${liveUrl}` : ''}.`, updatedListing.id);
+        }
+      }
+
+      for (const entry of plan.ambiguous) {
+        const candidateKeys = entry.candidates
+          .map((c) => itemIdFromUrl(platform, c.url) ?? normalizeItemId(platform, c.platformItemId) ?? c.title.trim().toLowerCase())
+          .sort()
+          .join(',');
+        const list = entry.candidates
+          .map((c) => `- "${c.title}"${c.price !== undefined ? ` (${formatPrice(c.price)})` : ''}${c.url ? ` ${c.url}` : ''}`)
+          .join('\n');
+        await this.#alert(
+          `sync-ambiguous:${entry.listing.id}:${platform}:${candidateKeys}`,
+          `"${listingTitle(entry.listing)}" may be live on ${name}, but I did not auto-sync it because ${entry.reason}:\n${list}\nUse "Mark Already Live…" or reply "live ${platform} <url>" if one matches.`,
+          entry.listing.id,
+        );
+      }
+
+      const extras = [
+        backfilledCount > 0 ? `${backfilledCount} link(s) updated` : '',
+        plan.ambiguous.length > 0 ? `${plan.ambiguous.length} need review` : '',
+      ]
+        .filter(Boolean)
+        .join(', ');
+      lines.push(
+        `${name}: ${result.items.length} active, ${promotedCount} now live, ${priceCount} price update(s)${extras ? `, ${extras}` : ''}.`,
+      );
+    }
+    return { lines };
   }
 
   async #runCheck(manual: boolean, only?: readonly Platform[]): Promise<void> {

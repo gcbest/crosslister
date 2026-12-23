@@ -86,6 +86,7 @@ export interface WebStateSnapshot {
     dryRun: boolean;
     saleCheckIntervalMinutes: number;
     saleCheckTimes?: readonly string[];
+    statusSyncIntervalMinutes: number;
     gmailEnabled: boolean;
     authEnabled: boolean;
     conditions: readonly string[];
@@ -419,6 +420,7 @@ export class WebServer {
         dryRun: app.dryRun,
         saleCheckIntervalMinutes: app.saleCheckIntervalMinutes,
         saleCheckTimes: app.saleCheckTimes ?? [],
+        statusSyncIntervalMinutes: app.statusSyncIntervalMinutes,
         gmailEnabled: this.#options.gmailEnabled,
         authEnabled: this.#auth.enabled,
         conditions: CONDITIONS,
@@ -518,6 +520,11 @@ export class WebServer {
 
     if (pathname === '/api/sales/check' && method === 'POST') {
       this.#options.app.checkSalesNow();
+      return this.#sendJson(res, 202, { ok: true });
+    }
+
+    if (pathname === '/api/sync' && method === 'POST') {
+      this.#options.app.syncStatusNow();
       return this.#sendJson(res, 202, { ok: true });
     }
 

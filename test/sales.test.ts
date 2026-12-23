@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { statusMessage } from '../src/messages.ts';
 import { JobQueue } from '../src/queue.ts';
-import { SalesMonitor } from '../src/sales.ts';
+import { SalesMonitor, syncPlatformPrice } from '../src/sales.ts';
 import type { DelistState, Listing, Platform, SoldItem } from '../src/types.ts';
 import { DRAFT, harness, makeListing, platform } from './helpers.ts';
 import type { Harness } from './helpers.ts';
@@ -645,4 +645,215 @@ test('external delist needs_human persists on the created record and finishes on
   await h.command('retry', id);
   assert.equal(h.listing(id).platforms.mercari?.status, 'delisted');
   assert.equal(h.listing(id).platforms.mercari?.delist, undefined);
+});
+
+test('syncPlatformPrice preserves other sites, collapses equal prices, and handles single-site listings', () => {
+  const single = syncPlatformPrice(DRAFT, 'ebay', 40, ['ebay']);
+  assert.equal(single.changed, true);
+  assert.equal(single.oldPrice, 45);
+  assert.equal(single.draft.price, 40);
+  assert.equal(single.draft.platformPrices, undefined);
+
+  const divergent = syncPlatformPrice(DRAFT, 'ebay', 48, ['ebay', 'mercari']);
+  assert.equal(divergent.changed, true);
+  assert.equal(divergent.draft.price, 45);
+  assert.deepEqual(divergent.draft.platformPrices, { ebay: 48 });
+
+  const collapsed = syncPlatformPrice(divergent.draft, 'mercari', 48, ['ebay', 'mercari']);
+  assert.equal(collapsed.changed, true);
+  assert.equal(collapsed.draft.price, 48);
+  assert.equal(collapsed.draft.platformPrices, undefined);
+
+  const backToBase = syncPlatformPrice(divergent.draft, 'ebay', 45, ['ebay', 'mercari']);
+  assert.equal(backToBase.changed, true);
+  assert.equal(backToBase.draft.price, 45);
+  assert.equal(backToBase.draft.platformPrices, undefined);
+
+  const unchanged = syncPlatformPrice(DRAFT, 'ebay', 45, ['ebay', 'mercari']);
+  assert.equal(unchanged.changed, false);
+});
+
+test('status sync promotes drafts across eBay, Mercari, and Etsy, updates prices, and backfills missing links', async (t) => {
+  const h = await harness(
+    t,
+    { platforms: ['ebay', 'mercari', 'etsy'] },
+    [
+      makeListing({
+        id: '2026-12-22-ebay1',
+        draft: { ...DRAFT, title: 'Jellycat Love Bug Plush', price: 50 },
+        platforms: {
+          ebay: platform('draft', { url: 'https://www.ebay.com/lstng?draftId=5302219563402&mode=AddItem' }),
+          mercari: platform('draft', { url: 'https://www.mercari.com/sell/draft/abc/' }),
+        },
+      }),
+      makeListing({
+        id: '2026-12-22-etsy1',
+        draft: { ...DRAFT, title: 'Handmade Ceramic Teapot Blue', price: 60 },
+        platforms: {
+          etsy: platform('draft', { url: 'https://www.etsy.com/your/shops/me/listing-editor/edit/1234567' }),
+        },
+      }),
+      makeListing({
+        id: '2026-12-22-live1',
+        draft: { ...DRAFT, title: 'Patagonia Fleece Vest Black Medium', price: 40 },
+        platforms: {
+          ebay: platform('published', { url: undefined, platformItemId: undefined }),
+          mercari: platform('published', { url: 'https://www.mercari.com/us/item/m33333333333/', platformItemId: 'm33333333333' }),
+        },
+      }),
+      makeListing({
+        id: '2026-12-22-upd1',
+        draft: { ...DRAFT, title: 'In Flight Update Item', price: 30 },
+        platforms: {
+          ebay: platform('draft', { update: { status: 'updating', attempts: 1 } }),
+        },
+      }),
+    ],
+  );
+
+  h.browser.onActiveListings = (on) => {
+    if (on === 'ebay') {
+      return {
+        status: 'ok',
+        items: [
+          {
+            title: 'Renamed Cute Red Bug Toy',
+            url: 'https://www.ebay.com/itm/198111222333',
+            platformItemId: '198111222333',
+            sku: 'CL-2026-12-22-ebay1',
+            price: 45,
+          },
+          {
+            title: 'Patagonia Fleece Vest Black Medium',
+            url: 'https://www.ebay.com/itm/198444555666',
+            platformItemId: '198444555666',
+            price: 38,
+          },
+          {
+            title: 'In Flight Update Item',
+            url: 'https://www.ebay.com/itm/198777888999',
+            platformItemId: '198777888999',
+            price: 25,
+          },
+        ],
+      };
+    }
+    if (on === 'mercari') {
+      return {
+        status: 'ok',
+        items: [
+          {
+            title: 'Jellycat Love Bug Plush',
+            url: 'https://www.mercari.com/us/item/m44455566677/',
+            platformItemId: 'm44455566677',
+            price: 45,
+          },
+        ],
+      };
+    }
+    return {
+      status: 'ok',
+      items: [
+        {
+          title: 'Blue Pottery Teapot Gift',
+          url: 'https://www.etsy.com/listing/9876543210/blue-pottery-teapot',
+          platformItemId: '9876543210',
+          sku: 'CL-2026-12-22-etsy1',
+          price: 65,
+        },
+      ],
+    };
+  };
+
+  await h.app.syncStatus();
+
+  const ebay1 = h.listing('2026-12-22-ebay1');
+  assert.equal(ebay1.platforms.ebay?.status, 'published');
+  assert.equal(ebay1.platforms.ebay?.url, 'https://www.ebay.com/itm/198111222333');
+  assert.equal(ebay1.platforms.ebay?.platformItemId, '198111222333');
+  assert.ok(ebay1.platforms.ebay?.publishedAt);
+  assert.equal(ebay1.platforms.mercari?.status, 'published');
+  assert.equal(ebay1.platforms.mercari?.url, 'https://www.mercari.com/us/item/m44455566677/');
+  assert.equal(ebay1.platforms.mercari?.platformItemId, 'm44455566677');
+  // Both sites moved to $45, so base price collapsed to 45 with no platformPrices override
+  assert.equal(ebay1.draft?.price, 45);
+  assert.equal(ebay1.draft?.platformPrices, undefined);
+
+  // Single-site Etsy listing updated price directly via SKU match
+  const etsy1 = h.listing('2026-12-22-etsy1');
+  assert.equal(etsy1.platforms.etsy?.status, 'published');
+  assert.equal(etsy1.platforms.etsy?.platformItemId, '9876543210');
+  assert.equal(etsy1.draft?.price, 65);
+
+  // Already-live listing backfilled URL/ID and set per-site price without touching Mercari
+  const live1 = h.listing('2026-12-22-live1');
+  assert.equal(live1.platforms.ebay?.url, 'https://www.ebay.com/itm/198444555666');
+  assert.equal(live1.platforms.ebay?.platformItemId, '198444555666');
+  assert.equal(live1.draft?.price, 40);
+  assert.deepEqual(live1.draft?.platformPrices, { ebay: 38 });
+
+  // In-flight updating listing is left untouched
+  const upd1 = h.listing('2026-12-22-upd1');
+  assert.equal(upd1.platforms.ebay?.status, 'draft');
+  assert.equal(upd1.draft?.price, 30);
+
+  // Now that drafts are live, syncStatusNow reports clean no-op counts and doesn't duplicate alerts
+  h.app.syncStatusNow();
+  await h.app.idle();
+  assert.match(h.posts.items.at(-1)!.text, /Status sync done\./);
+});
+
+test('status sync handles empty store, overlap, ambiguous alerts, and error recovery', async (t) => {
+  const empty = await harness(t);
+  empty.app.syncStatusNow();
+  await empty.app.idle();
+  assert.equal(empty.posts.said(/No draft or live listings to sync/), 1);
+
+  const h = await harness(t, {}, [
+    makeListing({
+      id: 'ambig-1',
+      draft: { ...DRAFT, title: 'Aurora World Plush Palm Pals Stuffed Animal' },
+      platforms: { ebay: platform('draft') },
+    }),
+  ]);
+  h.browser.onActiveListings = () => ({
+    status: 'ok',
+    items: [
+      { title: 'Aurora World Plush Palm Pals Stuffed Animal Pink', url: 'https://www.ebay.com/itm/198111111111', platformItemId: '198111111111', price: 18 },
+    ],
+  });
+  await h.app.syncStatus();
+  await h.app.syncStatus();
+  assert.equal(h.listing('ambig-1').platforms.ebay?.status, 'draft');
+  assert.equal(h.posts.said(/did not auto-sync it because/), 1);
+
+  // Transient error alerts once until recovered
+  h.browser.onActiveListings = () => ({ status: 'needs_human', items: [], detail: 'CAPTCHA' });
+  await h.app.syncStatus();
+  await h.app.syncStatus();
+  assert.equal(h.posts.said(/eBay status sync needs you in Chrome/), 1);
+
+  h.browser.onActiveListings = () => ({ status: 'ok', items: [] });
+  await h.app.syncStatus();
+  h.browser.onActiveListings = () => ({ status: 'error', items: [], detail: 'timeout' });
+  await h.app.syncStatus();
+  assert.equal(h.posts.said(/eBay status sync failed/), 1);
+});
+
+test('syncStatusNow rejects overlapping sync requests', async (t) => {
+  const h = await harness(t, {}, [makeListing({ platforms: { ebay: platform('draft') } })]);
+  let release!: () => void;
+  h.browser.onActiveListings = () =>
+    new Promise((resolve) => {
+      release = () => resolve({ status: 'ok', items: [] });
+    });
+
+  const first = h.app.syncStatus();
+  await new Promise((resolve) => setImmediate(resolve));
+  h.app.syncStatusNow();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.posts.said(/A status sync is already queued or running/), 1);
+  release();
+  await first;
+  await h.app.idle();
 });

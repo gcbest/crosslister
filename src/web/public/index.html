@@ -43,7 +43,19 @@
           <span id="sse-dot" class="sse-dot" title="Connecting..."></span>
         </button>
         <div class="topbar-actions">
-          <button id="btn-check-sales" type="button" class="btn btn-secondary btn-sm">Check Sales</button>
+          <button
+            id="btn-sync-status"
+            type="button"
+            class="btn btn-secondary btn-sm"
+            title="Read-only: checks marketplaces for drafts you published live or prices you changed in their apps. Never edits marketplace listings."
+            aria-label="Refresh Status: pull latest live status and prices from marketplaces into Crosslister (read-only)"
+          >Refresh Status</button>
+          <button
+            id="btn-check-sales"
+            type="button"
+            class="btn btn-secondary btn-sm"
+            title="Check marketplaces for recent sales and auto-delist sold items on other sites."
+          >Check Sales</button>
           <button id="btn-new" type="button" class="btn btn-primary btn-sm">+ New</button>
           <button id="btn-logout" type="button" class="btn btn-ghost btn-sm hidden" title="Sign out">Out</button>
         </div>

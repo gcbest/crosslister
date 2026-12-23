@@ -362,6 +362,7 @@ export interface RawEbayActiveRow {
   href?: unknown;
   priceText?: unknown;
   qtyText?: unknown;
+  skuText?: unknown;
 }
 
 export interface RawEbayActivePage {
@@ -406,12 +407,20 @@ export const EXTRACT_EBAY_ACTIVE_EXPRESSION = `(() => {
     const href = titleLink?.href || '';
     const priceText = clean(tr.querySelector('td.shui-dt-column__price')?.innerText || '');
     const qtyText = clean(tr.querySelector('td.shui-dt-column__availableQuantity')?.innerText || '');
+    const skuCell = tr.querySelector('td.shui-dt-column__customLabel, td[class*="customLabel"], td[class*="sku"]');
+    let skuText = clean(skuCell?.innerText || '');
+    if (!skuText) {
+      const titleCellText = clean(tr.querySelector('td.shui-dt-column__title')?.innerText || '');
+      const skuMatch = /\\b(?:custom\\s+label(?:\\s*\\(sku\\))?|sku)\\s*[:#]\\s*([A-Za-z0-9._-]{2,64})/i.exec(titleCellText);
+      if (skuMatch) skuText = skuMatch[1] || '';
+    }
     rows.push({
       itemId: dataId || undefined,
       title: rowTitle,
       href,
       priceText,
       qtyText,
+      ...(skuText ? { skuText } : {}),
     });
   }
   return { url, title, bodySnippet, hasGridTable: Boolean(table), hasEmptyState, nextHref, rows };
@@ -443,6 +452,11 @@ export function normalizeEbayActiveRows(rawRows: readonly RawEbayActiveRow[]): A
     const parsedQty = qtyMatch ? Number(qtyMatch[1]) : undefined;
     const quantity = parsedQty !== undefined && Number.isInteger(parsedQty) && parsedQty >= 0 ? parsedQty : undefined;
 
+    const rawSku = optionalString(row.skuText)
+      ?.replace(/^(?:custom\s+label(?:\s*\(sku\))?|sku)\s*[:#]?\s*/i, '')
+      .trim();
+    const sku = rawSku && !/^(-+|—|n\/a|none|add(?:\s+sku)?)$/i.test(rawSku) ? rawSku : undefined;
+
     const dedupKey = platformItemId ? `id:${platformItemId}` : `t:${title.toLowerCase()}`;
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
@@ -451,6 +465,7 @@ export function normalizeEbayActiveRows(rawRows: readonly RawEbayActiveRow[]): A
       title,
       ...(url ? { url } : {}),
       ...(platformItemId ? { platformItemId } : {}),
+      ...(sku ? { sku } : {}),
       ...(price !== undefined ? { price } : {}),
       ...(quantity !== undefined ? { quantity } : {}),
     });

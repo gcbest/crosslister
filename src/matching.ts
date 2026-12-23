@@ -189,3 +189,238 @@ function soldBefore(item: SoldItem, listedAt: string): boolean {
   const listed = Date.parse(listedAt);
   return Number.isFinite(sold) && Number.isFinite(listed) && sold < listed - 36 * 3600 * 1000;
 }
+
+/** Private seller SKU written into marketplace metadata fields (eBay Custom label, Etsy SKU). */
+export function listingSku(listingId: string): string {
+  const trimmed = listingId.trim();
+  if (/^cl-/i.test(trimmed)) return trimmed.slice(0, 32);
+  const prefixed = `CL-${trimmed}`;
+  return prefixed.length <= 32 ? prefixed : trimmed.slice(0, 32);
+}
+
+/** Matches a marketplace SKU against a Crosslister listing ID (`CL-<id>`, `<id>`, or `cl:<id>`). */
+export function skuMatchesListing(sku: string | undefined, listingId: string): boolean {
+  const normSku = sku?.trim().toLowerCase() ?? '';
+  const normId = listingId.trim().toLowerCase();
+  if (!normSku || !normId) return false;
+  return normSku === listingSku(listingId).toLowerCase() || normSku === normId || normSku === `cl:${normId}`;
+}
+
+/** True when a listing's state on `platform` is eligible to be reconciled against active listings. */
+export function isSyncEligiblePlatform(listing: Listing, platform: Platform): boolean {
+  if (['sold', 'delisted', 'cancelled', 'drafting', 'publishing'].includes(listing.status) || !listing.draft) {
+    return false;
+  }
+  const state = listing.platforms[platform];
+  if (!state || state.delist) return false;
+  if (state.update?.status === 'queued' || state.update?.status === 'updating') return false;
+  return (
+    state.status === 'draft' ||
+    state.status === 'published' ||
+    ((state.status === 'needs_human' || state.status === 'error') && state.attempts > 0)
+  );
+}
+
+export interface ActiveListingSyncMatch {
+  listing: Listing;
+  active: ActiveListingItem;
+  via: 'id' | 'url' | 'sku' | 'title';
+}
+
+export interface ActiveListingSyncAmbiguous {
+  listing: Listing;
+  candidates: ActiveListingItem[];
+  reason: string;
+}
+
+export interface ActiveListingsSyncPlan {
+  matches: ActiveListingSyncMatch[];
+  ambiguous: ActiveListingSyncAmbiguous[];
+}
+
+function dedupeActiveItems(activeItems: readonly ActiveListingItem[], platform: Platform): ActiveListingItem[] {
+  const seen = new Set<string>();
+  const unique: ActiveListingItem[] = [];
+  for (const item of activeItems) {
+    const id = itemIdFromUrl(platform, item.url) ?? normalizeItemId(platform, item.platformItemId);
+    const url = normalizeUrl(platform, item.url);
+    const key = id ? `id:${id}` : url ? `url:${url}` : `t:${item.title.trim().toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(item);
+  }
+  return unique;
+}
+
+function activeItemId(platform: Platform, item: ActiveListingItem): string | undefined {
+  return itemIdFromUrl(platform, item.url) ?? normalizeItemId(platform, item.platformItemId);
+}
+
+function stateKnownItemId(platform: Platform, state: NonNullable<Listing['platforms'][Platform]>): string | undefined {
+  return itemIdFromUrl(platform, state.url) ?? normalizeItemId(platform, state.platformItemId);
+}
+
+function isOpenForSkuMatch(listing: Listing, platform: Platform): boolean {
+  if (['sold', 'delisted', 'cancelled', 'drafting', 'publishing'].includes(listing.status) || !listing.draft) {
+    return false;
+  }
+  const state = listing.platforms[platform];
+  if (!state || state.delist) return false;
+  if (state.update?.status === 'queued' || state.update?.status === 'updating') return false;
+  return true;
+}
+
+/**
+ * Reconciles a marketplace's currently active listings against local Crosslister records:
+ * 1. Exact ID / URL ownership across ALL listings (including closed ones so nothing is stolen).
+ * 2. Private SKU match (`CL-<id>`, `<id>`, `cl:<id>`) on remaining unclaimed active items.
+ * 3. Conservative title matching (with reverse conflict guard) on remaining unclaimed items.
+ */
+export function matchActiveListings(
+  listings: readonly Listing[],
+  platform: Platform,
+  activeItems: readonly ActiveListingItem[],
+): ActiveListingsSyncPlan {
+  const uniqueActive = dedupeActiveItems(activeItems, platform);
+  const claimedActive = new Set<number>();
+  const matchedListings = new Set<string>();
+  const matches: ActiveListingSyncMatch[] = [];
+  const ambiguous: ActiveListingSyncAmbiguous[] = [];
+
+  // Pass 1: exact ID / URL ownership across ALL listings (including sold/delisted/cancelled).
+  for (let i = 0; i < uniqueActive.length; i += 1) {
+    const active = uniqueActive[i]!;
+    const activeId = activeItemId(platform, active);
+    const activeUrl = normalizeUrl(platform, active.url);
+
+    let owners: Listing[] = [];
+    let via: 'id' | 'url' | null = null;
+    if (activeId !== undefined) {
+      owners = listings.filter((listing) => {
+        const state = listing.platforms[platform];
+        return Boolean(state && stateKnownItemId(platform, state) === activeId);
+      });
+      if (owners.length > 0) via = 'id';
+    }
+    if (owners.length === 0 && activeUrl !== undefined) {
+      owners = listings.filter((listing) => {
+        const state = listing.platforms[platform];
+        return Boolean(state && normalizeUrl(platform, state.url) === activeUrl);
+      });
+      if (owners.length > 0) via = 'url';
+    }
+    if (owners.length === 0 || !via) continue;
+
+    claimedActive.add(i);
+    if (owners.length !== 1) continue;
+    const owner = owners[0]!;
+    if (!isSyncEligiblePlatform(owner, platform) || matchedListings.has(owner.id)) continue;
+    matchedListings.add(owner.id);
+    matches.push({ listing: owner, active, via });
+  }
+
+  // Pass 2: private SKU match on remaining unclaimed active items.
+  for (let i = 0; i < uniqueActive.length; i += 1) {
+    if (claimedActive.has(i)) continue;
+    const active = uniqueActive[i]!;
+    if (!active.sku) continue;
+    const owners = listings.filter(
+      (listing) => !matchedListings.has(listing.id) && Boolean(listing.platforms[platform]) && skuMatchesListing(active.sku, listing.id),
+    );
+    if (owners.length === 0) continue;
+
+    claimedActive.add(i);
+    if (owners.length !== 1) continue;
+    const owner = owners[0]!;
+    if (!isOpenForSkuMatch(owner, platform)) continue;
+    const state = owner.platforms[platform]!;
+    const activeId = activeItemId(platform, active);
+    const knownId = stateKnownItemId(platform, state);
+    if (state.status === 'published' && knownId && activeId && knownId !== activeId) continue;
+    matchedListings.add(owner.id);
+    matches.push({ listing: owner, active, via: 'sku' });
+  }
+
+  // Pass 3: conservative title match on remaining unclaimed active items vs eligible listings.
+  const titleEligible = listings.filter((listing) => {
+    if (matchedListings.has(listing.id) || !isSyncEligiblePlatform(listing, platform)) return false;
+    const state = listing.platforms[platform]!;
+    if (state.status !== 'published') return true;
+    return !stateKnownItemId(platform, state);
+  });
+
+  const isCompatible = (listing: Listing, active: ActiveListingItem): boolean => {
+    const state = listing.platforms[platform]!;
+    if (active.sku && /^cl[-:]/i.test(active.sku.trim()) && !skuMatchesListing(active.sku, listing.id)) {
+      return false;
+    }
+    const activeId = activeItemId(platform, active);
+    const knownId = stateKnownItemId(platform, state);
+    if (state.status !== 'draft' && knownId && activeId && knownId !== activeId) {
+      return false;
+    }
+    return true;
+  };
+
+  const scoresByActive = new Map<number, { listing: Listing; score: number }[]>();
+  const provisional: { listing: Listing; activeIdx: number; score: number }[] = [];
+
+  for (const listing of titleEligible) {
+    const scored: { activeIdx: number; active: ActiveListingItem; score: number }[] = [];
+    for (let i = 0; i < uniqueActive.length; i += 1) {
+      if (claimedActive.has(i)) continue;
+      const active = uniqueActive[i]!;
+      if (!isCompatible(listing, active)) continue;
+      const score = titleSimilarity(listing.draft!.title, active.title);
+      if (score >= ASK_TITLE_SCORE) {
+        scored.push({ activeIdx: i, active, score });
+        const list = scoresByActive.get(i) ?? [];
+        list.push({ listing, score });
+        scoresByActive.set(i, list);
+      }
+    }
+    if (scored.length === 0) continue;
+    scored.sort((a, b) => b.score - a.score);
+    const best = scored[0]!;
+    const rivals = scored.filter(({ score }) => best.score - score < CLEAR_LEAD).map(({ active }) => active);
+    if (rivals.length > 1) {
+      ambiguous.push({ listing, candidates: rivals, reason: 'several active listings have similar titles' });
+      continue;
+    }
+    if (isTruncatedTitle(listing.draft!.title) || isTruncatedTitle(best.active.title)) {
+      ambiguous.push({ listing, candidates: [best.active], reason: 'one of the titles is truncated' });
+      continue;
+    }
+    if (Math.min(titleWords(listing.draft!.title).size, titleWords(best.active.title).size) < MIN_TITLE_WORDS) {
+      ambiguous.push({ listing, candidates: [best.active], reason: 'the title is too short to auto-match safely' });
+      continue;
+    }
+    if (best.score < AUTO_TITLE_SCORE || !onlyAddsSafeWords(listing.draft!.title, best.active.title)) {
+      ambiguous.push({ listing, candidates: [best.active], reason: 'the titles are similar but not the same' });
+      continue;
+    }
+    provisional.push({ listing, activeIdx: best.activeIdx, score: best.score });
+  }
+
+  // Reverse conflict guard: if multiple eligible listings are close to the same active item, mark all ambiguous.
+  const conflictedActive = new Set<number>();
+  for (const [activeIdx, entries] of scoresByActive) {
+    if (entries.length < 2) continue;
+    const maxScore = Math.max(...entries.map((e) => e.score));
+    const close = entries.filter((e) => maxScore - e.score < CLEAR_LEAD);
+    if (close.length > 1) conflictedActive.add(activeIdx);
+  }
+
+  for (const entry of provisional) {
+    const active = uniqueActive[entry.activeIdx]!;
+    if (conflictedActive.has(entry.activeIdx)) {
+      ambiguous.push({ listing: entry.listing, candidates: [active], reason: 'several listings have similar titles' });
+      continue;
+    }
+    matchedListings.add(entry.listing.id);
+    claimedActive.add(entry.activeIdx);
+    matches.push({ listing: entry.listing, active, via: 'title' });
+  }
+
+  return { matches, ambiguous };
+}
