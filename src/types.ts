@@ -19,6 +19,19 @@ export const PLATFORMS: readonly Platform[] = ALL_PLATFORMS;
 export const CONDITIONS: readonly Condition[] = ['New', 'Like New', 'Good', 'Fair', 'Poor'];
 export const SHIPPING_TIERS: readonly ShippingTier[] = ['small', 'medium', 'heavy'];
 
+/** Package shipping weight in US imperial units (non-negative integer lbs, 0 <= oz < 16, total > 0). */
+export interface PackageWeight {
+  lbs: number;
+  oz: number;
+}
+
+/** Package shipping dimensions in inches (all > 0). */
+export interface PackageDimensions {
+  length: number;
+  width: number;
+  height: number;
+}
+
 export interface Draft {
   title: string;
   description: string;
@@ -29,6 +42,8 @@ export interface Draft {
   brand?: string;
   categoryHint: string;
   shippingTier: ShippingTier;
+  weight?: PackageWeight;
+  dimensions?: PackageDimensions;
   flaws?: string;
 }
 
@@ -144,6 +159,10 @@ export interface Listing {
   comp?: SoldComp;
   status: ListingStatus;
   mode: PublishMode;
+  /** User-supplied weight preserved across drafting/importing until applied to `draft`. */
+  initialWeight?: PackageWeight;
+  /** User-supplied package dimensions preserved across drafting/importing until applied to `draft`. */
+  initialDimensions?: PackageDimensions;
   cancelRequested?: boolean;
   /** Set when the listing was started from a link to an existing listing rather than photos. */
   importFrom?: ImportState;

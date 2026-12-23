@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { applyPhotoChanges, applyPriceChanges, parseChannelCommand, parseThreadCommand } from '../src/commands.ts';
+import { applyDraftEdits, applyPhotoChanges, applyPriceChanges, parseChannelCommand, parseThreadCommand } from '../src/commands.ts';
 import type { ThreadCommand } from '../src/commands.ts';
 import type { Draft } from '../src/types.ts';
 import { DRAFT } from './helpers.ts';
@@ -192,4 +192,41 @@ test('photo changes count from the order before the message', () => {
   assert.deepEqual(apply('cover 0'), ['abc', 1]);
   assert.deepEqual(apply('remove photo 1', ['a']), ['a', 1]);
   assert.deepEqual(apply('cover 1', []), ['', 1]);
+});
+
+test('weight and dimensions commands parse, clear, sync shippingTier, reject invalid values, and stay safe inside free text', () => {
+  assert.deepEqual(edit('weight 1 lb 4 oz').edits, { weight: { lbs: 1, oz: 4 } });
+  assert.deepEqual(edit('wt 12 oz').edits, { weight: { lbs: 0, oz: 12 } });
+  assert.deepEqual(edit('dimensions 12x10x4').edits, { dimensions: { length: 12, width: 10, height: 4 } });
+  assert.deepEqual(edit('dims 12.5 x 8 x 3 in').edits, { dimensions: { length: 12.5, width: 8, height: 3 } });
+  assert.deepEqual(edit('weight none').clear, ['weight']);
+  assert.deepEqual(edit('dimensions none').clear, ['dimensions']);
+
+  // Invalid values report errors without modifying edits
+  const badWeight = edit('weight 12');
+  assert.equal(badWeight.errors.length, 1);
+  assert.deepEqual(badWeight.edits, {});
+  const badDims = edit('dimensions 12x10');
+  assert.equal(badDims.errors.length, 1);
+  assert.deepEqual(badDims.edits, {});
+
+  // applyDraftEdits syncs shippingTier from weight unless explicitly overridden
+  const smallApplied = applyDraftEdits(DRAFT, edit('weight 10 oz, dims 8x6x4'));
+  assert.equal(smallApplied.errors.length, 0);
+  assert.equal(smallApplied.draft.shippingTier, 'small');
+  assert.deepEqual(smallApplied.draft.weight, { lbs: 0, oz: 10 });
+  assert.deepEqual(smallApplied.draft.dimensions, { length: 8, width: 6, height: 4 });
+
+  const heavyApplied = applyDraftEdits(DRAFT, edit('weight 6 lb'));
+  assert.equal(heavyApplied.draft.shippingTier, 'heavy');
+
+  const clearedApplied = applyDraftEdits(smallApplied.draft, edit('weight none, dimensions none'));
+  assert.equal(clearedApplied.draft.weight, undefined);
+  assert.equal(clearedApplied.draft.dimensions, undefined);
+
+  // Prose inside description does not split on "weight" or "dimensions"
+  assert.equal(
+    edit('description Lightweight fabric, weight feels nice and dimensions are generous').edits.description,
+    'Lightweight fabric, weight feels nice and dimensions are generous',
+  );
 });

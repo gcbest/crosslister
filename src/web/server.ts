@@ -22,9 +22,22 @@ import {
   PLATFORM_NAMES,
 } from '../platforms.ts';
 import type { JobQueue } from '../queue.ts';
+import { parseDimensions, parseWeight } from '../shipping.ts';
 import type { ListingStore } from '../store.ts';
 import { CONDITIONS, SHIPPING_TIERS } from '../types.ts';
-import type { Draft, ImportState, Listing, ListingStatus, Logger, Platform, PlatformState, PublishMode, SoldComp } from '../types.ts';
+import type {
+  Draft,
+  ImportState,
+  Listing,
+  ListingStatus,
+  Logger,
+  PackageDimensions,
+  PackageWeight,
+  Platform,
+  PlatformState,
+  PublishMode,
+  SoldComp,
+} from '../types.ts';
 import { draftAppUrl } from '../urls.ts';
 import type { ActivityEntry, ActivityLog } from './activity.ts';
 import { AuthManager, isOriginAllowed } from './auth.ts';
@@ -65,6 +78,8 @@ export interface WebListing {
   stage: string;
   open: boolean;
   mode: PublishMode;
+  initialWeight?: PackageWeight;
+  initialDimensions?: PackageDimensions;
   cancelRequested?: boolean;
   importFrom?: ImportState;
   trackedPlatforms: Platform[];
@@ -187,6 +202,8 @@ export function serializeListing(listing: Listing, preferredPlatforms: readonly 
     stage: listingStage(listing),
     open: isOpen(listing),
     mode: listing.mode,
+    ...(listing.initialWeight ? { initialWeight: listing.initialWeight } : {}),
+    ...(listing.initialDimensions ? { initialDimensions: listing.initialDimensions } : {}),
     ...(listing.cancelRequested ? { cancelRequested: true } : {}),
     ...(listing.importFrom ? { importFrom: listing.importFrom } : {}),
     trackedPlatforms: tracked,
@@ -539,7 +556,8 @@ export class WebServer {
       if (photos.length === 0) throw new HttpError(400, 'Select at least one photo.');
       const note = fields['note'] ?? '';
       const platforms = parseRequestedPlatforms(fields['platforms']);
-      const listing = await this.#options.app.createListingFromPhotos(photos, note, platforms);
+      const shipping = parseRequestShipping(fields);
+      const listing = await this.#options.app.createListingFromPhotos(photos, note, platforms, shipping);
       return this.#sendJson(res, 201, { listing: serializeListing(listing, this.#options.app.platforms) });
     }
 
@@ -550,6 +568,7 @@ export class WebServer {
       let targets: Platform[] | undefined;
       let mode: PublishMode | undefined;
       let review: boolean | undefined;
+      let shipping: { weight?: PackageWeight; dimensions?: PackageDimensions } | undefined;
       if (contentType.startsWith('multipart/form-data')) {
         const parsed = await parseMultipartUpload(req, this.#options.uploadLimits);
         text = parsed.fields['text'] ?? parsed.fields['url'] ?? '';
@@ -557,16 +576,28 @@ export class WebServer {
         targets = parseRequestedPlatforms(parsed.fields['targets'] ?? parsed.fields['platforms']);
         mode = parseRequestedMode(parsed.fields['mode']);
         review = parseRequestedBool(parsed.fields['review']);
+        shipping = parseRequestShipping(parsed.fields);
       } else {
         const body = await readJsonBody(req);
         text = typeof body['text'] === 'string' ? body['text'] : typeof body['url'] === 'string' ? body['url'] : '';
         targets = parseRequestedPlatforms(body['targets'] ?? body['platforms']);
         mode = parseRequestedMode(body['mode']);
         review = parseRequestedBool(body['review']);
+        shipping = parseRequestShipping(body);
       }
       const importOptions =
-        targets !== undefined || mode !== undefined || review !== undefined
-          ? { ...(targets ? { targets } : {}), ...(mode ? { mode } : {}), ...(review !== undefined ? { review } : {}) }
+        targets !== undefined ||
+        mode !== undefined ||
+        review !== undefined ||
+        shipping?.weight !== undefined ||
+        shipping?.dimensions !== undefined
+          ? {
+              ...(targets ? { targets } : {}),
+              ...(mode ? { mode } : {}),
+              ...(review !== undefined ? { review } : {}),
+              ...(shipping?.weight ? { weight: shipping.weight } : {}),
+              ...(shipping?.dimensions ? { dimensions: shipping.dimensions } : {}),
+            }
           : undefined;
       const outcome = await this.#options.app.createListingFromLink(text, photos, importOptions);
       if (outcome.error) throw new HttpError(400, outcome.error);
@@ -796,6 +827,42 @@ function parseRequestedBool(raw: unknown): boolean | undefined {
   if (raw === 'true' || raw === '1') return true;
   if (raw === 'false' || raw === '0') return false;
   throw new HttpError(400, 'Invalid boolean value.');
+}
+
+function isBlankValue(value: unknown): boolean {
+  return value === undefined || value === null || (typeof value === 'string' && value.trim() === '');
+}
+
+function parseRequestShipping(raw: Record<string, unknown>): { weight?: PackageWeight; dimensions?: PackageDimensions } | undefined {
+  let weight: PackageWeight | undefined;
+  let dimensions: PackageDimensions | undefined;
+
+  if (raw['weight'] !== undefined && raw['weight'] !== null && raw['weight'] !== '') {
+    const parsed = parseWeight(raw['weight']);
+    if (!parsed) throw new HttpError(400, 'Weight must be greater than 0 (up to 150 lb).');
+    weight = parsed;
+  } else if (!isBlankValue(raw['weightLbs']) || !isBlankValue(raw['weightOz'])) {
+    const parsed = parseWeight({ lbs: raw['weightLbs'], oz: raw['weightOz'] });
+    if (!parsed) throw new HttpError(400, 'Weight must be greater than 0 (up to 150 lb).');
+    weight = parsed;
+  }
+
+  if (raw['dimensions'] !== undefined && raw['dimensions'] !== null && raw['dimensions'] !== '') {
+    const parsed = parseDimensions(raw['dimensions']);
+    if (!parsed) throw new HttpError(400, 'Enter length, width, and height above 0 (in inches).');
+    dimensions = parsed;
+  } else if (!isBlankValue(raw['dimLength']) || !isBlankValue(raw['dimWidth']) || !isBlankValue(raw['dimHeight'])) {
+    const parsed = parseDimensions({
+      length: raw['dimLength'],
+      width: raw['dimWidth'],
+      height: raw['dimHeight'],
+    });
+    if (!parsed) throw new HttpError(400, 'Enter length, width, and height above 0 (in inches).');
+    dimensions = parsed;
+  }
+
+  if (!weight && !dimensions) return undefined;
+  return { ...(weight ? { weight } : {}), ...(dimensions ? { dimensions } : {}) };
 }
 
 function computeUiVersion(assets: { html: string; css: string; js: string; manifest: string; icon: string }): string {

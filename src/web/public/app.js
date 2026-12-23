@@ -38,9 +38,19 @@ const state = {
   createTab: 'photos', // 'photos' | 'link'
   createFiles: [], // { file, previewUrl }
   createPhotoNote: '',
+  createPhotoWeightLbs: '',
+  createPhotoWeightOz: '',
+  createPhotoDimL: '',
+  createPhotoDimW: '',
+  createPhotoDimH: '',
   createPhotoPlatforms: null, // Set<string> | null
   createLinkFiles: [], // { file, previewUrl }
   createLinkText: '',
+  createLinkWeightLbs: '',
+  createLinkWeightOz: '',
+  createLinkDimL: '',
+  createLinkDimW: '',
+  createLinkDimH: '',
   createLinkMode: 'default',
   createLinkReview: false,
   createLinkTargets: null, // Set<string> | null
@@ -293,6 +303,175 @@ async function copyText(text) {
   }
 }
 
+function formatWeight(weight) {
+  if (!weight || typeof weight !== 'object') return '';
+  const lbs = Number(weight.lbs) || 0;
+  const oz = Number(weight.oz) || 0;
+  if (lbs > 0 && oz > 0) return `${lbs} lb ${oz} oz`;
+  if (lbs > 0) return `${lbs} lb`;
+  return oz > 0 ? `${oz} oz` : '';
+}
+
+function formatDimensions(dims) {
+  if (!dims || typeof dims !== 'object') return '';
+  const l = Number(dims.length);
+  const w = Number(dims.width);
+  const h = Number(dims.height);
+  if (!(l > 0 && w > 0 && h > 0)) return '';
+  return `${l} x ${w} x ${h} in`;
+}
+
+function formatPackageSummary(weight, dims) {
+  const parts = [];
+  const wText = formatWeight(weight);
+  const dText = formatDimensions(dims);
+  if (wText) parts.push(wText);
+  if (dText) parts.push(dText);
+  return parts.join(' · ');
+}
+
+function shippingTierForWeight(lbsRaw, ozRaw) {
+  const lbsText = String(lbsRaw ?? '').trim();
+  const ozText = String(ozRaw ?? '').trim();
+  if (!lbsText && !ozText) return null;
+  const lbs = lbsText ? Number(lbsText) : 0;
+  const oz = ozText ? Number(ozText) : 0;
+  if (!Number.isFinite(lbs) || !Number.isFinite(oz) || lbs < 0 || oz < 0) return null;
+  const totalOz = lbs * 16 + oz;
+  if (totalOz <= 0 || totalOz > 150 * 16) return null;
+  if (totalOz < 16) return 'small';
+  if (totalOz <= 80) return 'medium';
+  return 'heavy';
+}
+
+function readShippingInputs({ weightLbs, weightOz, dimL, dimW, dimH }) {
+  const lbsText = String(weightLbs.value ?? '').trim();
+  const ozText = String(weightOz.value ?? '').trim();
+  let weight = null;
+  if (lbsText || ozText) {
+    const lbs = lbsText ? Number(lbsText) : 0;
+    const oz = ozText ? Number(ozText) : 0;
+    if (!Number.isFinite(lbs) || !Number.isFinite(oz) || lbs < 0 || oz < 0) {
+      return { error: 'Weight values must be non-negative numbers.' };
+    }
+    const totalOz = Math.round((lbs * 16 + oz) * 100) / 100;
+    if (totalOz <= 0 || totalOz > 150 * 16) {
+      return { error: 'Weight must be greater than 0 (up to 150 lb).' };
+    }
+    let wholeLbs = Math.floor(totalOz / 16);
+    let remOz = Math.round((totalOz - wholeLbs * 16) * 100) / 100;
+    if (remOz >= 16) {
+      wholeLbs += 1;
+      remOz = 0;
+    }
+    weight = { lbs: wholeLbs, oz: remOz };
+  }
+
+  const lText = String(dimL.value ?? '').trim();
+  const wText = String(dimW.value ?? '').trim();
+  const hText = String(dimH.value ?? '').trim();
+  let dimensions = null;
+  if (lText || wText || hText) {
+    if (!lText || !wText || !hText) {
+      return { error: 'Enter length, width, and height (in inches), or leave all three blank.' };
+    }
+    const length = Number(lText);
+    const width = Number(wText);
+    const height = Number(hText);
+    if (
+      !Number.isFinite(length) || !Number.isFinite(width) || !Number.isFinite(height) ||
+      length <= 0 || width <= 0 || height <= 0 ||
+      length > 200 || width > 200 || height > 200
+    ) {
+      return { error: 'Dimensions must be positive numbers up to 200 inches.' };
+    }
+    dimensions = {
+      length: Math.round(length * 100) / 100,
+      width: Math.round(width * 100) / 100,
+      height: Math.round(height * 100) / 100,
+    };
+  }
+
+  return { weight, dimensions };
+}
+
+function renderShippingInputs({
+  weightLbs = '',
+  weightOz = '',
+  dimL = '',
+  dimW = '',
+  dimH = '',
+  onInput = null,
+  helperText = 'Auto-picks the cheapest shipping option on each site',
+} = {}) {
+  const inputs = {
+    weightLbs: el('input', {
+      type: 'number',
+      min: '0',
+      step: 'any',
+      inputmode: 'decimal',
+      placeholder: '0',
+      value: weightLbs,
+    }),
+    weightOz: el('input', {
+      type: 'number',
+      min: '0',
+      step: 'any',
+      inputmode: 'decimal',
+      placeholder: '0',
+      value: weightOz,
+    }),
+    dimL: el('input', {
+      type: 'number',
+      min: '0',
+      step: 'any',
+      inputmode: 'decimal',
+      placeholder: 'L',
+      value: dimL,
+    }),
+    dimW: el('input', {
+      type: 'number',
+      min: '0',
+      step: 'any',
+      inputmode: 'decimal',
+      placeholder: 'W',
+      value: dimW,
+    }),
+    dimH: el('input', {
+      type: 'number',
+      min: '0',
+      step: 'any',
+      inputmode: 'decimal',
+      placeholder: 'H',
+      value: dimH,
+    }),
+  };
+
+  if (onInput) {
+    for (const key of Object.keys(inputs)) {
+      inputs[key].addEventListener('input', () => onInput(inputs, key));
+    }
+  }
+
+  const node = el('div', { className: 'shipping-fields-group' }, [
+    el('div', { className: 'shipping-fields-header' }, [
+      el('strong', { text: 'Package weight & dimensions (optional)' }),
+      helperText ? el('span', { className: 'muted', text: helperText }) : null,
+    ]),
+    el('div', { className: 'grid-2' }, [
+      el('label', { className: 'field' }, [el('span', { text: 'Weight (lbs)' }), inputs.weightLbs]),
+      el('label', { className: 'field' }, [el('span', { text: 'Weight (oz)' }), inputs.weightOz]),
+    ]),
+    el('div', { className: 'grid-3' }, [
+      el('label', { className: 'field' }, [el('span', { text: 'Length (in)' }), inputs.dimL]),
+      el('label', { className: 'field' }, [el('span', { text: 'Width (in)' }), inputs.dimW]),
+      el('label', { className: 'field' }, [el('span', { text: 'Height (in)' }), inputs.dimH]),
+    ]),
+  ]);
+
+  return { node, inputs };
+}
+
 function formatPrice(value) {
   if (typeof value !== 'number' || !Number.isFinite(value)) return '';
   return `$${Number.isInteger(value) ? value : value.toFixed(2)}`;
@@ -529,6 +708,8 @@ function listingSearchText(listing) {
       draft.categoryHint,
       draft.condition,
       draft.shippingTier,
+      draft.weight ? formatWeight(draft.weight) : '',
+      draft.dimensions ? formatDimensions(draft.dimensions) : '',
       draft.flaws,
       String(draft.price),
       formatPrice(draft.price),
@@ -2744,6 +2925,21 @@ function renderCreatePhotosForm() {
   });
   noteInput.value = state.createPhotoNote;
 
+  const shippingInputs = renderShippingInputs({
+    weightLbs: state.createPhotoWeightLbs,
+    weightOz: state.createPhotoWeightOz,
+    dimL: state.createPhotoDimL,
+    dimW: state.createPhotoDimW,
+    dimH: state.createPhotoDimH,
+    onInput: (inputs) => {
+      state.createPhotoWeightLbs = inputs.weightLbs.value;
+      state.createPhotoWeightOz = inputs.weightOz.value;
+      state.createPhotoDimL = inputs.dimL.value;
+      state.createPhotoDimW = inputs.dimW.value;
+      state.createPhotoDimH = inputs.dimH.value;
+    },
+  });
+
   const chosenList = allSites.filter((id) => selectedSites.has(id));
   const submitLabel = () => {
     const photosPart = `${state.createFiles.length} photo${state.createFiles.length === 1 ? '' : 's'}`;
@@ -2778,17 +2974,33 @@ function renderCreatePhotosForm() {
         if (state.createFiles.length === 0) return showToast('Pick at least one photo.', 'error');
         const platformsToUse = allSites.filter((id) => selectedSites.has(id));
         if (platformsToUse.length === 0) return showToast('Select at least one site to list on.', 'error');
+        const shipping = readShippingInputs(shippingInputs.inputs);
+        if (shipping.error) return showToast(shipping.error, 'error');
         submitBtn.disabled = true;
         submitBtn.textContent = 'Uploading…';
         try {
           const fd = new FormData();
           fd.append('note', noteInput.value.trim());
           fd.append('platforms', platformsToUse.join(','));
+          if (shipping.weight) {
+            fd.append('weightLbs', String(shipping.weight.lbs));
+            fd.append('weightOz', String(shipping.weight.oz));
+          }
+          if (shipping.dimensions) {
+            fd.append('dimLength', String(shipping.dimensions.length));
+            fd.append('dimWidth', String(shipping.dimensions.width));
+            fd.append('dimHeight', String(shipping.dimensions.height));
+          }
           for (const item of state.createFiles) fd.append('photos', item.file, item.file.name);
           const res = await api('/api/listings', { method: 'POST', body: fd });
           clearCreateFiles(state.createFiles);
           state.photoReorderEnabled = false;
           state.createPhotoNote = '';
+          state.createPhotoWeightLbs = '';
+          state.createPhotoWeightOz = '';
+          state.createPhotoDimL = '';
+          state.createPhotoDimW = '';
+          state.createPhotoDimH = '';
           state.createPhotoPlatforms = null;
           showToast('Photos uploaded. Drafting started!', 'ok');
           navigate(`#/listing/${encodeURIComponent(res.listing.id)}`);
@@ -2821,6 +3033,7 @@ function renderCreatePhotosForm() {
         checklist,
       ]),
       el('label', { className: 'field' }, [el('span', { text: 'Optional note' }), noteInput]),
+      shippingInputs.node,
       submitBtn,
     ],
   );
@@ -3051,6 +3264,21 @@ function renderCreateLinkForm() {
     icon.style.height = '18px';
   }
 
+  const linkShippingInputs = renderShippingInputs({
+    weightLbs: state.createLinkWeightLbs,
+    weightOz: state.createLinkWeightOz,
+    dimL: state.createLinkDimL,
+    dimW: state.createLinkDimW,
+    dimH: state.createLinkDimH,
+    onInput: (inputs) => {
+      state.createLinkWeightLbs = inputs.weightLbs.value;
+      state.createLinkWeightOz = inputs.weightOz.value;
+      state.createLinkDimL = inputs.dimL.value;
+      state.createLinkDimW = inputs.dimW.value;
+      state.createLinkDimH = inputs.dimH.value;
+    },
+  });
+
   refreshLinkTargetsUi();
 
   return el(
@@ -3064,6 +3292,8 @@ function renderCreateLinkForm() {
         const disabledIds = detectedSource ? new Set([detectedSource]) : new Set();
         const targets = allSites.filter((id) => !disabledIds.has(id) && selectedTargets.has(id));
         if (targets.length === 0) return showToast('Select at least one target site.', 'error');
+        const shipping = readShippingInputs(linkShippingInputs.inputs);
+        if (shipping.error) return showToast(shipping.error, 'error');
 
         submitBtn.disabled = true;
         submitBtn.textContent = 'Starting import…';
@@ -3075,6 +3305,15 @@ function renderCreateLinkForm() {
             fd.append('targets', targets.join(','));
             fd.append('mode', effectiveMode);
             fd.append('review', String(state.createLinkReview));
+            if (shipping.weight) {
+              fd.append('weightLbs', String(shipping.weight.lbs));
+              fd.append('weightOz', String(shipping.weight.oz));
+            }
+            if (shipping.dimensions) {
+              fd.append('dimLength', String(shipping.dimensions.length));
+              fd.append('dimWidth', String(shipping.dimensions.width));
+              fd.append('dimHeight', String(shipping.dimensions.height));
+            }
             for (const item of state.createLinkFiles) fd.append('photos', item.file, item.file.name);
             res = await api('/api/listings/import', { method: 'POST', body: fd });
           } else {
@@ -3086,12 +3325,19 @@ function renderCreateLinkForm() {
                 targets,
                 mode: effectiveMode,
                 review: state.createLinkReview,
+                ...(shipping.weight ? { weight: shipping.weight } : {}),
+                ...(shipping.dimensions ? { dimensions: shipping.dimensions } : {}),
               }),
             });
           }
           clearCreateFiles(state.createLinkFiles);
           state.photoReorderEnabled = false;
           state.createLinkText = '';
+          state.createLinkWeightLbs = '';
+          state.createLinkWeightOz = '';
+          state.createLinkDimL = '';
+          state.createLinkDimW = '';
+          state.createLinkDimH = '';
           state.createLinkTargets = null;
           state.createLinkTargetsTouched = false;
           state.createLinkMode = 'default';
@@ -3112,6 +3358,7 @@ function renderCreateLinkForm() {
         modeChips,
         reviewCheck,
       ]),
+      linkShippingInputs.node,
       extraPhotosBlock,
       submitBtn,
     ],
@@ -3193,6 +3440,10 @@ function renderDetailView(listingId) {
       ])
     : null;
 
+  const packageSummary = formatPackageSummary(
+    listing.draft?.weight ?? listing.initialWeight,
+    listing.draft?.dimensions ?? listing.initialDimensions,
+  );
   const header = el('div', { className: 'card stack-sm' }, [
     el('div', { className: 'row-between' }, [
       el('button', { type: 'button', className: 'btn btn-secondary btn-sm', text: '← Back', onClick: () => navigate('#/') }),
@@ -3201,6 +3452,7 @@ function renderDetailView(listingId) {
     el('h2', { style: 'margin:4px 0 0;font-size:18px;word-break:break-word', text: title }),
     el('div', { className: 'row' }, [
       priceSummary ? el('span', { className: 'price-text', text: priceSummary }) : null,
+      packageSummary ? el('span', { className: 'pill pill-muted', text: packageSummary }) : null,
       renderCopyIdButton(listing.id),
     ]),
     headerComp,
@@ -4062,6 +4314,21 @@ function renderDraftEditorCard(listing) {
     state.config.shippingTiers.map((tier) => el('option', { value: tier, text: tier, selected: tier === draft.shippingTier })),
   );
 
+  const draftShippingInputs = renderShippingInputs({
+    weightLbs: draft.weight ? String(draft.weight.lbs) : '',
+    weightOz: draft.weight ? String(draft.weight.oz) : '',
+    dimL: draft.dimensions ? String(draft.dimensions.length) : '',
+    dimW: draft.dimensions ? String(draft.dimensions.width) : '',
+    dimH: draft.dimensions ? String(draft.dimensions.height) : '',
+    onInput: (inputs, changedKey) => {
+      markDirty();
+      if (changedKey === 'weightLbs' || changedKey === 'weightOz') {
+        const tier = shippingTierForWeight(inputs.weightLbs.value, inputs.weightOz.value);
+        if (tier) shippingSelect.value = tier;
+      }
+    },
+  });
+
   const brandInput = el('input', {
     type: 'text',
     value: draft.brand || '',
@@ -4119,6 +4386,11 @@ function renderDraftEditorCard(listing) {
   ]);
 
   const saveDraft = async (pushUpdate) => {
+    const shipping = readShippingInputs(draftShippingInputs.inputs);
+    if (shipping.error) {
+      showToast(shipping.error, 'error');
+      return;
+    }
     const platformPrices = {};
     for (const [platform, input] of sitePriceInputs) {
       const raw = input.value.trim();
@@ -4130,6 +4402,8 @@ function renderDraftEditorCard(listing) {
       platformPrices,
       condition: conditionSelect.value,
       shippingTier: shippingSelect.value,
+      weight: shipping.weight,
+      dimensions: shipping.dimensions,
       brand: brandInput.value,
       categoryHint: categoryInput.value,
       flaws: '',
@@ -4176,6 +4450,7 @@ function renderDraftEditorCard(listing) {
         el('label', { className: 'field' }, [el('span', { text: 'Brand' }), brandInput]),
         el('label', { className: 'field' }, [el('span', { text: 'Shipping tier' }), shippingSelect]),
       ]),
+      draftShippingInputs.node,
       el('label', { className: 'field' }, [el('span', { text: 'Category' }), categoryInput]),
       el('label', { className: 'field' }, [el('span', { text: 'Description' }), descInput]),
       el('div', { className: 'row' }, [

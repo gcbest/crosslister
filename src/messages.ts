@@ -6,6 +6,7 @@ import {
   listingPlatforms,
   PLATFORM_NAMES,
 } from './platforms.ts';
+import { formatDimensions, formatWeight } from './shipping.ts';
 import type { Draft, Listing, Platform, PlatformState, SoldComp } from './types.ts';
 import { draftAppUrl } from './urls.ts';
 
@@ -53,6 +54,12 @@ export function draftMessage(
     rawDesc && rawFlaws && !rawDesc.toLowerCase().includes(rawFlaws.toLowerCase())
       ? `${rawDesc}\n\n${rawFlaws}`
       : rawDesc || rawFlaws;
+  const shippingDetails = [
+    ...(draft.weight ? [formatWeight(draft.weight)] : []),
+    ...(draft.dimensions ? [formatDimensions(draft.dimensions)] : []),
+  ];
+  const shippingLine =
+    shippingDetails.length > 0 ? `Shipping: ${draft.shippingTier} (${shippingDetails.join(', ')})` : `Shipping: ${draft.shippingTier}`;
   const lines = [
     `${heading}:`,
     `Title: ${draft.title}`,
@@ -60,7 +67,7 @@ export function draftMessage(
     `Condition: ${draft.condition}`,
     `Brand: ${draft.brand ?? 'none'}`,
     `Category: ${draft.categoryHint}`,
-    `Shipping: ${draft.shippingTier}`,
+    shippingLine,
     ...(comp ? [formatCompLine(comp)] : []),
     ...(description ? ['', description] : []),
     '',

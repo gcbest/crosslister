@@ -7,6 +7,7 @@ import {
   PLATFORM_TOKENS,
   resolvePlatformToken,
 } from './platforms.ts';
+import { parseDimensions, parseWeight, shippingTierFromWeight } from './shipping.ts';
 import { priceForPlatform } from './types.ts';
 import type { Draft, Platform, PublishMode } from './types.ts';
 import { findListingLinks, platformForUrl } from './urls.ts';
@@ -27,7 +28,7 @@ export type ThreadCommand =
   | {
       kind: 'edit';
       edits: Partial<Draft>;
-      clear: ('brand' | 'flaws')[];
+      clear: ('brand' | 'flaws' | 'weight' | 'dimensions')[];
       /** In order. Only there when a plain `edits.price` cannot say it; then `edits.price` is not set. */
       prices?: PriceChange[];
       photos?: PhotoChange[];
@@ -266,7 +267,11 @@ export function parseLinkMessage(text: string): LinkRequest | null {
 export function applyDraftEdits(draft: Draft, command: EditCommand): { draft: Draft; errors: string[] } {
   const { price, ...edits } = command.edits;
   const changes: PriceChange[] = command.prices ?? (price === undefined ? [] : [{ kind: 'set', price }]);
-  const priced = applyPriceChanges({ ...draft, ...edits }, changes);
+  const nextEdits: Partial<Draft> = { ...edits };
+  if (nextEdits.weight && nextEdits.shippingTier === undefined) {
+    nextEdits.shippingTier = shippingTierFromWeight(nextEdits.weight);
+  }
+  const priced = applyPriceChanges({ ...draft, ...nextEdits }, changes);
   for (const field of command.clear) delete priced.draft[field];
   return { draft: priced.draft, errors: [...command.errors, ...priced.errors] };
 }
@@ -334,7 +339,9 @@ function parseEdits(text: string): ThreadCommand {
     const update = UPDATE_RE.exec(simplify(segment));
     const price = /^(?:price\s*(?:to|:|=)?\s*)?(\$\s*[\d.,]+|[\d.,]+(?=\s*$))$/i.exec(segment);
     const edit =
-      /^(price|title|description|desc|condition|brand|category|shipping|ship|flaws?)(?:\s*[:=]\s*|\s+)(\S[\s\S]*)$/i.exec(segment);
+      /^(price|title|description|desc|condition|brand|category|shipping|ship|weight|wt|dimensions?|dims?|flaws?)(?:\s*[:=]\s*|\s+)(\S[\s\S]*)$/i.exec(
+        segment,
+      );
     const bareNumber = price && !/^price|^\$/i.test(segment);
     const photo = parsePhotoChange(segment);
     const drop = parseDrop(segment);
@@ -489,12 +496,23 @@ function startsField(name: string, value: string, openField: string): boolean {
   if (field === 'price') return !FREE_TEXT.has(openField) || parsePrice(value) !== null;
   if (field === 'condition') return !FREE_TEXT.has(openField) || parseCondition(value) !== null;
   if (field === 'shipping') return !FREE_TEXT.has(openField) || parseShipping(value) !== null;
+  if (field === 'weight') {
+    return !FREE_TEXT.has(openField) || /^(none|no|n\/a|-|clear)$/i.test(value) || parseWeight(value) !== null;
+  }
+  if (field === 'dimensions') {
+    return !FREE_TEXT.has(openField) || /^(none|no|n\/a|-|clear)$/i.test(value) || parseDimensions(value) !== null;
+  }
   return true;
 }
 
 function canonicalField(name: string): string {
   const field = name.toLowerCase();
-  return field === 'desc' ? 'description' : field === 'ship' ? 'shipping' : field === 'flaw' ? 'flaws' : field;
+  if (field === 'desc') return 'description';
+  if (field === 'ship') return 'shipping';
+  if (field === 'flaw') return 'flaws';
+  if (field === 'wt') return 'weight';
+  if (field === 'dimension' || field === 'dim' || field === 'dims') return 'dimensions';
+  return field;
 }
 
 function applyField(command: Extract<ThreadCommand, { kind: 'edit' }>, prices: PriceChange[], field: string, raw: string): void {
@@ -518,6 +536,24 @@ function applyField(command: Extract<ThreadCommand, { kind: 'edit' }>, prices: P
       const tier = parseShipping(value);
       if (!tier) errors.push(`"${value}" is not a shipping tier (small, medium, heavy)`);
       else edits.shippingTier = tier;
+      break;
+    }
+    case 'weight': {
+      if (/^(none|no|n\/a|-|clear)$/i.test(value)) clear.push('weight');
+      else {
+        const parsed = parseWeight(value);
+        if (!parsed) errors.push(`"${value}" is not a valid weight (e.g. "12 oz", "2 lb", "1 lb 4 oz")`);
+        else edits.weight = parsed;
+      }
+      break;
+    }
+    case 'dimensions': {
+      if (/^(none|no|n\/a|-|clear)$/i.test(value)) clear.push('dimensions');
+      else {
+        const parsed = parseDimensions(value);
+        if (!parsed) errors.push(`"${value}" is not valid dimensions (e.g. "12x10x4")`);
+        else edits.dimensions = parsed;
+      }
       break;
     }
     case 'title':

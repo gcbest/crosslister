@@ -505,3 +505,55 @@ test('deleteListing removes a listing and its photos, and refuses while busy', a
   assert.equal(h.store.get(created.id), undefined);
   assert.equal(existsSync(photoPath), false);
 });
+
+test('initial weight and dimensions survive drafting, comp refinement, updateDraft, and AI revisions', async (t) => {
+  const h = await harness(t);
+  h.browser.onFindSoldComp = () => ({ status: 'found', comp: SOLD_COMP });
+  h.drafts.onCreate = async () => ({ ...DRAFT, shippingTier: 'medium' });
+
+  const created = await h.app.createListingFromPhotos([photoUpload('item.jpg')], '', undefined, {
+    weight: { lbs: 0, oz: 12 },
+    dimensions: { length: 10, width: 8, height: 4 },
+  });
+  await h.app.idle();
+
+  const drafted = h.listing(created.id).draft!;
+  assert.deepEqual(drafted.weight, { lbs: 0, oz: 12 });
+  assert.deepEqual(drafted.dimensions, { length: 10, width: 8, height: 4 });
+  assert.equal(drafted.shippingTier, 'small', 'shippingTier synced from initialWeight');
+
+  // updateDraft validates invalid measurements
+  const badDim = await h.app.updateDraft(created.id, { dimensions: { length: 10, width: '', height: 4 } });
+  assert.equal(badDim.statusCode, 400);
+  const badWeight = await h.app.updateDraft(created.id, { weight: { lbs: 0, oz: 0 } });
+  assert.equal(badWeight.statusCode, 400);
+
+  // updateDraft updates weight + syncs tier
+  const updated = await h.app.updateDraft(created.id, {
+    weight: { lbs: 6, oz: 2 },
+    dimensions: { length: 14, width: 10, height: 6 },
+  });
+  assert.equal(updated.error, undefined);
+  assert.deepEqual(updated.listing?.draft?.weight, { lbs: 6, oz: 2 });
+  assert.deepEqual(updated.listing?.draft?.dimensions, { length: 14, width: 10, height: 6 });
+  assert.equal(updated.listing?.draft?.shippingTier, 'heavy');
+
+  // AI revision preserves user-entered weight & dimensions when omitted from revised output
+  h.drafts.onRevise = async (draft) => {
+    const { weight, dimensions, ...rest } = draft;
+    void weight;
+    void dimensions;
+    return { ...rest, title: 'Updated Title By AI' };
+  };
+  await h.command('make the title punchier', created.id);
+  const afterAi = h.listing(created.id).draft!;
+  assert.equal(afterAi.title, 'Updated Title By AI');
+  assert.deepEqual(afterAi.weight, { lbs: 6, oz: 2 });
+  assert.deepEqual(afterAi.dimensions, { length: 14, width: 10, height: 6 });
+
+  // updateDraft clears weight & dimensions
+  const cleared = await h.app.updateDraft(created.id, { weight: null, dimensions: null });
+  assert.equal(cleared.error, undefined);
+  assert.equal(cleared.listing?.draft?.weight, undefined);
+  assert.equal(cleared.listing?.draft?.dimensions, undefined);
+});

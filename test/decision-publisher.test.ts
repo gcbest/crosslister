@@ -803,10 +803,7 @@ test('publishMercariWithDecisions uses category search past line 57, refreshes b
   assert.ok(!clicked.includes('e200'), 'did not re-click already-checked Kleenex checkbox');
   assert.ok(clicked.includes('e210'), 'dismissed Got it overlay');
   assert.ok(clicked.includes('e229'), 'clicked USPS Ground Advantage radio');
-  assert.deepEqual(carrierOptionsSeen, [
-    'USPS Ground Advantage — $7.99 $8.99 | 1 - 7 days',
-    'UPS Ground Saver — $8.09 $9.79 | 2 - 8 days',
-  ]);
+  assert.deepEqual(carrierOptionsSeen, [], 'picked cheapest priced carrier deterministically without calling Gemini Decision 2');
   assert.equal(clicked.filter((r) => r === 'e14').length, 2, 're-clicked SelectShipping after Got it dismissed');
 });
 
@@ -957,4 +954,396 @@ test('publishMercariWithDecisions backtracks once when category search returns n
   assert.ok(clicked.includes('e103'), 'backtracked out of Home');
   assert.ok(clicked.includes('e98'), 'selected Other after backtracking');
   assert.ok(clicked.includes('e191'), 'selected Household supplies leaf');
+});
+
+test('publishMercariWithDecisions opens shipping modal for exact weight/dimensions, fills L/W/H, and picks cheapest carrier deterministically', async () => {
+  let dialog: 'none' | 'weight' | 'dims' | 'carriers' = 'none';
+  let saved = false;
+  let carrierDecisionAsked = false;
+  const filledFields: { ref?: string; value?: string }[] = [];
+  const clicked: string[] = [];
+
+  const runner: BrowseCommandRunner = async (_bin, args) => {
+    const cmd = args[0]!;
+    const payload = JSON.parse(args[2] ?? '{}') as Record<string, unknown>;
+    if (cmd === 'navigate') {
+      return { code: 0, stdout: JSON.stringify({ tab: 801, url: 'https://www.mercari.com/sell/', title: 'Mercari' }), stderr: '' };
+    }
+    if (cmd === 'eval') {
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          value: saved
+            ? { url: 'https://www.mercari.com/mypage/listings/draft/', title: 'Drafts', bodySnippet: 'Jacket' }
+            : { url: 'https://www.mercari.com/sell/', title: 'List an item', bodySnippet: 'Product info' },
+        }),
+        stderr: '',
+      };
+    }
+    if (cmd === 'snapshot') {
+      if (saved) return { code: 0, stdout: '- heading "Drafts" [level=1]', stderr: '' };
+      const lines = [
+        '- button "Cover photo thumbnail" [ref=e20]',
+        '- textbox "Title" [ref=e2]',
+        '- button "Clothing > Coats & Jackets" [ref=e31]',
+        '- checkbox "No brand / Not sure" [ref=e33 unchecked]',
+        '- radiogroup "Condition"',
+        '  - radio "Good Gently used." [ref=e8 unchecked]',
+        '- textbox "SelectShipping" [ref=e14 readonly value="USPS Ground Advantage"]',
+        '- p "Up to 2 lb | Buyer pays $9.99"',
+        '- textbox "(min $1/max $2000)" [ref=e22]',
+        '- button "Save draft" [ref=e18]',
+      ];
+      if (dialog === 'weight') {
+        lines.push('- dialog "Shipping"');
+        lines.push('  - textbox "0" [ref=e301]');
+        lines.push('  - textbox "0" [ref=e302]');
+        lines.push('  - p "Does it fit in a shoebox?"');
+        lines.push('  - radio "Yes" [ref=e303 unchecked]');
+        lines.push('  - radio "No" [ref=e304 unchecked]');
+        lines.push('  - button "Next" [ref=e305]');
+      } else if (dialog === 'dims') {
+        lines.push('- dialog "Package dimensions"');
+        lines.push('  - textbox "Length" [ref=e310]');
+        lines.push('  - textbox "Width" [ref=e311]');
+        lines.push('  - textbox "Height" [ref=e312]');
+        lines.push('  - button "Next" [ref=e313]');
+      } else if (dialog === 'carriers') {
+        lines.push('- dialog "Shipping"');
+        lines.push('  - radio [ref=e320 unchecked]');
+        lines.push('  - p "USPS Ground Advantage"');
+        lines.push('  - heading "$8.99 $10.49 | 1 - 7 days" [level=5]');
+        lines.push('  - radio [ref=e321 unchecked]');
+        lines.push('  - p "FedEx Ground Economy"');
+        lines.push('  - heading "$6.99 $8.99 | 2 - 8 days" [level=5]');
+        lines.push('  - button "Save" [ref=e322]');
+      }
+      return { code: 0, stdout: lines.join('\n'), stderr: '' };
+    }
+    if (cmd === 'fill') {
+      if (Array.isArray(payload['fields'])) {
+        for (const f of payload['fields'] as { ref?: string; value?: string }[]) filledFields.push(f);
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    }
+    if (cmd === 'click') {
+      const ref = String(payload['ref'] ?? '');
+      clicked.push(ref);
+      if (ref === 'e14') dialog = 'weight';
+      else if (ref === 'e305') dialog = 'dims';
+      else if (ref === 'e313') dialog = 'carriers';
+      else if (ref === 'e322') dialog = 'none';
+      else if (ref === 'e18') saved = true;
+      return { code: 0, stdout: JSON.stringify({ clicked: ref }), stderr: '' };
+    }
+    return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+  };
+
+  const decisions = fakeDecisions({
+    batchDecide: async (input, choices, nouls = []) => {
+      if (choices.some((c) => c.id === 'carrier')) carrierDecisionAsked = true;
+      assert.ok(!nouls.some((n) => n.id === 'shipping_ok'), 'shipping_ok must be skipped when exact measurements are set');
+      return fakeDecisions().batchDecide(input, choices, nouls);
+    },
+  });
+
+  const item = freshListing({
+    draft: {
+      ...DRAFT,
+      title: 'Winter Coat',
+      categoryHint: 'Clothing > Coats & Jackets',
+      shippingTier: 'medium',
+      weight: { lbs: 1, oz: 4.5 },
+      dimensions: { length: 15.2, width: 11, height: 6.1 },
+    },
+  });
+
+  const outcome = await publishMercariWithDecisions(item, 'draft', ['/tmp/01.jpg'], {
+    decisions,
+    bin: '/fake/browse',
+    run: runner,
+    includeCoverPhoto: false,
+    settleDelayMs: 0,
+  });
+
+  assert.equal(outcome.outcome, 'done');
+  assert.equal(outcome.result.status, 'draft');
+  assert.equal(carrierDecisionAsked, false, 'cheapest priced carrier selected deterministically without LLM call');
+  assert.deepEqual(
+    filledFields.filter((f) => ['e301', 'e302'].includes(f.ref ?? '')),
+    [
+      { ref: 'e301', value: '1' },
+      { ref: 'e302', value: '5' },
+    ],
+  );
+  assert.deepEqual(
+    filledFields.filter((f) => ['e310', 'e311', 'e312'].includes(f.ref ?? '')),
+    [
+      { ref: 'e310', value: '16' },
+      { ref: 'e311', value: '11' },
+      { ref: 'e312', value: '7' },
+    ],
+  );
+  assert.ok(clicked.includes('e304'), 'picked No for shoebox since 15.2x11x6.1 exceeds 14x10x6');
+  assert.ok(clicked.includes('e321'), 'picked cheaper FedEx Ground Economy ($6.99 < $8.99)');
+});
+
+test('publishMercariWithDecisions falls back to Gemini Decision 2 when carrier labels have no prices', async () => {
+  let dialog: 'none' | 'carriers' = 'none';
+  let carrierDecisionAsked = false;
+  let saved = false;
+  const clicked: string[] = [];
+
+  const runner: BrowseCommandRunner = async (_bin, args) => {
+    const cmd = args[0]!;
+    const payload = JSON.parse(args[2] ?? '{}') as Record<string, unknown>;
+    if (cmd === 'navigate') {
+      return { code: 0, stdout: JSON.stringify({ tab: 802, url: 'https://www.mercari.com/sell/', title: 'Mercari' }), stderr: '' };
+    }
+    if (cmd === 'eval') {
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          value: saved
+            ? { url: 'https://www.mercari.com/mypage/listings/draft/', title: 'Drafts', bodySnippet: 'Item' }
+            : { url: 'https://www.mercari.com/sell/', title: 'List an item', bodySnippet: 'Product info' },
+        }),
+        stderr: '',
+      };
+    }
+    if (cmd === 'snapshot') {
+      if (saved) return { code: 0, stdout: '- heading "Drafts" [level=1]', stderr: '' };
+      const lines = [
+        '- button "Cover photo thumbnail" [ref=e20]',
+        '- textbox "Title" [ref=e2]',
+        '- button "Toys > Plush" [ref=e31]',
+        '- checkbox "No brand / Not sure" [ref=e33 unchecked]',
+        '- radiogroup "Condition"',
+        '  - radio "Good Gently used." [ref=e8 unchecked]',
+        '- textbox "SelectShipping" [ref=e14 readonly value=""]',
+        '- textbox "(min $1/max $2000)" [ref=e22]',
+        '- button "Save draft" [ref=e18]',
+      ];
+      if (dialog === 'carriers') {
+        lines.push('- dialog "Shipping"');
+        lines.push('  - radio "USPS Economy" [ref=e401 unchecked]');
+        lines.push('  - radio "UPS Express" [ref=e402 unchecked]');
+        lines.push('  - button "Save" [ref=e403]');
+      }
+      return { code: 0, stdout: lines.join('\n'), stderr: '' };
+    }
+    if (cmd === 'click') {
+      const ref = String(payload['ref'] ?? '');
+      clicked.push(ref);
+      if (ref === 'e14') dialog = 'carriers';
+      else if (ref === 'e403') dialog = 'none';
+      else if (ref === 'e18') saved = true;
+      return { code: 0, stdout: JSON.stringify({ clicked: ref }), stderr: '' };
+    }
+    return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+  };
+
+  const decisions = fakeDecisions({
+    batchDecide: async (input, choices, nouls = []) => {
+      if (choices.some((c) => c.id === 'carrier')) carrierDecisionAsked = true;
+      return fakeDecisions().batchDecide(input, choices, nouls);
+    },
+  });
+
+  const outcome = await publishMercariWithDecisions(freshListing(), 'draft', ['/tmp/01.jpg'], {
+    decisions,
+    bin: '/fake/browse',
+    run: runner,
+    includeCoverPhoto: false,
+    settleDelayMs: 0,
+  });
+
+  assert.equal(outcome.outcome, 'done');
+  assert.equal(carrierDecisionAsked, true, 'falls back to Gemini Decision 2 when carrier prices are unavailable');
+  assert.ok(clicked.includes('e401'));
+});
+
+test('publishEbayWithDecisions overwrites weight, fills package L/W/H ignoring Sleeve Length, picks cheapest eligible service, and allows Media Mail for books', async () => {
+  const runCase = async (draftOverrides: Partial<typeof DRAFT>, services: string[]) => {
+    let dialogOpen = false;
+    let saved = false;
+    const filledFields: { ref?: string; value?: string }[] = [];
+    const clicked: string[] = [];
+
+    const runner: BrowseCommandRunner = async (_bin, args) => {
+      const cmd = args[0]!;
+      const payload = JSON.parse(args[2] ?? '{}') as Record<string, unknown>;
+      if (cmd === 'navigate') {
+        return { code: 0, stdout: JSON.stringify({ tab: 901, url: 'https://www.ebay.com/lstng?draftId=777&mode=AddItem', title: 'eBay' }), stderr: '' };
+      }
+      if (cmd === 'eval') {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            value: saved
+              ? { url: 'https://www.ebay.com/sh/lst/drafts', title: 'Drafts', bodySnippet: 'Draft saved' }
+              : { url: 'https://www.ebay.com/lstng?draftId=777&mode=AddItem', title: 'Complete your listing', bodySnippet: 'Editor' },
+          }),
+          stderr: '',
+        };
+      }
+      if (cmd === 'snapshot') {
+        if (saved) return { code: 0, stdout: '- heading "Drafts" [level=1]', stderr: '' };
+        const lines = [
+          '- textbox "Item title" [ref=e149]',
+          '- textbox "Sleeve Length" [ref=e190]',
+          '- button "Format Buy It Now" [ref=e640]',
+          '- textbox "Item price" [ref=e641]',
+          '- group "Shipping"',
+          '  - textbox "Enter weight in pounds" [ref=e701 value="9"]',
+          '  - textbox "Enter weight in ounces" [ref=e702 value="9"]',
+          '  - textbox "Length" [ref=e703]',
+          '  - textbox "Width" [ref=e704]',
+          '  - textbox "Height" [ref=e705]',
+          '  - button "Primary shipping service" [ref=e706]',
+          '- button "Save for later" [ref=e863]',
+        ];
+        if (dialogOpen) {
+          lines.push('- dialog "Select shipping service"');
+          services.forEach((svc, idx) => {
+            lines.push(`  - radio "${svc}" [ref=e${800 + idx} unchecked]`);
+          });
+          lines.push('  - button "Save" [ref=e850]');
+        }
+        return { code: 0, stdout: lines.join('\n'), stderr: '' };
+      }
+      if (cmd === 'fill') {
+        if (Array.isArray(payload['fields'])) {
+          for (const f of payload['fields'] as { ref?: string; value?: string }[]) filledFields.push(f);
+        }
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+      }
+      if (cmd === 'click') {
+        const ref = String(payload['ref'] ?? '');
+        clicked.push(ref);
+        if (ref === 'e706') dialogOpen = true;
+        else if (ref === 'e850') dialogOpen = false;
+        else if (ref === 'e863') saved = true;
+        return { code: 0, stdout: JSON.stringify({ clicked: ref }), stderr: '' };
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    };
+
+    const outcome = await publishEbayWithDecisions(
+      freshListing({ draft: { ...DRAFT, ...draftOverrides } }),
+      'draft',
+      [],
+      { decisions: fakeDecisions(), bin: '/fake/browse', run: runner, includeCoverPhoto: false, settleDelayMs: 0 },
+    );
+    return { outcome, filledFields, clicked };
+  };
+
+  // Jacket skips Media Mail and Flat Rate Box, picks USPS Ground Advantage ($6-$8 midpoint $7 < $9)
+  const jacket = await runCase(
+    {
+      title: 'Patagonia Fleece Jacket',
+      categoryHint: 'Clothing > Coats & Jackets',
+      weight: { lbs: 1, oz: 4 },
+      dimensions: { length: 12, width: 10, height: 4 },
+    },
+    [
+      'USPS Media Mail — $4.63',
+      'USPS Priority Mail Flat Rate Box — $10.00',
+      'UPS Ground — $8.00 - $10.00',
+      'USPS Ground Advantage — $6.00 - $8.00',
+    ],
+  );
+  assert.equal(jacket.outcome.outcome, 'done');
+  assert.deepEqual(
+    jacket.filledFields.filter((f) => ['e701', 'e702'].includes(f.ref ?? '')),
+    [
+      { ref: 'e701', value: '1' },
+      { ref: 'e702', value: '4' },
+    ],
+    'overwrote pre-filled 9 lb 9 oz weight',
+  );
+  assert.deepEqual(
+    jacket.filledFields.filter((f) => ['e703', 'e704', 'e705'].includes(f.ref ?? '')),
+    [
+      { ref: 'e703', value: '12' },
+      { ref: 'e704', value: '10' },
+      { ref: 'e705', value: '4' },
+    ],
+  );
+  assert.ok(!jacket.filledFields.some((f) => f.ref === 'e190'), 'ignored Item Specific Sleeve Length');
+  assert.ok(jacket.clicked.includes('e803'), 'selected USPS Ground Advantage ($7 midpoint)');
+
+  // Book DOES pick Media Mail ($4.63)
+  const book = await runCase(
+    {
+      title: 'Dune Hardcover Book',
+      categoryHint: 'Books & Magazines > Books',
+      weight: { lbs: 1, oz: 8 },
+      dimensions: { length: 10, width: 7, height: 2 },
+    },
+    ['USPS Ground Advantage — $6.00 - $8.00', 'USPS Media Mail — $4.63'],
+  );
+  assert.equal(book.outcome.outcome, 'done');
+  assert.ok(book.clicked.includes('e801'), 'selected Media Mail for a book');
+});
+
+test('publishEbayWithDecisions falls back cleanly with draftUrl when dimension or shipping service controls are missing', async () => {
+  const runner: BrowseCommandRunner = async (_bin, args) => {
+    const cmd = args[0]!;
+    if (cmd === 'navigate') {
+      return { code: 0, stdout: JSON.stringify({ tab: 909, url: 'https://www.ebay.com/lstng?draftId=888&mode=AddItem', title: 'eBay' }), stderr: '' };
+    }
+    if (cmd === 'eval') {
+      return {
+        code: 0,
+        stdout: JSON.stringify({ value: { url: 'https://www.ebay.com/lstng?draftId=888&mode=AddItem', title: 'eBay', bodySnippet: 'Editor' } }),
+        stderr: '',
+      };
+    }
+    if (cmd === 'snapshot') {
+      return {
+        code: 0,
+        stdout: [
+          '- textbox "Item title" [ref=e149]',
+          '- button "Format Buy It Now" [ref=e640]',
+          '- textbox "Item price" [ref=e641]',
+          '- textbox "Enter weight in pounds" [ref=e701]',
+          '- textbox "Enter weight in ounces" [ref=e702]',
+        ].join('\n'),
+        stderr: '',
+      };
+    }
+    return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+  };
+
+  const missingDims = await publishEbayWithDecisions(
+    freshListing({
+      draft: {
+        ...DRAFT,
+        weight: { lbs: 1, oz: 0 },
+        dimensions: { length: 12, width: 10, height: 4 },
+      },
+    }),
+    'draft',
+    [],
+    { decisions: fakeDecisions(), bin: '/fake/browse', run: runner, includeCoverPhoto: false, settleDelayMs: 0 },
+  );
+  assert.equal(missingDims.outcome, 'fallback');
+  assert.equal(missingDims.draftUrl, 'https://www.ebay.com/lstng?draftId=888&mode=AddItem');
+  assert.match(missingDims.reason, /dimension inputs not found/i);
+
+  const missingService = await publishEbayWithDecisions(
+    freshListing({
+      draft: {
+        ...DRAFT,
+        weight: { lbs: 1, oz: 0 },
+      },
+    }),
+    'draft',
+    [],
+    { decisions: fakeDecisions(), bin: '/fake/browse', run: runner, includeCoverPhoto: false, settleDelayMs: 0 },
+  );
+  assert.equal(missingService.outcome, 'fallback');
+  assert.equal(missingService.draftUrl, 'https://www.ebay.com/lstng?draftId=888&mode=AddItem');
+  assert.match(missingService.reason, /shipping service selector not found/i);
 });

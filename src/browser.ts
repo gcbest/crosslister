@@ -19,6 +19,7 @@ import {
   updatePrompt,
 } from './prompts.ts';
 import { isAllowedImageUrl } from './remote-images.ts';
+import { parseDimensions, parseWeight, shippingTierFromWeight } from './shipping.ts';
 import { PLATFORM_NAMES } from './types.ts';
 import type {
   ActiveListingItem,
@@ -512,14 +513,19 @@ export function parseImport(json: JsonObject, platform: Platform, requestedUrl: 
     rawDescription && validFlaws && !rawDescription.toLowerCase().includes(validFlaws.toLowerCase())
       ? `${rawDescription}\n\n${validFlaws}`.slice(0, MAX_DESCRIPTION)
       : (rawDescription || validFlaws).slice(0, MAX_DESCRIPTION);
+  const weight = parseWeight(json['weight']);
+  const dimensions = parseDimensions(json['dimensions']);
+  const parsedTier = parseShipping(json['shippingTier']);
   const draft: Draft = {
     title,
     description,
     price,
     condition,
     categoryHint: optionalString(json['categoryHint'])?.slice(0, 200) ?? 'Other',
-    shippingTier: parseShipping(json['shippingTier']) ?? 'medium',
+    shippingTier: parsedTier ?? (weight ? shippingTierFromWeight(weight) : 'medium'),
   };
+  if (weight) draft.weight = weight;
+  if (dimensions) draft.dimensions = dimensions;
   const brand = optionalString(json['brand']);
   if (brand && !/^(unbranded|no brand|generic)$/i.test(brand)) draft.brand = brand.slice(0, 100);
   return { status, draft, url, platformItemId, photoUrls, detail };

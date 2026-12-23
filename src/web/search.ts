@@ -1,5 +1,6 @@
 import { formatPrice } from '../messages.ts';
 import { PLATFORM_NAMES } from '../platforms.ts';
+import { formatDimensions, formatWeight } from '../shipping.ts';
 import type { PlatformStatus } from '../types.ts';
 import type { WebListing } from './server.ts';
 
@@ -69,6 +70,8 @@ export function listingSearchText(listing: WebListing): string {
       draft.categoryHint,
       draft.condition,
       draft.shippingTier,
+      draft.weight ? formatWeight(draft.weight) : '',
+      draft.dimensions ? formatDimensions(draft.dimensions) : '',
       draft.flaws ?? '',
       String(draft.price),
       formatPrice(draft.price),

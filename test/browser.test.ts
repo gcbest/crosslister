@@ -2,10 +2,18 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import { OpencodeBrowser, parseSoldComp } from '../src/browser.ts';
+import { OpencodeBrowser, parseImport, parseSoldComp } from '../src/browser.ts';
 import { OpencodeError, OpencodeShutdownError, OpencodeTimeoutError } from '../src/opencode.ts';
 import type { OpencodeRequest, OpencodeRunner } from '../src/opencode.ts';
-import { activeListingsPrompt, buildCompSearchQuery, compSearchPrompt, ebaySoldSearchUrl, publishPrompt } from '../src/prompts.ts';
+import {
+  activeListingsPrompt,
+  buildCompSearchQuery,
+  compSearchPrompt,
+  ebaySoldSearchUrl,
+  importPrompt,
+  publishPrompt,
+  updatePrompt,
+} from '../src/prompts.ts';
 import { DRAFT, makeListing, platform, tempDir } from './helpers.ts';
 
 function browser(reply: string | Error, tools = ['browse_navigate'], onRun: (request: OpencodeRequest) => void = () => {}) {
@@ -569,4 +577,52 @@ test('publishPrompt includes SKU hint for eBay and Etsy only, and listActiveList
   assert.equal(res.items[0]!.sku, 'CL-2026-12-23-abcdef12');
   assert.equal('sku' in res.items[1]!, false);
   assert.equal('sku' in res.items[2]!, false);
+});
+
+test('publishPrompt, updatePrompt, importPrompt, and parseImport handle exact weight and dimensions', async () => {
+  const measured = fresh({
+    draft: {
+      ...DRAFT,
+      weight: { lbs: 1, oz: 4.2 },
+      dimensions: { length: 12.2, width: 10, height: 4.1 },
+    },
+  });
+  const pubEbay = publishPrompt(measured, 'ebay', 'draft', ['/tmp/a.jpg']);
+  assert.match(pubEbay, /1 lb 4\.2 oz \(enter 1 lb 5 oz\)/);
+  assert.match(pubEbay, /12\.2 x 10 x 4\.1 in \(enter 13 x 10 x 5 in\)/);
+  assert.match(pubEbay, /cheapest eligible shipping option/i);
+  assert.match(pubEbay, /Media Mail/i);
+
+  const pubEtsy = publishPrompt(measured, 'etsy', 'live', ['/tmp/a.jpg']);
+  assert.match(pubEtsy, /shipping profile/i);
+
+  const updMercari = updatePrompt(measured, 'mercari', []);
+  assert.match(updMercari, /enter 1 lb 5 oz/);
+  assert.match(updMercari, /cheapest eligible shipping option/i);
+
+  assert.match(importPrompt('https://www.ebay.com/itm/123456789012', 'ebay'), /"weight":/);
+  assert.match(importPrompt('https://www.ebay.com/itm/123456789012', 'ebay'), /"dimensions":/);
+
+  const parsed = parseImport(
+    {
+      status: 'published',
+      title: 'Measured Item',
+      description: 'Desc',
+      price: 30,
+      condition: 'Good',
+      categoryHint: 'Home',
+      shippingTier: 'invalid',
+      weight: { lbs: 0, oz: 12 },
+      dimensions: { length: 8, width: 6, height: 4 },
+      url: 'https://www.ebay.com/itm/123456789012',
+      platformItemId: '123456789012',
+      photoUrls: ['https://i.ebayimg.com/images/g/abc/s-l1600.jpg'],
+    },
+    'ebay',
+    'https://www.ebay.com/itm/123456789012',
+  );
+  assert.equal(parsed.status, 'published');
+  assert.equal(parsed.draft?.shippingTier, 'small');
+  assert.deepEqual(parsed.draft?.weight, { lbs: 0, oz: 12 });
+  assert.deepEqual(parsed.draft?.dimensions, { length: 8, width: 6, height: 4 });
 });

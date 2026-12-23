@@ -1602,3 +1602,77 @@ test('POST /api/sync promotes drafts, syncs prices, exposes statusSyncIntervalMi
   assert.equal(updated.platforms.ebay?.platformItemId, '198999888777');
   assert.equal(updated.draft?.price, 44);
 });
+
+test('Web API accepts weight and dimensions on photo upload, link import, and draft PATCH, and ships valid UI', async (t) => {
+  const h = await webHarness(t);
+
+  // Reject invalid partial dimensions on upload
+  const badForm = new FormData();
+  badForm.append('photos', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'pic.jpg');
+  badForm.append('dimLength', '12');
+  badForm.append('dimWidth', '10');
+  const badUpload = await fetch(`${h.baseUrl}/api/listings`, { method: 'POST', body: badForm });
+  assert.equal(badUpload.status, 400);
+
+  // Reject zero weight on upload
+  const zeroWeightForm = new FormData();
+  zeroWeightForm.append('photos', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'pic.jpg');
+  zeroWeightForm.append('weightLbs', '0');
+  zeroWeightForm.append('weightOz', '0');
+  assert.equal((await fetch(`${h.baseUrl}/api/listings`, { method: 'POST', body: zeroWeightForm })).status, 400);
+
+  // Valid upload with weight & dimensions persists and flows into draft
+  const okForm = new FormData();
+  okForm.append('photos', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'pic.jpg');
+  okForm.append('weightLbs', '1');
+  okForm.append('weightOz', '4');
+  okForm.append('dimLength', '12');
+  okForm.append('dimWidth', '10');
+  okForm.append('dimHeight', '4');
+  const createRes = await fetch(`${h.baseUrl}/api/listings`, { method: 'POST', body: okForm });
+  assert.equal(createRes.status, 201);
+  const created = (await createRes.json()) as { listing: WebListing };
+  assert.deepEqual(created.listing.initialWeight, { lbs: 1, oz: 4 });
+  assert.deepEqual(created.listing.initialDimensions, { length: 12, width: 10, height: 4 });
+
+  await h.app.idle();
+  const detail = (await (await fetch(`${h.baseUrl}/api/listings/${created.listing.id}`)).json()) as { listing: WebListing };
+  assert.deepEqual(detail.listing.draft?.weight, { lbs: 1, oz: 4 });
+  assert.deepEqual(detail.listing.draft?.dimensions, { length: 12, width: 10, height: 4 });
+  assert.equal(detail.listing.draft?.shippingTier, 'medium');
+
+  // PATCH draft updates weight (auto-syncing shippingTier) and clears dimensions
+  const patchRes = await fetch(`${h.baseUrl}/api/listings/${created.listing.id}/draft`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ weight: { lbs: 0, oz: 12 }, dimensions: null }),
+  });
+  assert.equal(patchRes.status, 200);
+  const patched = (await patchRes.json()) as { listing: WebListing };
+  assert.deepEqual(patched.listing.draft?.weight, { lbs: 0, oz: 12 });
+  assert.equal(patched.listing.draft?.dimensions, undefined);
+  assert.equal(patched.listing.draft?.shippingTier, 'small');
+
+  // Import JSON with weight & dimensions
+  const importRes = await fetch(`${h.baseUrl}/api/listings/import`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      text: EBAY_LINK,
+      weight: { lbs: 2, oz: 8 },
+      dimensions: { length: 14, width: 10, height: 6 },
+    }),
+  });
+  assert.equal(importRes.status, 201);
+  const imported = (await importRes.json()) as { listing: WebListing };
+  assert.deepEqual(imported.listing.initialWeight, { lbs: 2, oz: 8 });
+  assert.deepEqual(imported.listing.initialDimensions, { length: 14, width: 10, height: 6 });
+
+  // Verify app.js syntax and shipping UI markers
+  const appJs = await (await fetch(`${h.baseUrl}/app.js`)).text();
+  assert.match(appJs, /Package weight & dimensions \(optional\)/);
+  assert.match(appJs, /Auto-picks the cheapest shipping option on each site/);
+  assert.match(appJs, /Weight \(lbs\)/);
+  assert.match(appJs, /Length \(in\)/);
+  execFileSync(process.execPath, ['--check', path.resolve('src/web/public/app.js')]);
+});

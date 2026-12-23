@@ -29,6 +29,7 @@ import type { JobQueue } from './queue.ts';
 import { fetchRemoteImage } from './remote-images.ts';
 import type { DownloadedImage } from './remote-images.ts';
 import { SalesMonitor } from './sales.ts';
+import { parseDimensions, parseWeight, shippingTierFromWeight } from './shipping.ts';
 import type { ListingStore } from './store.ts';
 import { priceForPlatform } from './types.ts';
 import type {
@@ -40,6 +41,8 @@ import type {
   ImportState,
   Listing,
   Logger,
+  PackageDimensions,
+  PackageWeight,
   Platform,
   PlatformState,
   Poster,
@@ -89,6 +92,8 @@ export interface DraftPatch {
   brand?: unknown;
   categoryHint?: unknown;
   shippingTier?: unknown;
+  weight?: unknown;
+  dimensions?: unknown;
   flaws?: unknown;
 }
 
@@ -355,6 +360,7 @@ export class App {
     files: UploadedPhoto[],
     note = '',
     platforms?: readonly Platform[],
+    shipping?: { weight?: PackageWeight; dimensions?: PackageDimensions },
   ): Promise<Listing> {
     if (files.length === 0) throw new Error('At least one photo is required.');
     const chosen = platforms && platforms.length > 0 ? [...new Set(platforms)] : [...this.#platforms];
@@ -373,6 +379,8 @@ export class App {
       draft: null,
       status: 'drafting',
       mode: this.#options.publishMode,
+      ...(shipping?.weight ? { initialWeight: { ...shipping.weight } } : {}),
+      ...(shipping?.dimensions ? { initialDimensions: { ...shipping.dimensions } } : {}),
       platforms: initPlatforms(chosen, now),
       delistedFrom: [],
       saleKeys: [],
@@ -399,7 +407,13 @@ export class App {
   async createListingFromLink(
     text: string,
     extraPhotos: UploadedPhoto[] = [],
-    options?: { targets?: readonly Platform[]; mode?: PublishMode; review?: boolean },
+    options?: {
+      targets?: readonly Platform[];
+      mode?: PublishMode;
+      review?: boolean;
+      weight?: PackageWeight;
+      dimensions?: PackageDimensions;
+    },
   ): Promise<{ listing?: Listing; duplicate?: boolean; error?: string }> {
     const trimmed = text.trim();
     const request = parseLinkMessage(trimmed);
@@ -434,6 +448,8 @@ export class App {
       draft: null,
       status: 'drafting',
       mode,
+      ...(options?.weight ? { initialWeight: { ...options.weight } } : {}),
+      ...(options?.dimensions ? { initialDimensions: { ...options.dimensions } } : {}),
       importFrom,
       platforms: initPlatforms([source, ...targets], now),
       delistedFrom: [],
@@ -802,6 +818,31 @@ export class App {
         if (!tier) errors.push('Shipping tier must be small, medium, or heavy');
         else next.shippingTier = tier;
       }
+      if (patch.weight !== undefined) {
+        if (isEmptyShippingObject(patch.weight, ['lbs', 'oz'])) {
+          delete next.weight;
+        } else {
+          const weight = parseWeight(patch.weight);
+          if (!weight) errors.push('Weight must be greater than 0 (up to 150 lb)');
+          else next.weight = weight;
+        }
+      }
+      if (patch.dimensions !== undefined) {
+        if (isEmptyShippingObject(patch.dimensions, ['length', 'width', 'height'])) {
+          delete next.dimensions;
+        } else {
+          const dimensions = parseDimensions(patch.dimensions);
+          if (!dimensions) errors.push('Dimensions must include length, width, and height above 0 (in inches)');
+          else next.dimensions = dimensions;
+        }
+      }
+      if (
+        patch.weight !== undefined &&
+        next.weight &&
+        (patch.shippingTier === undefined || parseShipping(patch.shippingTier) === current.draft.shippingTier)
+      ) {
+        next.shippingTier = shippingTierFromWeight(next.weight);
+      }
       if (patch.categoryHint !== undefined) {
         const category = String(patch.categoryHint ?? '').trim();
         if (!category) errors.push('Category cannot be empty');
@@ -1100,6 +1141,20 @@ export class App {
       }
 
       if (!store.get(listing.id)) return;
+      const latest = store.get(listing.id);
+      if (latest?.initialWeight) {
+        draft = {
+          ...draft,
+          weight: { ...latest.initialWeight },
+          shippingTier: shippingTierFromWeight(latest.initialWeight),
+        };
+      }
+      if (latest?.initialDimensions) {
+        draft = {
+          ...draft,
+          dimensions: { ...latest.initialDimensions },
+        };
+      }
       const updated = await store.update(listing.id, (current) => {
         if (current.status !== 'drafting') return; // closed meanwhile
         current.draft = draft;
@@ -1293,6 +1348,16 @@ export class App {
     // Edits in the original import note apply to the copy.
     const request = parseLinkMessage(listing.note);
     let draft: Draft = result.draft;
+    if (listing.initialWeight) {
+      draft = {
+        ...draft,
+        weight: { ...listing.initialWeight },
+        shippingTier: shippingTierFromWeight(listing.initialWeight),
+      };
+    }
+    if (listing.initialDimensions) {
+      draft = { ...draft, dimensions: { ...listing.initialDimensions } };
+    }
     const problems: string[] = [];
     let photosReordered = false;
     if (request) {
@@ -1310,10 +1375,12 @@ export class App {
       }
       if (request.edits.freeform) {
         try {
-          const { platformPrices, price: before } = draft;
+          const { platformPrices, price: before, weight: prevWeight, dimensions: prevDimensions } = draft;
           draft = { ...(await this.#deps.drafts.revise(draft, request.edits.freeform)) };
           if (platformPrices && draft.price === before) draft.platformPrices = platformPrices;
           else delete draft.platformPrices;
+          if (prevWeight && !draft.weight) draft.weight = prevWeight;
+          if (prevDimensions && !draft.dimensions) draft.dimensions = prevDimensions;
         } catch (error) {
           problems.push(`I could not apply "${request.edits.freeform}" (${error instanceof Error ? error.message : String(error)})`);
         }
@@ -1612,17 +1679,23 @@ export class App {
     if (editing) {
       const { price, ...edits } = command.edits;
       const changes: PriceChange[] = command.prices ?? (price === undefined ? [] : [{ kind: 'set', price }]);
-      const priced = applyPriceChanges({ ...draft, ...edits }, changes);
+      const nextEdits: Partial<Draft> = { ...edits };
+      if (nextEdits.weight && nextEdits.shippingTier === undefined) {
+        nextEdits.shippingTier = shippingTierFromWeight(nextEdits.weight);
+      }
+      const priced = applyPriceChanges({ ...draft, ...nextEdits }, changes);
       draft = priced.draft;
       problems.push(...priced.errors);
       for (const field of command.clear) delete draft[field];
       if (wantsAiEdit) {
         try {
-          const { platformPrices, price: before } = draft;
+          const { platformPrices, price: before, weight: prevWeight, dimensions: prevDimensions } = draft;
           draft = { ...(await this.#deps.drafts.revise(draft, command.freeform, addedPhotos)) };
           // The AI only knows the shared price. If it changed that, it is the price everywhere.
           if (platformPrices && draft.price === before) draft.platformPrices = platformPrices;
           else delete draft.platformPrices;
+          if (prevWeight && !draft.weight) draft.weight = prevWeight;
+          if (prevDimensions && !draft.dimensions) draft.dimensions = prevDimensions;
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error);
           problems.push(`I could not apply "${command.freeform}" (${reason})`);
@@ -1786,4 +1859,14 @@ function isUpdating(listing: Listing): boolean {
   return listingPlatforms(listing).some(
     (platform) => listing.platforms[platform]?.update?.status === 'queued' || listing.platforms[platform]?.update?.status === 'updating',
   );
+}
+
+function isEmptyShippingObject(value: unknown, keys: readonly string[]): boolean {
+  if (value === null || value === '') return true;
+  if (typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return keys.every((key) => {
+    const field = record[key];
+    return field === undefined || field === null || (typeof field === 'string' && field.trim() === '');
+  });
 }

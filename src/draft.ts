@@ -3,6 +3,7 @@ import type { JsonObject } from './json.ts';
 import { OpencodeShutdownError } from './opencode.ts';
 import type { OpencodeRunner } from './opencode.ts';
 import { DEFAULT_PLATFORMS, formatPlatformList } from './platforms.ts';
+import { parseDimensions, parseWeight } from './shipping.ts';
 import type { Condition, Draft, DraftWriter, Logger, Platform, ShippingTier, SoldComp } from './types.ts';
 
 export const MAX_TITLE = 80;
@@ -85,6 +86,10 @@ export function validateDraft(value: JsonObject): Draft {
   const draft: Draft = { title, description, price, condition, categoryHint, shippingTier };
   const brand = optionalString(value['brand']);
   if (brand) draft.brand = brand;
+  const weight = parseWeight(value['weight']);
+  if (weight) draft.weight = weight;
+  const dimensions = parseDimensions(value['dimensions']);
+  if (dimensions) draft.dimensions = dimensions;
   return draft;
 }
 

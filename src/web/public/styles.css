@@ -598,6 +598,39 @@ textarea {
   gap: 10px;
 }
 
+.grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.shipping-fields-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+.shipping-fields-header {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+}
+
+.shipping-fields-group .field {
+  font-size: 12px;
+  gap: 4px;
+}
+
+.shipping-fields-group .field input {
+  min-height: 40px;
+  padding: 8px 10px;
+}
+
 /* Listing list cards */
 .listing-card {
   display: flex;

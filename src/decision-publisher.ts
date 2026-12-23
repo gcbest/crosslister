@@ -11,6 +11,14 @@ import {
 import type { ChoiceQuestionSpec, DecisionInputPart, DecisionsClient, NoulQuestionSpec } from './gemini-decisions.ts';
 import { listingSku } from './matching.ts';
 import { getPlatform } from './platforms.ts';
+import {
+  dimensionsForCarrierInputs,
+  fitsInStandardShoebox,
+  formatDimensions,
+  formatWeight,
+  pickCheapestShippingOption,
+  weightForCarrierInputs,
+} from './shipping.ts';
 import { priceForPlatform } from './types.ts';
 import type { Draft, Listing, Logger, Platform, PublishMode, PublishResult, ShippingTier } from './types.ts';
 import { listingLink } from './urls.ts';
@@ -78,6 +86,10 @@ export function buildItemDecisionInput(
     categoryHint: listing.draft.categoryHint,
     shippingTier: listing.draft.shippingTier,
     shippingTierMeaning: shippingTierDescription(listing.draft.shippingTier),
+    ...(listing.draft.weight ? { weight: listing.draft.weight, weightFormatted: formatWeight(listing.draft.weight) } : {}),
+    ...(listing.draft.dimensions
+      ? { dimensions: listing.draft.dimensions, dimensionsFormatted: formatDimensions(listing.draft.dimensions) }
+      : {}),
     flaws: listing.draft.flaws ?? null,
   };
 
@@ -283,6 +295,7 @@ export async function publishMercariWithDecisions(
     const shippingMetaLine = snap.find((n) => n.role === 'p' && /\b(up to|lb|oz|buyer pays)\b/i.test(n.name))?.name ?? '';
     const shippingSelected =
       Boolean(shippingBox?.value) && !/add title and category/i.test(shippingBox?.value ?? '');
+    const hasExactShipping = Boolean(draft.weight || draft.dimensions);
 
     const choiceSpecs: ChoiceQuestionSpec[] = [
       {
@@ -307,7 +320,7 @@ export async function publishMercariWithDecisions(
         instructions: `Mercari auto-selected the category "${categoryButton.name}". Does this reasonably match the item and categoryHint "${draft.categoryHint}"?`,
       });
     }
-    if (shippingSelected) {
+    if (shippingSelected && !hasExactShipping) {
       noulSpecs.push({
         id: 'shipping_ok',
         instructions: `Mercari auto-selected shipping "${shippingBox!.value}${shippingMetaLine ? ` (${shippingMetaLine})` : ''}". Is this an appropriate standard prepaid shipping option for shippingTier "${draft.shippingTier}" (${shippingTierDescription(draft.shippingTier)})?`,
@@ -383,13 +396,13 @@ export async function publishMercariWithDecisions(
     await sleep(Math.min(settleMs, 800));
     snap = parseSnapshot(await browse.snapshot(tab));
 
-    // 7. Handle Shipping if not selected or rejected (re-check if category changed).
+    // 7. Handle Shipping if exact measurements are given, or if not selected / rejected (re-check if category changed).
     const latestShippingBox = findNode(snap, 'textbox', /selectshipping/i);
     const latestShippingMetaLine = snap.find((n) => n.role === 'p' && /\b(up to|lb|oz|buyer pays)\b/i.test(n.name))?.name ?? '';
     const latestShippingSelected =
       Boolean(latestShippingBox?.value) && !/add title and category/i.test(latestShippingBox?.value ?? '');
     let shippingRejected = Boolean(batch.nouls['shipping_ok'] && !batch.nouls['shipping_ok'].yes);
-    if (categoryChanged && latestShippingSelected) {
+    if (!hasExactShipping && categoryChanged && latestShippingSelected) {
       const recheck = await options.decisions.batchDecide(itemInput, [], [
         {
           id: 'shipping_ok',
@@ -398,9 +411,19 @@ export async function publishMercariWithDecisions(
       ]);
       shippingRejected = Boolean(recheck.nouls['shipping_ok'] && !recheck.nouls['shipping_ok'].yes);
     }
-    const needsShipping = !latestShippingSelected || shippingRejected;
+    const needsShipping = hasExactShipping || !latestShippingSelected || shippingRejected;
     if (needsShipping && latestShippingBox?.ref) {
-      const ok = await configureMercariShipping(browse, tab, latestShippingBox.ref, options.decisions, itemInput, draft, minConfidence, settleMs);
+      const ok = await configureMercariShipping(
+        browse,
+        tab,
+        latestShippingBox.ref,
+        options.decisions,
+        itemInput,
+        draft,
+        minConfidence,
+        settleMs,
+        options.log,
+      );
       if (!ok) {
         return { outcome: 'fallback', reason: 'Could not configure Mercari shipping label automatically' };
       }
@@ -787,6 +810,7 @@ async function configureMercariShipping(
   draft: Draft,
   minConfidence: number,
   settleMs: number,
+  log?: Logger,
 ): Promise<boolean> {
   await browse.click(tab, { ref: shippingRef });
   await sleep(settleMs);
@@ -812,67 +836,140 @@ async function configureMercariShipping(
   let dialogNodes = findSectionNodes(snap, 'dialog', /.*/);
   let scope = dialogNodes.length > 0 ? dialogNodes : snap;
 
-  // Fill weight inputs if Mercari asks for lbs/oz (typically two numeric textboxes with "0").
-  const weightBoxes = findAllNodes(scope, 'textbox').filter((n) => /^(0|lb|lbs|oz|weight|pound|ounce)/i.test(n.name));
-  if (weightBoxes.length >= 2) {
-    const w = defaultWeightForTier(draft.shippingTier);
-    await browse.fill(tab, {
-      fields: [
-        { ref: weightBoxes[0]!.ref!, value: w.lbs },
-        { ref: weightBoxes[1]!.ref!, value: w.oz },
-      ],
-    });
-    // Select shoebox / buyer pays ("Yes") if shown.
-    const yesRadio = findNode(scope, 'radio', /^yes$/i);
-    if (yesRadio?.ref && !yesRadio.checked) await browse.click(tab, { ref: yesRadio.ref });
-    const nextBtn = findNode(scope, 'button', /^next$/i);
-    if (nextBtn?.ref) {
-      await browse.click(tab, { ref: nextBtn.ref });
-      await sleep(settleMs);
-      snap = parseSnapshot(await browse.snapshot(tab));
-      dialogNodes = findSectionNodes(snap, 'dialog', /.*/);
-      scope = dialogNodes.length > 0 ? dialogNodes : snap;
-    }
-  }
+  let weightFilled = false;
+  let dimsFilled = false;
 
-  const carrierRadios: { node: SnapshotNode; label: string }[] = [];
-  for (let i = 0; i < scope.length; i += 1) {
-    const node = scope[i]!;
-    if (node.role !== 'radio' || !node.ref || node.disabled) continue;
-    if (/^(mercariShipping|shipOnYourOwn|yes|no|new|like new|good|fair|poor)$/i.test(node.name)) continue;
-    let label = node.name;
-    if (!label) {
-      const labelParts: string[] = [];
-      for (let j = i + 1; j < scope.length && labelParts.length < 3; j += 1) {
-        const next = scope[j]!;
-        if (next.role === 'radio' || next.role === 'button') break;
-        if ((next.role === 'p' || next.role === 'heading') && next.name) {
-          labelParts.push(next.name);
+  // Walk up to 3 shipping modal steps (e.g. weight -> dimensions -> carriers).
+  for (let step = 0; step < 3; step += 1) {
+    const weightBoxes = findAllNodes(scope, 'textbox').filter((n) => /^(0|lb|lbs|oz|weight|pound|ounce)/i.test(n.name));
+    const hasWeightPair = weightBoxes.length >= 2 && !weightFilled;
+    if (hasWeightPair) {
+      const w = draft.weight ? weightForCarrierInputs(draft.weight) : defaultWeightForTier(draft.shippingTier);
+      await browse.fill(tab, {
+        fields: [
+          { ref: weightBoxes[0]!.ref!, value: w.lbs },
+          { ref: weightBoxes[1]!.ref!, value: w.oz },
+        ],
+      });
+      weightFilled = true;
+    }
+
+    const weightRefs = new Set(weightBoxes.map((n) => n.ref).filter(Boolean));
+    let yesNoHandled = false;
+
+    if (draft.dimensions && !dimsFilled) {
+      let dimBoxes = findPackageDimensionBoxes(scope, weightRefs);
+      if (!dimBoxes) {
+        const revealBtn = findNode(
+          scope,
+          ['checkbox', 'button', 'link'],
+          /dimension|package size|measure|custom size/i,
+        );
+        if (revealBtn?.ref && !revealBtn.checked) {
+          await browse.click(tab, { ref: revealBtn.ref });
+          await sleep(Math.min(settleMs, 600));
+          snap = parseSnapshot(await browse.snapshot(tab));
+          dialogNodes = findSectionNodes(snap, 'dialog', /.*/);
+          scope = dialogNodes.length > 0 ? dialogNodes : snap;
+          dimBoxes = findPackageDimensionBoxes(scope, weightRefs);
         }
       }
-      label = labelParts.join(' — ') || `Carrier option ${carrierRadios.length + 1}`;
+      if (!dimBoxes) {
+        const yesRadio = findNode(scope, 'radio', /^yes$/i);
+        const noRadio = findNode(scope, 'radio', /^no$/i);
+        if (yesRadio && noRadio) {
+          const contextText = scopeTextAround(scope, yesRadio);
+          if (/shoebox/i.test(contextText)) {
+            const target = fitsInStandardShoebox(draft.dimensions) ? yesRadio : noRadio;
+            if (target.ref && !target.checked) await browse.click(tab, { ref: target.ref });
+            yesNoHandled = true;
+            await sleep(Math.min(settleMs, 600));
+            snap = parseSnapshot(await browse.snapshot(tab));
+            dialogNodes = findSectionNodes(snap, 'dialog', /.*/);
+            scope = dialogNodes.length > 0 ? dialogNodes : snap;
+            dimBoxes = findPackageDimensionBoxes(scope, weightRefs);
+          } else if (/dimension/i.test(contextText)) {
+            if (yesRadio.ref && !yesRadio.checked) await browse.click(tab, { ref: yesRadio.ref });
+            yesNoHandled = true;
+            await sleep(Math.min(settleMs, 600));
+            snap = parseSnapshot(await browse.snapshot(tab));
+            dialogNodes = findSectionNodes(snap, 'dialog', /.*/);
+            scope = dialogNodes.length > 0 ? dialogNodes : snap;
+            dimBoxes = findPackageDimensionBoxes(scope, weightRefs);
+          }
+        }
+      }
+      if (dimBoxes) {
+        const d = dimensionsForCarrierInputs(draft.dimensions);
+        await browse.fill(tab, {
+          fields: [
+            { ref: dimBoxes.length.ref!, value: d.length },
+            { ref: dimBoxes.width.ref!, value: d.width },
+            { ref: dimBoxes.height.ref!, value: d.height },
+          ],
+        });
+        dimsFilled = true;
+      }
     }
-    carrierRadios.push({ node, label });
+
+    if (!yesNoHandled) {
+      const yesRadio = findNode(scope, 'radio', /^yes$/i);
+      const noRadio = findNode(scope, 'radio', /^no$/i);
+      if (yesRadio) {
+        const contextText = scopeTextAround(scope, yesRadio);
+        if (/free\s+shipping/i.test(contextText) && noRadio?.ref) {
+          if (!noRadio.checked) await browse.click(tab, { ref: noRadio.ref });
+        } else if (yesRadio.ref && !yesRadio.checked) {
+          await browse.click(tab, { ref: yesRadio.ref });
+        }
+      }
+    }
+
+    const carriersNow = collectMercariCarrierRadios(scope);
+    if (carriersNow.length > 0) break;
+
+    const nextBtn = findNode(scope, 'button', /^(?:next|continue|calculate)$/i);
+    if (!nextBtn?.ref) break;
+    await browse.click(tab, { ref: nextBtn.ref });
+    await sleep(settleMs);
+    snap = parseSnapshot(await browse.snapshot(tab));
+    dialogNodes = findSectionNodes(snap, 'dialog', /.*/);
+    scope = dialogNodes.length > 0 ? dialogNodes : snap;
   }
 
-  if (carrierRadios.length > 1) {
-    const res = await decisions.batchDecide(itemInput, [
-      {
-        id: 'carrier',
-        instructions: `Pick the best standard carrier option for shippingTier "${draft.shippingTier}" (${shippingTierDescription(draft.shippingTier)}).`,
-        options: carrierRadios.map((c) => c.label),
-      },
-    ]);
-    const pick = res.choices['carrier'];
-    if (pick && pick.selectedIndex !== null && pick.confidence >= minConfidence) {
-      await browse.click(tab, { ref: carrierRadios[pick.selectedIndex]!.node.ref! });
+  const carrierRadios = collectMercariCarrierRadios(scope);
+  if (draft.weight && !weightFilled && carrierRadios.length === 0) return false;
+  if (draft.dimensions && !dimsFilled && carrierRadios.length === 0) return false;
+
+  if (carrierRadios.length > 0) {
+    const cheapest = pickCheapestShippingOption(
+      carrierRadios.map((c) => c.label),
+      draft,
+    );
+    if (cheapest) {
+      log?.(`mercari shipping: picked cheapest eligible option "${cheapest.label}" ($${cheapest.sortPrice.toFixed(2)})`);
+      const target = carrierRadios[cheapest.index]!;
+      if (!target.node.checked) await browse.click(tab, { ref: target.node.ref! });
+      await sleep(Math.min(settleMs, 400));
+    } else if (carrierRadios.length > 1) {
+      const res = await decisions.batchDecide(itemInput, [
+        {
+          id: 'carrier',
+          instructions: `Pick the cheapest eligible standard carrier option for shippingTier "${draft.shippingTier}" (${shippingTierDescription(draft.shippingTier)}).`,
+          options: carrierRadios.map((c) => c.label),
+        },
+      ]);
+      const pick = res.choices['carrier'];
+      if (pick && pick.selectedIndex !== null && pick.confidence >= minConfidence) {
+        await browse.click(tab, { ref: carrierRadios[pick.selectedIndex]!.node.ref! });
+      } else {
+        await browse.click(tab, { ref: carrierRadios[0]!.node.ref! });
+      }
+      await sleep(Math.min(settleMs, 400));
     } else {
       await browse.click(tab, { ref: carrierRadios[0]!.node.ref! });
+      await sleep(Math.min(settleMs, 400));
     }
-    await sleep(Math.min(settleMs, 400));
-  } else if (carrierRadios.length === 1) {
-    await browse.click(tab, { ref: carrierRadios[0]!.node.ref! });
-    await sleep(Math.min(settleMs, 400));
   }
 
   let saveBtn = findNode(scope, 'button', /^save$/i);
@@ -886,6 +983,71 @@ async function configureMercariShipping(
   await browse.click(tab, { ref: saveBtn.ref });
   await sleep(settleMs);
   return true;
+}
+
+function scopeTextAround(scope: readonly SnapshotNode[], target: SnapshotNode): string {
+  const idx = scope.indexOf(target);
+  const start = idx >= 0 ? Math.max(0, idx - 6) : 0;
+  const end = idx >= 0 ? Math.min(scope.length, idx + 3) : scope.length;
+  return scope
+    .slice(start, end)
+    .map((n) => n.name)
+    .filter(Boolean)
+    .join(' ');
+}
+
+function collectMercariCarrierRadios(scope: readonly SnapshotNode[]): { node: SnapshotNode; label: string }[] {
+  const carrierRadios: { node: SnapshotNode; label: string }[] = [];
+  for (let i = 0; i < scope.length; i += 1) {
+    const node = scope[i]!;
+    if (node.role !== 'radio' || !node.ref || node.disabled) continue;
+    if (/^(mercariShipping|shipOnYourOwn|yes|no|new|like new|good|fair|poor)$/i.test(node.name)) continue;
+    let label = node.name;
+    if (!label) {
+      const labelParts: string[] = [];
+      for (let j = i + 1; j < scope.length && labelParts.length < 4; j += 1) {
+        const next = scope[j]!;
+        if (next.role === 'radio' || next.role === 'button') break;
+        if ((next.role === 'p' || next.role === 'heading' || next.role === 'text') && next.name) {
+          labelParts.push(next.name);
+        }
+      }
+      label = labelParts.join(' — ') || `Carrier option ${carrierRadios.length + 1}`;
+    }
+    carrierRadios.push({ node, label });
+  }
+  return carrierRadios;
+}
+
+interface DimensionBoxes {
+  length: SnapshotNode;
+  width: SnapshotNode;
+  height: SnapshotNode;
+}
+
+const ITEM_SPECIFIC_DIM_EXCLUDE =
+  /\b(sleeve|dress|skirt|inseam|blade|chain|cord|cable|strap|heel|shaft|waist|item|product)\b/i;
+
+function findPackageDimensionBoxes(
+  scope: readonly SnapshotNode[],
+  excludeRefs: ReadonlySet<string | undefined> = new Set(),
+): DimensionBoxes | null {
+  const textboxes = findAllNodes(scope, 'textbox').filter(
+    (n) => Boolean(n.ref) && !excludeRefs.has(n.ref) && !ITEM_SPECIFIC_DIM_EXCLUDE.test(n.name),
+  );
+  const length = textboxes.find((n) => /\blength\b|^l$/i.test(n.name));
+  const width = textboxes.find((n) => /\bwidth\b|^w$/i.test(n.name));
+  const height = textboxes.find((n) => /\bheight\b|^h$/i.test(n.name));
+  if (length && width && height) return { length, width, height };
+
+  const scopeText = scope.map((n) => n.name).join(' ');
+  if (/\b(dimension|length|width|height|inches)\b/i.test(scopeText)) {
+    const numeric = textboxes.filter((n) => !n.name || /^(0|\d+|in|inches)$/i.test(n.name.trim()));
+    if (numeric.length === 3) {
+      return { length: numeric[0]!, width: numeric[1]!, height: numeric[2]! };
+    }
+  }
+  return null;
 }
 
 /**
@@ -1135,20 +1297,11 @@ export async function publishEbayWithDecisions(
     await browse.press(tab, { ref: priceBox.ref, key: 'Tab' });
     await sleep(Math.min(settleMs, 600));
 
-    // Step 8: Fill standard package weight if weight boxes are present and empty.
+    // Step 8: Configure package weight, dimensions, and cheapest eligible shipping option.
     snap = parseSnapshot(await browse.snapshot(tab));
-    let lbsBox = findNode(snap, 'textbox', /weight in pounds/i);
-    let ozBox = findNode(snap, 'textbox', /weight in ounces/i);
-    if (!lbsBox) {
-      const weightSnap = parseSnapshot(await browse.snapshot(tab, { find: 'Enter weight in', context: 2, maxItems: 60 }));
-      lbsBox = findNode(weightSnap, 'textbox', /weight in pounds/i);
-      ozBox = findNode(weightSnap, 'textbox', /weight in ounces/i);
-    }
-    if (lbsBox?.ref && !lbsBox.value) {
-      const w = defaultWeightForTier(draft.shippingTier);
-      const weightFields: { ref: string; value: string }[] = [{ ref: lbsBox.ref, value: w.lbs }];
-      if (ozBox?.ref && !ozBox.value) weightFields.push({ ref: ozBox.ref, value: w.oz });
-      await browse.fill(tab, { fields: weightFields }).catch(() => undefined);
+    const shippingOk = await configureEbayShipping(browse, tab, snap, draft, settleMs, options.log);
+    if (!shippingOk.ok) {
+      return { outcome: 'fallback', reason: shippingOk.reason, draftUrl };
     }
 
     // Step 9: Submit ("Save for later" or "List it").
@@ -1470,6 +1623,200 @@ function composeDescription(draft: Draft): string {
     return `${desc}\n\nFlaws: ${flaws}`;
   }
   return desc || (flaws ? `Flaws: ${flaws}` : '');
+}
+
+async function findEbayDimensionBoxes(
+  browse: BrowseClient,
+  tab: number | string,
+  snap: readonly SnapshotNode[],
+): Promise<DimensionBoxes | null> {
+  const shippingSection = findSectionNodes(snap, ['heading', 'group'], /^shipping$/i);
+  const initialScope = shippingSection.length > 0 ? shippingSection : snap;
+  const fromSnap = findPackageDimensionBoxes(initialScope);
+  if (fromSnap) return fromSnap;
+
+  for (const query of ['length', 'dimensions']) {
+    const focused = parseSnapshot(await browse.snapshot(tab, { find: query, context: 6, maxItems: 80 }));
+    const found = findPackageDimensionBoxes(focused);
+    if (found) return found;
+  }
+  return null;
+}
+
+async function configureEbayShipping(
+  browse: BrowseClient,
+  tab: number | string,
+  initialSnap: readonly SnapshotNode[],
+  draft: Draft,
+  settleMs: number,
+  log?: Logger,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  let snap = initialSnap;
+  const hasExactWeight = Boolean(draft.weight);
+  const hasExactDimensions = Boolean(draft.dimensions);
+  const hasExactShipping = hasExactWeight || hasExactDimensions;
+
+  // Weight
+  let lbsBox = findNode(snap, 'textbox', /weight in pounds|\bpounds\b/i);
+  let ozBox = findNode(snap, 'textbox', /weight in ounces|\bounces\b/i);
+  if (!lbsBox) {
+    for (const query of ['Enter weight in', 'Package weight']) {
+      const weightSnap = parseSnapshot(await browse.snapshot(tab, { find: query, context: 4, maxItems: 80 }));
+      lbsBox = findNode(weightSnap, 'textbox', /weight in pounds|\bpounds\b/i);
+      ozBox = ozBox ?? findNode(weightSnap, 'textbox', /weight in ounces|\bounces\b/i);
+      if (lbsBox) break;
+    }
+  }
+  if (hasExactWeight) {
+    if (!lbsBox?.ref) {
+      return { ok: false, reason: 'eBay package weight inputs not found' };
+    }
+    const w = weightForCarrierInputs(draft.weight!);
+    const weightFields: { ref: string; value: string }[] = [{ ref: lbsBox.ref, value: w.lbs }];
+    if (ozBox?.ref) weightFields.push({ ref: ozBox.ref, value: w.oz });
+    await browse.fill(tab, { fields: weightFields });
+    if (ozBox?.ref) await browse.press(tab, { ref: ozBox.ref, key: 'Tab' }).catch(() => undefined);
+    else await browse.press(tab, { ref: lbsBox.ref, key: 'Tab' }).catch(() => undefined);
+    await sleep(Math.min(settleMs, 600));
+    snap = parseSnapshot(await browse.snapshot(tab));
+  } else if (lbsBox?.ref && !lbsBox.value) {
+    const w = defaultWeightForTier(draft.shippingTier);
+    const weightFields: { ref: string; value: string }[] = [{ ref: lbsBox.ref, value: w.lbs }];
+    if (ozBox?.ref && !ozBox.value) weightFields.push({ ref: ozBox.ref, value: w.oz });
+    await browse.fill(tab, { fields: weightFields }).catch(() => undefined);
+  }
+
+  // Dimensions
+  if (hasExactDimensions) {
+    let dimBoxes = await findEbayDimensionBoxes(browse, tab, snap);
+    if (!dimBoxes) {
+      const expandBtn = await findNodeOrSearch(
+        browse,
+        tab,
+        snap,
+        'button',
+        /package\s+(?:details|dimensions|size)|add\s+dimensions|enter\s+dimensions/i,
+        'dimensions',
+      );
+      if (expandBtn?.ref) {
+        await browse.click(tab, { ref: expandBtn.ref });
+        await sleep(settleMs);
+        snap = parseSnapshot(await browse.snapshot(tab));
+        dimBoxes = await findEbayDimensionBoxes(browse, tab, snap);
+      }
+    }
+    if (!dimBoxes) {
+      return { ok: false, reason: 'eBay package dimension inputs not found' };
+    }
+    const d = dimensionsForCarrierInputs(draft.dimensions!);
+    await browse.fill(tab, {
+      fields: [
+        { ref: dimBoxes.length.ref!, value: d.length },
+        { ref: dimBoxes.width.ref!, value: d.width },
+        { ref: dimBoxes.height.ref!, value: d.height },
+      ],
+    });
+    await browse.press(tab, { ref: dimBoxes.height.ref!, key: 'Tab' }).catch(() => undefined);
+    await sleep(settleMs);
+    snap = parseSnapshot(await browse.snapshot(tab));
+  }
+
+  // Cheapest eligible shipping service (when exact weight or dimensions were supplied).
+  if (hasExactShipping) {
+    const servicePattern =
+      /primary\s+(?:shipping\s+)?service|add\s+primary\s+service|select\s+(?:a\s+)?shipping\s+service|change\s+(?:shipping\s+)?service|usps|ups|fedex/i;
+    const isServiceButton = (node: SnapshotNode) =>
+      node.role === 'button' &&
+      Boolean(node.ref) &&
+      !node.disabled &&
+      servicePattern.test(node.name) &&
+      !/help|learn more|info|shipping policy/i.test(node.name);
+
+    const shippingSection = findSectionNodes(snap, ['heading', 'group'], /^shipping$/i);
+    let serviceBtn = (shippingSection.length > 0 ? shippingSection : snap).find(isServiceButton);
+    if (!serviceBtn) {
+      for (const query of ['Primary service', 'shipping service', 'USPS']) {
+        const focused = parseSnapshot(await browse.snapshot(tab, { find: query, context: 6, maxItems: 80 }));
+        serviceBtn = focused.find(isServiceButton);
+        if (serviceBtn) break;
+      }
+    }
+    if (!serviceBtn?.ref) {
+      return { ok: false, reason: 'eBay shipping service selector not found' };
+    }
+
+    await browse.click(tab, { ref: serviceBtn.ref });
+    await sleep(settleMs);
+    let dialogSnap = parseSnapshot(await browse.snapshot(tab));
+    let dialogNodes = findSectionNodes(dialogSnap, ['dialog', 'listbox', 'menu'], /.*/);
+    let scope = dialogNodes.length > 0 ? dialogNodes : dialogSnap;
+
+    const showMoreBtn = findNode(scope, 'button', /show more|see all/i);
+    if (showMoreBtn?.ref) {
+      await browse.click(tab, { ref: showMoreBtn.ref });
+      await sleep(settleMs);
+      dialogSnap = parseSnapshot(await browse.snapshot(tab));
+      dialogNodes = findSectionNodes(dialogSnap, ['dialog', 'listbox', 'menu'], /.*/);
+      scope = dialogNodes.length > 0 ? dialogNodes : dialogSnap;
+    }
+
+    const candidates = collectEbayShippingCandidates(scope);
+    const cheapest = pickCheapestShippingOption(
+      candidates.map((c) => c.label),
+      draft,
+    );
+    if (!cheapest) {
+      await browse.press(tab, { key: 'Escape' }).catch(() => undefined);
+      return { ok: false, reason: 'Could not determine cheapest eligible eBay shipping service from modal' };
+    }
+
+    log?.(`ebay shipping: picked cheapest eligible option "${cheapest.label}" ($${cheapest.sortPrice.toFixed(2)})`);
+    const chosen = candidates[cheapest.index]!;
+    if (!chosen.node.checked) {
+      await browse.click(tab, { ref: chosen.node.ref! });
+      await sleep(Math.min(settleMs, 600));
+    }
+
+    const postPickSnap = parseSnapshot(await browse.snapshot(tab));
+    const postDialogNodes = findSectionNodes(postPickSnap, ['dialog', 'listbox', 'menu'], /.*/);
+    const postScope = postDialogNodes.length > 0 ? postDialogNodes : postPickSnap;
+    const confirmBtn = findNode(postScope, 'button', /^(?:save|done|apply)$/i);
+    if (confirmBtn?.ref) {
+      await browse.click(tab, { ref: confirmBtn.ref });
+      await sleep(Math.min(settleMs, 800));
+    }
+  }
+
+  return { ok: true };
+}
+
+function collectEbayShippingCandidates(scope: readonly SnapshotNode[]): { node: SnapshotNode; label: string }[] {
+  const candidates: { node: SnapshotNode; label: string }[] = [];
+  for (let i = 0; i < scope.length; i += 1) {
+    const node = scope[i]!;
+    if (!node.ref || node.disabled) continue;
+    const isSelectableRole =
+      node.role === 'radio' ||
+      node.role === 'option' ||
+      node.role === 'menuitemradio' ||
+      (node.role === 'button' && !/^(?:close|cancel|save|done|apply|back|help|show more|see all)\b/i.test(node.name));
+    if (!isSelectableRole) continue;
+    const parts: string[] = [];
+    if (node.name) parts.push(node.name);
+    for (let j = i + 1; j < scope.length && parts.length < 5; j += 1) {
+      const next = scope[j]!;
+      if (next.role === 'radio' || next.role === 'option' || next.role === 'menuitemradio' || next.role === 'button') {
+        break;
+      }
+      if ((next.role === 'p' || next.role === 'heading' || next.role === 'text') && next.name) {
+        parts.push(next.name);
+      }
+    }
+    const label = parts.join(' — ').trim();
+    if (!label) continue;
+    candidates.push({ node, label });
+  }
+  return candidates;
 }
 
 function handlePublisherError(
