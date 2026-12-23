@@ -1,5 +1,23 @@
 // Zero-dependency mobile-first Crosslister Web UI
 
+const CAMERA_ASPECT_STORAGE_KEY = 'crosslister.cameraAspect';
+
+function loadCameraAspect() {
+  try {
+    return localStorage.getItem(CAMERA_ASPECT_STORAGE_KEY) === 'square' ? 'square' : 'portrait';
+  } catch {
+    return 'portrait';
+  }
+}
+
+function saveCameraAspect(aspect) {
+  try {
+    localStorage.setItem(CAMERA_ASPECT_STORAGE_KEY, aspect === 'square' ? 'square' : 'portrait');
+  } catch {
+    // ignore storage errors (private mode / quota)
+  }
+}
+
 const state = {
   authenticated: false,
   authRequired: false,
@@ -30,6 +48,7 @@ const state = {
   photoDragging: false,
   pendingListingsAfterDrag: null,
   reorderingListingIds: new Set(),
+  cameraAspect: loadCameraAspect(),
 };
 
 let nextLocalFileId = 0;
@@ -779,6 +798,10 @@ function svgIcon(kind, className = '') {
         add('circle', { cx, cy, r: '1.5', fill: 'currentColor', stroke: 'none' });
       }
     }
+  } else if (kind === 'aspect-portrait') {
+    add('rect', { x: '6', y: '3', width: '12', height: '18', rx: '2', ry: '2' });
+  } else if (kind === 'aspect-square') {
+    add('rect', { x: '4', y: '4', width: '16', height: '16', rx: '2', ry: '2' });
   }
   return svg;
 }
@@ -789,6 +812,28 @@ function maxPhotosLimit() {
 
 function canUseLiveCamera() {
   return Boolean(navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function');
+}
+
+function computeCameraCrop(videoWidth, videoHeight, aspect) {
+  if (aspect === 'square') {
+    const side = Math.min(videoWidth, videoHeight);
+    return {
+      sx: Math.floor((videoWidth - side) / 2),
+      sy: Math.floor((videoHeight - side) / 2),
+      sw: side,
+      sh: side,
+      width: side,
+      height: side,
+    };
+  }
+  return {
+    sx: 0,
+    sy: 0,
+    sw: videoWidth,
+    sh: videoHeight,
+    width: videoWidth,
+    height: videoHeight,
+  };
 }
 
 function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), onDone }) {
@@ -812,6 +857,7 @@ function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), 
     pendingCapture: null,
     closed: false,
     shotCounter: 0,
+    aspect: state.cameraAspect === 'square' ? 'square' : 'portrait',
     shots: [], // { file, previewUrl }
   };
   let fallbackCamLabel = null;
@@ -854,9 +900,43 @@ function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), 
     el('div', { className: 'camera-topbar-group' }, [torchBtn, flipBtn]),
   ]);
 
-  const stage = el('div', { className: 'camera-stage' }, [video, flashEl, statusEl, topbar, shotPreviewEl]);
+  const frame = el('div', { className: 'camera-frame' }, [video, flashEl]);
+  const stage = el('div', { className: 'camera-stage' }, [frame, statusEl, topbar, shotPreviewEl]);
 
   const tray = el('div', { className: 'camera-tray' });
+
+  const portraitAspectBtn = el(
+    'button',
+    {
+      type: 'button',
+      role: 'radio',
+      className: 'camera-aspect-btn',
+      'aria-checked': 'true',
+      title: 'Rectangular portrait',
+      onClick: () => setAspect('portrait'),
+    },
+    [svgIcon('aspect-portrait', 'camera-aspect-icon'), el('span', { text: 'Portrait' })],
+  );
+
+  const squareAspectBtn = el(
+    'button',
+    {
+      type: 'button',
+      role: 'radio',
+      className: 'camera-aspect-btn',
+      'aria-checked': 'false',
+      title: 'Square (1:1)',
+      onClick: () => setAspect('square'),
+    },
+    [svgIcon('aspect-square', 'camera-aspect-icon'), el('span', { text: 'Square' })],
+  );
+
+  const aspectBar = el('div', { className: 'camera-aspect-bar hidden' }, [
+    el('div', { className: 'camera-aspect-toggle', role: 'radiogroup', 'aria-label': 'Photo shape' }, [
+      portraitAspectBtn,
+      squareAspectBtn,
+    ]),
+  ]);
 
   const cancelBtn = el('button', {
     type: 'button',
@@ -887,7 +967,7 @@ function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), 
     el('div', { className: 'camera-controls-right' }, [doneBtn]),
   ]);
 
-  const bottom = el('div', { className: 'camera-bottom' }, [tray, controls]);
+  const bottom = el('div', { className: 'camera-bottom' }, [tray, aspectBar, controls]);
 
   cameraOverlay.replaceChildren(stage, bottom);
   cameraOverlay.classList.remove('hidden');
@@ -950,10 +1030,26 @@ function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), 
     shotPreviewEl.classList.remove('hidden');
   }
 
+  function setAspect(nextAspect) {
+    const normalized = nextAspect === 'square' ? 'square' : 'portrait';
+    session.aspect = normalized;
+    state.cameraAspect = normalized;
+    saveCameraAspect(normalized);
+    refreshUi();
+  }
+
   function refreshUi() {
     const totalNow = existingCount + session.shots.length;
     const count = session.shots.length;
+    const isSquare = session.aspect === 'square';
     counterEl.textContent = count > 0 ? `${count} taken · ${totalNow}/${maxPhotos}` : `${totalNow}/${maxPhotos} photos`;
+
+    stage.classList.toggle('square', isSquare);
+    aspectBar.classList.toggle('hidden', !session.liveActive);
+    portraitAspectBtn.classList.toggle('active', !isSquare);
+    portraitAspectBtn.setAttribute('aria-checked', String(!isSquare));
+    squareAspectBtn.classList.toggle('active', isSquare);
+    squareAspectBtn.setAttribute('aria-checked', String(isSquare));
 
     doneBtn.disabled = count === 0;
     doneBtn.textContent = count > 0 ? `Done (${count})` : 'Done';
@@ -1205,11 +1301,12 @@ function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), 
       // ignore
     }
 
+    const crop = computeCameraCrop(width, height, session.aspect);
     const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
+    canvas.width = crop.width;
+    canvas.height = crop.height;
     const ctx = canvas.getContext('2d');
-    ctx.drawImage(video, 0, 0, width, height);
+    ctx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, crop.width, crop.height);
 
     const captureWork = new Promise((resolve) => {
       canvas.toBlob(

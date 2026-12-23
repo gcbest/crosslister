@@ -1520,7 +1520,8 @@ body.camera-open {
 
 .camera-stage {
   position: relative;
-  flex: 1;
+  flex: 1 1 0%;
+  width: 100%;
   min-height: 0;
   background: #000000;
   overflow: hidden;
@@ -1529,10 +1530,61 @@ body.camera-open {
   justify-content: center;
 }
 
+.camera-frame {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #000000;
+}
+
+.camera-stage.square .camera-frame {
+  width: min(100%, 100vw);
+  aspect-ratio: 1 / 1;
+  height: auto;
+  max-width: 100%;
+  max-height: 100%;
+}
+
+@supports (width: 100cqmin) {
+  .camera-stage {
+    container-type: size;
+  }
+
+  .camera-frame {
+    width: 100cqw;
+    height: 100cqh;
+    transition: width 0.16s ease, height 0.16s ease;
+  }
+
+  .camera-stage.square .camera-frame {
+    width: 100cqmin;
+    height: 100cqmin;
+    aspect-ratio: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .camera-frame {
+    transition: none;
+  }
+}
+
+.camera-stage.square .camera-frame::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  pointer-events: none;
+  z-index: 3;
+}
+
 .camera-video {
   width: 100%;
   height: 100%;
   object-fit: cover;
+  object-position: center;
   display: block;
   background: #000000;
 }
@@ -1762,6 +1814,56 @@ body.camera-open {
   justify-content: center;
   cursor: pointer;
   padding: 0;
+}
+
+.camera-aspect-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 16px 2px;
+}
+
+.camera-aspect-toggle {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.camera-aspect-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.85);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, color 0.12s ease, transform 0.08s ease;
+}
+
+.camera-aspect-btn:active {
+  transform: scale(0.97);
+}
+
+.camera-aspect-btn.active {
+  background: #ffffff;
+  color: #0f172a;
+}
+
+.camera-aspect-icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
 }
 
 .camera-controls {

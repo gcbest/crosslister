@@ -5,6 +5,7 @@ import { request as httpsRequest } from 'node:https';
 import path from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { App } from '../src/app.ts';
 import type { AppOptions } from '../src/app.ts';
 import { JobQueue } from '../src/queue.ts';
@@ -656,14 +657,84 @@ test('Web UI ships multi-shot camera overlay and accepts multi-photo camera uplo
 
   const css = await (await fetch(`${h.baseUrl}/styles.css`)).text();
   assert.match(css, /\.camera-overlay/);
+  assert.match(css, /\.camera-frame/);
+  assert.match(css, /\.camera-stage\.square \.camera-frame/);
+  assert.match(css, /\.camera-aspect-toggle/);
+  assert.match(css, /\.camera-aspect-btn\.active/);
   assert.match(css, /\.camera-shutter/);
   assert.match(css, /\.camera-tray/);
 
   const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
   assert.match(js, /function openMultiShotCamera/);
+  assert.match(js, /function computeCameraCrop/);
+  assert.match(js, /camera-aspect-toggle/);
+  assert.match(js, /aspect-portrait/);
+  assert.match(js, /aspect-square/);
+  assert.match(js, /crosslister\.cameraAspect/);
+  assert.match(js, /ctx\.drawImage\(video, crop\.sx, crop\.sy, crop\.sw, crop\.sh, 0, 0, crop\.width, crop\.height\)/);
   assert.match(js, /navigator\.mediaDevices\.getUserMedia/);
   assert.match(js, /Take Photos/);
   assert.match(js, /Snap multiple in a row/);
+
+  const cropFnMatch = /function computeCameraCrop\([^)]*\)\s*\{[\s\S]*?\n\}/.exec(js);
+  assert.ok(cropFnMatch, 'computeCameraCrop should be defined in app.js');
+  const rawComputeCameraCrop = runInNewContext(`(${cropFnMatch[0]})`) as (
+    videoWidth: number,
+    videoHeight: number,
+    aspect: string,
+  ) => { sx: number; sy: number; sw: number; sh: number; width: number; height: number };
+  const computeCameraCrop = (videoWidth: number, videoHeight: number, aspect: string) => ({
+    ...rawComputeCameraCrop(videoWidth, videoHeight, aspect),
+  });
+
+  assert.deepEqual(computeCameraCrop(1080, 1920, 'portrait'), {
+    sx: 0,
+    sy: 0,
+    sw: 1080,
+    sh: 1920,
+    width: 1080,
+    height: 1920,
+  });
+  assert.deepEqual(computeCameraCrop(1080, 1920, 'square'), {
+    sx: 0,
+    sy: 420,
+    sw: 1080,
+    sh: 1080,
+    width: 1080,
+    height: 1080,
+  });
+  assert.deepEqual(computeCameraCrop(1080, 1440, 'square'), {
+    sx: 0,
+    sy: 180,
+    sw: 1080,
+    sh: 1080,
+    width: 1080,
+    height: 1080,
+  });
+  assert.deepEqual(computeCameraCrop(1920, 1080, 'square'), {
+    sx: 420,
+    sy: 0,
+    sw: 1080,
+    sh: 1080,
+    width: 1080,
+    height: 1080,
+  });
+  assert.deepEqual(computeCameraCrop(1081, 1920, 'square'), {
+    sx: 0,
+    sy: 419,
+    sw: 1081,
+    sh: 1081,
+    width: 1081,
+    height: 1081,
+  });
+  assert.deepEqual(computeCameraCrop(1080, 1080, 'square'), {
+    sx: 0,
+    sy: 0,
+    sw: 1080,
+    sh: 1080,
+    width: 1080,
+    height: 1080,
+  });
 
   // Batch upload of multiple camera-captured JPEGs on create + append
   const createForm = new FormData();
