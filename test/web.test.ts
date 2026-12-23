@@ -1309,3 +1309,50 @@ test('PUT /api/listings/:id/photos/order reorders photos, broadcasts SSE, enforc
 
   controller.abort();
 });
+
+test('WebServer exposes matching uiVersion in HTML, cache-busted asset URLs, /api/state, and SSE state events', async (t) => {
+  const h = await webHarness(t);
+
+  const html = await (await fetch(`${h.baseUrl}/`)).text();
+  const metaMatch = /<meta name="ui-version" content="([0-9a-f]{12})">/.exec(html);
+  assert.ok(metaMatch, 'index.html should include ui-version meta tag');
+  const htmlVersion = metaMatch[1]!;
+
+  assert.match(html, new RegExp(`href="/styles\\.css\\?v=${htmlVersion}"`));
+  assert.match(html, new RegExp(`src="/app\\.js\\?v=${htmlVersion}"`));
+  assert.match(html, /id="update-banner"/);
+  assert.match(html, /id="btn-refresh-app"/);
+
+  const stateRes = await fetch(`${h.baseUrl}/api/state`);
+  assert.equal(stateRes.status, 200);
+  const snapshot = (await stateRes.json()) as { uiVersion?: string };
+  assert.equal(snapshot.uiVersion, htmlVersion);
+
+  const controller = new AbortController();
+  const sseRes = await fetch(`${h.baseUrl}/api/events`, { signal: controller.signal });
+  assert.equal(sseRes.status, 200);
+  const reader = sseRes.body!.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  try {
+    while (!buf.includes('\n\n')) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    controller.abort();
+    reader.releaseLock();
+  }
+  const eventMatch = /event: state\ndata: (.+)\n\n/.exec(buf);
+  assert.ok(eventMatch, 'SSE should emit initial state event');
+  const sseSnapshot = JSON.parse(eventMatch[1]!) as { uiVersion?: string };
+  assert.equal(sseSnapshot.uiVersion, htmlVersion);
+
+  const js = await (await fetch(`${h.baseUrl}/app.js?v=${htmlVersion}`)).text();
+  assert.match(js, /function checkUiVersion/);
+  assert.match(js, /window\.location\.reload\(\)/);
+
+  const css = await (await fetch(`${h.baseUrl}/styles.css?v=${htmlVersion}`)).text();
+  assert.match(css, /\.update-banner/);
+});

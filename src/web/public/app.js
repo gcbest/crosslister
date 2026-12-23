@@ -18,7 +18,15 @@ function saveCameraAspect(aspect) {
   }
 }
 
+function loadClientUiVersion() {
+  const meta = document.querySelector('meta[name="ui-version"]');
+  const content = meta?.getAttribute('content')?.trim();
+  return content || null;
+}
+
 const state = {
+  clientUiVersion: loadClientUiVersion(),
+  updateAvailable: false,
   authenticated: false,
   authRequired: false,
   config: null,
@@ -66,6 +74,8 @@ const btnCheckSales = document.getElementById('btn-check-sales');
 const btnNew = document.getElementById('btn-new');
 const btnLogout = document.getElementById('btn-logout');
 const navHome = document.getElementById('nav-home');
+const updateBanner = document.getElementById('update-banner');
+const btnRefreshApp = document.getElementById('btn-refresh-app');
 const modalBackdrop = document.getElementById('modal-backdrop');
 const modalTitle = document.getElementById('modal-title');
 const modalBody = document.getElementById('modal-body');
@@ -664,7 +674,20 @@ function closeSse() {
   }
 }
 
+function checkUiVersion(serverVersion) {
+  if (typeof serverVersion !== 'string' || !serverVersion) return;
+  if (!state.clientUiVersion) {
+    state.clientUiVersion = serverVersion;
+    return;
+  }
+  if (serverVersion !== state.clientUiVersion && !state.updateAvailable) {
+    state.updateAvailable = true;
+    updateBanner?.classList.remove('hidden');
+  }
+}
+
 function applySnapshot(snapshot) {
+  checkUiVersion(snapshot.uiVersion);
   state.config = snapshot.config;
   state.queueSize = snapshot.queueSize || 0;
   state.activity = snapshot.activity || [];
@@ -4071,6 +4094,13 @@ function openMarkLiveModal(listingId, platform) {
 
 navHome.addEventListener('click', () => navigate('#/'));
 btnNew.addEventListener('click', () => navigate('#/new'));
+
+btnRefreshApp?.addEventListener('click', () => {
+  if (state.draftDirty && !window.confirm('You have unsaved draft changes. Refresh anyway?')) return;
+  btnRefreshApp.disabled = true;
+  btnRefreshApp.textContent = 'Refreshing…';
+  window.location.reload();
+});
 
 btnCheckSales.addEventListener('click', async () => {
   btnCheckSales.disabled = true;

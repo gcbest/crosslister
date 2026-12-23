@@ -127,6 +127,28 @@ textarea {
   gap: 6px;
 }
 
+.update-banner {
+  background: var(--accent-soft);
+  border-top: 1px solid var(--border);
+}
+
+.update-banner-inner {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 8px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.update-banner-inner .btn {
+  flex-shrink: 0;
+}
+
 .sse-dot {
   width: 9px;
   height: 9px;

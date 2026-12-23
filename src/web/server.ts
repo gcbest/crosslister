@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
@@ -77,6 +78,7 @@ export interface WebListing {
 }
 
 export interface WebStateSnapshot {
+  uiVersion: string;
   config: {
     platforms: Platform[];
     allPlatforms: { id: Platform; name: string; maxPhotos: number; appName: string; draftLabel: string; androidPackage: string }[];
@@ -192,6 +194,7 @@ export class WebServer {
   readonly #httpsServer: HttpsServer | null;
   readonly #sseClients = new Set<ServerResponse>();
   readonly #unsubscribers: (() => void)[] = [];
+  readonly #uiVersion: string;
   readonly #assets: {
     html: string;
     css: string;
@@ -212,12 +215,17 @@ export class WebServer {
         password: options.password,
         secretFile: path.join(options.dataDir, '.web-session-secret'),
       });
-    this.#assets = {
+    const rawAssets = {
       html: readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf8'),
       css: readFileSync(path.join(PUBLIC_DIR, 'styles.css'), 'utf8'),
       js: readFileSync(path.join(PUBLIC_DIR, 'app.js'), 'utf8'),
       manifest: readFileSync(path.join(PUBLIC_DIR, 'manifest.webmanifest'), 'utf8'),
       icon: readFileSync(path.join(PROJECT_ROOT, 'assets', 'icon.svg'), 'utf8'),
+    };
+    this.#uiVersion = computeUiVersion(rawAssets);
+    this.#assets = {
+      ...rawAssets,
+      html: injectUiVersionIntoHtml(rawAssets.html, this.#uiVersion),
     };
     const onRequest = (req: IncomingMessage, res: ServerResponse) => {
       void this.#handleRequest(req, res).catch((error: unknown) => {
@@ -348,6 +356,7 @@ export class WebServer {
   #snapshot(): WebStateSnapshot {
     const app = this.#options.app;
     return {
+      uiVersion: this.#uiVersion,
       config: {
         platforms: [...app.platforms],
         allPlatforms: ALL_PLATFORMS.map((id) => {
@@ -735,6 +744,24 @@ function parseRequestedBool(raw: unknown): boolean | undefined {
   if (raw === 'true' || raw === '1') return true;
   if (raw === 'false' || raw === '0') return false;
   throw new HttpError(400, 'Invalid boolean value.');
+}
+
+function computeUiVersion(assets: { html: string; css: string; js: string; manifest: string; icon: string }): string {
+  const hash = createHash('sha256');
+  hash.update('html\0').update(assets.html).update('\0');
+  hash.update('css\0').update(assets.css).update('\0');
+  hash.update('js\0').update(assets.js).update('\0');
+  hash.update('manifest\0').update(assets.manifest).update('\0');
+  hash.update('icon\0').update(assets.icon);
+  return hash.digest('hex').slice(0, 12);
+}
+
+function injectUiVersionIntoHtml(html: string, version: string): string {
+  const metaTag = `<meta name="ui-version" content="${version}">`;
+  let out = html.includes('</head>') ? html.replace('</head>', `  ${metaTag}\n</head>`) : `${metaTag}\n${html}`;
+  out = out.replace('href="/styles.css"', `href="/styles.css?v=${version}"`);
+  out = out.replace('src="/app.js"', `src="/app.js?v=${version}"`);
+  return out;
 }
 
 function safeDecode(segment: string): string {
