@@ -9,6 +9,7 @@ const STAGE_LABELS: Record<string, string> = {
   review: 'Review',
   publishing: 'Publishing',
   'draft completed': 'Draft Completed',
+  'drafts completed': 'Drafts Completed',
   listed: 'Listed',
   sold: 'Sold',
   delisted: 'Delisted',

@@ -59,11 +59,12 @@ test('listingStage reports draft completed until a platform goes live', () => {
     platforms: { ebay: platform('published'), mercari: platform('published') },
   });
 
-  assert.equal(listingStage(allDraft), 'draft completed');
+  assert.equal(listingStage(allDraft), 'drafts completed');
   assert.equal(listingStage(partialDraft), 'draft completed');
   assert.equal(listingStage(mixedLive), 'listed');
   assert.equal(listingStage(allLive), 'listed');
-  assert.match(statusMessage([allDraft], 0), /- draft completed\n/);
+  assert.match(statusMessage([allDraft], 0), /- drafts completed\n/);
+  assert.match(statusMessage([partialDraft], 0), /- draft completed\n/);
   assert.match(statusMessage([mixedLive], 0), /- listed\n/);
 });
 

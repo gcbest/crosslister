@@ -549,7 +549,7 @@ test('multi-site selection works for photo upload, link import, and publishing t
   assert.equal(h.store.get(created.id)!.platforms.etsy?.status, 'draft');
   assert.equal(h.store.get(created.id)!.platforms.mercari, undefined);
   const afterDraft = ((await (await fetch(`${h.baseUrl}/api/listings/${created.id}`)).json()) as { listing: WebListing }).listing;
-  assert.equal(afterDraft.stage, 'draft completed');
+  assert.equal(afterDraft.stage, 'drafts completed');
 
   // 3. Publish Live across previously-untracked Mercari + promote eBay draft in one request
   h.browser.calls = [];
@@ -569,6 +569,7 @@ test('multi-site selection works for photo upload, link import, and publishing t
 
   const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
   assert.match(js, /'draft completed': 'Draft Completed'/);
+  assert.match(js, /'drafts completed': 'Drafts Completed'/);
 
   // 4. Structured link import targets + mode + review work alongside inline edits
   h.browser.calls = [];
