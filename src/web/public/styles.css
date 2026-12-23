@@ -133,7 +133,7 @@ textarea {
   white-space: nowrap;
 }
 
-@media (max-width: 500px) {
+@media (max-width: 360px) {
   .topbar-inner {
     padding: 10px 10px;
     gap: 6px;
@@ -151,22 +151,6 @@ textarea {
     padding: 6px 8px;
     font-size: 12.5px;
   }
-}
-
-.sync-explainer {
-  margin: -4px 0 0;
-  padding: 7px 11px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  background: var(--surface-alt);
-  color: var(--muted);
-  font-size: 12.5px;
-  line-height: 1.4;
-}
-
-.sync-explainer strong {
-  color: var(--text);
-  font-weight: 600;
 }
 
 .update-banner {

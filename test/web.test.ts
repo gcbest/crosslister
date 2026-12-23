@@ -1496,14 +1496,17 @@ test('POST /api/sync promotes drafts, syncs prices, exposes statusSyncIntervalMi
       : { status: 'ok', items: [] };
 
   const html = await (await fetch(`${h.baseUrl}/`)).text();
-  assert.match(html, /id="btn-sync-status"[^>]*>Refresh Status<\/button>/);
-  assert.match(html, /id="btn-sync-status"[^>]*read-only/i);
+  assert.match(html, /id="btn-marketplace-checks"[^>]*>Checks ▾<\/button>/);
+  assert.doesNotMatch(html, /id="btn-sync-status"/);
+  assert.doesNotMatch(html, /id="btn-check-sales"/);
   const appJs = await (await fetch(`${h.baseUrl}/app.js`)).text();
   assert.match(appJs, /\/api\/sync/);
+  assert.match(appJs, /function openMarketplaceChecksModal/);
+  assert.match(appJs, /Refresh Status & Prices/);
+  assert.match(appJs, /Check Sales/);
   assert.match(appJs, /Push Edits/);
   assert.match(appJs, /Push Edits to Sites/);
   assert.match(appJs, /Refresh Status from Sites/);
-  assert.match(appJs, /sync-explainer/);
 
   const stateRes = (await (await fetch(`${h.baseUrl}/api/state`)).json()) as {
     config: { statusSyncIntervalMinutes: number };

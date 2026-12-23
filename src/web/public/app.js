@@ -70,8 +70,7 @@ const loginSubmit = document.getElementById('login-submit');
 const appView = document.getElementById('app-view');
 const mainContent = document.getElementById('main-content');
 const sseDot = document.getElementById('sse-dot');
-const btnSyncStatus = document.getElementById('btn-sync-status');
-const btnCheckSales = document.getElementById('btn-check-sales');
+const btnMarketplaceChecks = document.getElementById('btn-marketplace-checks');
 const btnNew = document.getElementById('btn-new');
 const btnLogout = document.getElementById('btn-logout');
 const navHome = document.getElementById('nav-home');
@@ -1604,17 +1603,7 @@ function renderHomeView() {
     }),
   ]);
 
-  const nodes = [summary];
-  if (openListings.length > 0) {
-    nodes.push(
-      el('p', { className: 'sync-explainer' }, [
-        'Published a draft or changed a price in a marketplace app? ',
-        el('strong', { text: 'Refresh Status' }),
-        ' pulls updates from sites (read-only).',
-      ]),
-    );
-  }
-  nodes.push(tabs);
+  const nodes = [summary, tabs];
   let searchInput = null;
 
   {
@@ -4113,7 +4102,7 @@ function openMarkLiveModal(listingId, platform) {
     [
       el('p', {
         className: 'muted',
-        text: `Already published this ${platformName(platform)} draft yourself? Mark it live now, or tap "Refresh Status" in the top bar to pull newly live listings & price changes automatically.`,
+        text: `Already published this ${platformName(platform)} draft yourself? Mark it live now, or tap "Checks" → "Refresh Status & Prices" to pull newly live listings & price changes automatically.`,
       }),
       el('label', { className: 'field' }, [el('span', { text: 'Listing URL (optional)' }), urlInput]),
       el('button', { type: 'submit', className: 'btn btn-ok btn-block', text: `Mark ${platformName(platform)} as Live` }),
@@ -4146,19 +4135,66 @@ async function triggerStatusRefresh(buttonEl = null) {
   }
 }
 
-btnSyncStatus?.addEventListener('click', () => void triggerStatusRefresh(btnSyncStatus));
-
-btnCheckSales.addEventListener('click', async () => {
-  btnCheckSales.disabled = true;
+async function triggerCheckSales(buttonEl = null) {
+  if (buttonEl) buttonEl.disabled = true;
   try {
     await api('/api/sales/check', { method: 'POST' });
-    showToast('Sale check started.', 'ok');
+    showToast('Checking marketplaces for recent sales…', 'ok');
   } catch (error) {
     showToast(error.message, 'error');
   } finally {
-    btnCheckSales.disabled = false;
+    if (buttonEl) buttonEl.disabled = false;
   }
-});
+}
+
+function marketplaceChecksScheduleText() {
+  const cfg = state.config;
+  if (!cfg) return '';
+  const times = Array.isArray(cfg.saleCheckTimes) ? cfg.saleCheckTimes : [];
+  const syncMin = Number(cfg.statusSyncIntervalMinutes || 0);
+  const saleMin = Number(cfg.saleCheckIntervalMinutes || 0);
+  if (times.length > 0) {
+    return `Automatic checks run daily at ${times.join(', ')}${syncMin === 0 ? ' (status refresh off)' : ''}.`;
+  }
+  const parts = [];
+  if (syncMin > 0) parts.push(`status refresh every ${syncMin} min`);
+  if (saleMin > 0) parts.push(`sale checks every ${saleMin} min`);
+  if (parts.length > 0) return `Automatic schedule: ${parts.join(', ')}.`;
+  return 'Automatic checks are off; run manually here.';
+}
+
+function openMarketplaceChecksModal() {
+  const scheduleText = marketplaceChecksScheduleText();
+  const body = el('div', { className: 'stack' }, [
+    el('p', {
+      className: 'muted',
+      style: 'margin:0',
+      text: 'Read-only checks across all sites that pull updates into Crosslister. To send your Crosslister edits out to sites, open a listing and use "Push Edits".',
+    }),
+    el('div', { className: 'stack-sm' }, [
+      makeActionButton({
+        title: 'Refresh Status & Prices',
+        description: 'Pull drafts you published live or prices you changed in marketplace apps into Crosslister (read-only)',
+        onClick: () => {
+          closeModal();
+          void triggerStatusRefresh();
+        },
+      }),
+      makeActionButton({
+        title: 'Check Sales',
+        description: 'Check marketplaces for recent sales and auto-delist sold items on other sites',
+        onClick: () => {
+          closeModal();
+          void triggerCheckSales();
+        },
+      }),
+    ]),
+    scheduleText ? el('p', { className: 'muted', style: 'margin:0;font-size:12.5px', text: scheduleText }) : null,
+  ]);
+  openModal('Marketplace Checks', body);
+}
+
+btnMarketplaceChecks?.addEventListener('click', () => openMarketplaceChecksModal());
 
 btnLogout.addEventListener('click', async () => {
   try {
