@@ -3591,18 +3591,17 @@ function renderDraftEditorCard(listing) {
     onInput: markDirty,
   });
 
-  const flawsInput = el('input', {
-    type: 'text',
-    value: draft.flaws || '',
-    placeholder: 'None',
-    onInput: markDirty,
-  });
-
+  const descText = (draft.description || '').trim();
+  const flawsText = (draft.flaws || '').trim();
   const descInput = el('textarea', {
     placeholder: 'Optional (skipped when saving drafts)',
     onInput: markDirty,
   });
-  descInput.value = draft.description || '';
+  if (descText && flawsText && !descText.toLowerCase().includes(flawsText.toLowerCase())) {
+    descInput.value = `${descText}\n\n${flawsText}`;
+  } else {
+    descInput.value = descText || flawsText;
+  }
 
   const sitePriceInputs = new Map();
   const sitePriceGrid = el('div', { className: 'grid-2' });
@@ -3648,7 +3647,7 @@ function renderDraftEditorCard(listing) {
       shippingTier: shippingSelect.value,
       brand: brandInput.value,
       categoryHint: categoryInput.value,
-      flaws: flawsInput.value,
+      flaws: '',
       description: descInput.value,
     };
     try {
@@ -3694,7 +3693,6 @@ function renderDraftEditorCard(listing) {
         el('label', { className: 'field' }, [el('span', { text: 'Shipping tier' }), shippingSelect]),
       ]),
       el('label', { className: 'field' }, [el('span', { text: 'Category' }), categoryInput]),
-      el('label', { className: 'field' }, [el('span', { text: 'Flaws' }), flawsInput]),
       el('label', { className: 'field' }, [el('span', { text: 'Description' }), descInput]),
       el('div', { className: 'row' }, [
         el('button', { type: 'submit', className: 'btn btn-primary', style: 'flex:1', text: 'Save Changes' }),
