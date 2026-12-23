@@ -1292,13 +1292,17 @@ test('PUT /api/listings/:id/photos/order reorders photos, broadcasts SSE, enforc
   });
   assert.equal(unauth.status, 401);
 
-  // Web UI assets include drag-and-drop reorder code and styles
+  // Web UI assets include drag-and-drop reorder code, toggle control, and styles
   const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
   assert.match(js, /function attachPhotoGridReorder/);
+  assert.match(js, /function renderPhotoReorderBar/);
+  assert.match(js, /photoReorderEnabled:\s*false/);
   assert.match(js, /async function reorderListingPhotos/);
   assert.match(js, /\/photos\/order/);
 
   const css = await (await fetch(`${h.baseUrl}/styles.css`)).text();
+  assert.match(css, /\.photo-reorder-bar/);
+  assert.match(css, /\.photo-reorder-toggle/);
   assert.match(css, /\.photo-drag-handle/);
   assert.match(css, /\.photo-drag-ghost/);
   assert.match(css, /\.is-dragging-placeholder/);

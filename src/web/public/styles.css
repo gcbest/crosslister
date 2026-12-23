@@ -805,10 +805,29 @@ textarea {
   gap: 10px;
 }
 
+.photo-reorder-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .photo-reorder-hint {
   margin: 0;
   font-size: 12px;
   color: var(--muted);
+  flex: 1;
+  min-width: 0;
+}
+
+.photo-reorder-toggle {
+  flex-shrink: 0;
+}
+
+.photo-reorder-toggle-icon {
+  width: 14px;
+  height: 14px;
+  pointer-events: none;
 }
 
 .photo-tile {

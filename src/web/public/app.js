@@ -46,6 +46,7 @@ const state = {
   eventSource: null,
   busy: false,
   photoDragging: false,
+  photoReorderEnabled: false,
   pendingListingsAfterDrag: null,
   reorderingListingIds: new Set(),
   cameraAspect: loadCameraAspect(),
@@ -1783,6 +1784,36 @@ function createPhotoDragHandle({ label, disabled = false }) {
   );
 }
 
+function renderPhotoReorderBar({ active, showCoverBadge = true, saving = false, onToggle }) {
+  let hintText;
+  if (saving) {
+    hintText = 'Saving photo order…';
+  } else if (active) {
+    hintText = showCoverBadge ? 'Drag photos to reorder · First photo is the cover' : 'Drag photos to reorder';
+  } else {
+    hintText = showCoverBadge ? 'First photo is the cover' : 'Tap a photo to preview';
+  }
+
+  return el('div', { className: 'photo-reorder-bar' }, [
+    el('p', { className: 'photo-reorder-hint', text: hintText }),
+    el(
+      'button',
+      {
+        type: 'button',
+        className: `btn ${active ? 'btn-primary' : 'btn-secondary'} btn-xs photo-reorder-toggle${active ? ' active' : ''}`,
+        'aria-pressed': String(active),
+        title: active ? 'Finish reordering photos' : 'Enable drag-and-drop photo reordering',
+        disabled: saving,
+        onClick: onToggle,
+      },
+      [
+        active ? null : svgIcon('grip', 'photo-reorder-toggle-icon'),
+        el('span', { text: active ? 'Done' : 'Reorder' }),
+      ],
+    ),
+  ]);
+}
+
 function attachPhotoGridReorder(gridEl, { showCoverBadge = true, onReorder }) {
   let suppressClickUntil = 0;
 
@@ -2147,6 +2178,7 @@ function renderCreateView() {
       text: 'From Photos',
       onClick: () => {
         state.createTab = 'photos';
+        state.photoReorderEnabled = false;
         renderCreateView();
       },
     }),
@@ -2156,6 +2188,7 @@ function renderCreateView() {
       text: 'From Link',
       onClick: () => {
         state.createTab = 'link';
+        state.photoReorderEnabled = false;
         renderCreateView();
       },
     }),
@@ -2226,7 +2259,9 @@ function renderCreatePhotosForm() {
       : null,
   ]);
 
-  const canReorder = state.createFiles.length > 1;
+  const showReorderControls = state.createFiles.length > 1;
+  if (!showReorderControls && state.photoReorderEnabled) state.photoReorderEnabled = false;
+  const canReorder = showReorderControls && state.photoReorderEnabled;
   const previews = el('div', { className: 'photo-grid' });
   state.createFiles.forEach((item, index) => {
     previews.append(
@@ -2331,6 +2366,7 @@ function renderCreatePhotosForm() {
           for (const item of state.createFiles) fd.append('photos', item.file, item.file.name);
           const res = await api('/api/listings', { method: 'POST', body: fd });
           clearCreateFiles(state.createFiles);
+          state.photoReorderEnabled = false;
           state.createPhotoNote = '';
           state.createPhotoPlatforms = null;
           showToast('Photos uploaded. Drafting started!', 'ok');
@@ -2346,7 +2382,16 @@ function renderCreatePhotosForm() {
       pickerBlock,
       state.createFiles.length > 0
         ? el('div', { className: 'stack-sm' }, [
-            canReorder ? el('p', { className: 'photo-reorder-hint', text: 'Drag photos to reorder · First photo is the cover' }) : null,
+            showReorderControls
+              ? renderPhotoReorderBar({
+                  active: canReorder,
+                  showCoverBadge: true,
+                  onToggle: () => {
+                    state.photoReorderEnabled = !state.photoReorderEnabled;
+                    renderCreateView();
+                  },
+                })
+              : null,
             previews,
           ])
         : null,
@@ -2490,7 +2535,9 @@ function renderCreateLinkForm() {
     },
   });
 
-  const canReorderExtra = state.createLinkFiles.length > 1;
+  const showReorderExtra = state.createLinkFiles.length > 1;
+  if (!showReorderExtra && state.photoReorderEnabled) state.photoReorderEnabled = false;
+  const canReorderExtra = showReorderExtra && state.photoReorderEnabled;
   const extraPreviews = el('div', { className: 'photo-grid' });
   state.createLinkFiles.forEach((item, index) => {
     extraPreviews.append(
@@ -2562,7 +2609,16 @@ function renderCreateLinkForm() {
         el('span', { text: 'Photo Library' }),
       ]),
     ]),
-    canReorderExtra ? el('p', { className: 'photo-reorder-hint', text: 'Drag photos to reorder' }) : null,
+    showReorderExtra
+      ? renderPhotoReorderBar({
+          active: canReorderExtra,
+          showCoverBadge: false,
+          onToggle: () => {
+            state.photoReorderEnabled = !state.photoReorderEnabled;
+            renderCreateView();
+          },
+        })
+      : null,
     state.createLinkFiles.length > 0 ? extraPreviews : null,
   ]);
   for (const icon of extraPhotosBlock.querySelectorAll('.picker-icon')) {
@@ -2609,6 +2665,7 @@ function renderCreateLinkForm() {
             });
           }
           clearCreateFiles(state.createLinkFiles);
+          state.photoReorderEnabled = false;
           state.createLinkText = '';
           state.createLinkTargets = null;
           state.createLinkTargetsTouched = false;
@@ -3307,7 +3364,9 @@ function renderPhotosCard(listing) {
   const canManageExisting = !isClosed && !busy && listing.status !== 'drafting';
   const isSavingOrder = state.reorderingListingIds.has(listing.id);
   const showReorderControls = canManageExisting && listing.photos.length > 1;
-  const canReorder = showReorderControls && !isSavingOrder;
+  if (!showReorderControls && state.photoReorderEnabled) state.photoReorderEnabled = false;
+  const reorderActive = showReorderControls && state.photoReorderEnabled;
+  const canReorder = reorderActive && !isSavingOrder;
 
   const addInput = el('input', {
     type: 'file',
@@ -3343,7 +3402,7 @@ function renderPhotosCard(listing) {
               className: `photo-badge${photo.index === 1 ? ' cover' : ''}`,
               text: photo.index === 1 ? '1 Cover' : String(photo.index),
             }),
-            showReorderControls
+            reorderActive
               ? createPhotoDragHandle({ label: `Reorder photo ${photo.index}`, disabled: isSavingOrder })
               : null,
           ]),
@@ -3413,9 +3472,14 @@ function renderPhotosCard(listing) {
         })
       : null,
     showReorderControls
-      ? el('p', {
-          className: 'photo-reorder-hint',
-          text: isSavingOrder ? 'Saving photo order…' : 'Drag photos to reorder · First photo is the cover',
+      ? renderPhotoReorderBar({
+          active: reorderActive,
+          showCoverBadge: true,
+          saving: isSavingOrder,
+          onToggle: () => {
+            state.photoReorderEnabled = !state.photoReorderEnabled;
+            refreshPhotosCardInPlace(listing);
+          },
         })
       : null,
     addInput,
@@ -4053,6 +4117,7 @@ loginForm.addEventListener('submit', async (event) => {
 
 window.addEventListener('hashchange', () => {
   if (activeCameraClose) activeCameraClose(false, true);
+  state.photoReorderEnabled = false;
   render();
 });
 
