@@ -77,8 +77,19 @@
 
   <!-- Full-size photo lightbox -->
   <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="Photo preview">
-    <button id="lightbox-close" type="button" class="lightbox-close" aria-label="Close">&times;</button>
-    <img id="lightbox-img" alt="Listing photo">
+    <div class="lightbox-topbar">
+      <span id="lightbox-counter" class="lightbox-counter" aria-live="polite"></span>
+      <button id="lightbox-close" type="button" class="lightbox-close" aria-label="Close">&times;</button>
+    </div>
+    <div id="lightbox-stage" class="lightbox-stage">
+      <button id="lightbox-prev" type="button" class="lightbox-nav lightbox-prev" aria-label="Previous photo">
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><path d="M15 18l-6-6 6-6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div id="lightbox-track" class="lightbox-track"></div>
+      <button id="lightbox-next" type="button" class="lightbox-nav lightbox-next" aria-label="Next photo">
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </div>
     <p id="lightbox-caption" class="lightbox-caption"></p>
   </div>
 

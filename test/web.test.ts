@@ -661,6 +661,84 @@ test('Web API exposes the eBay sold comp link on listings and preserves it acros
   assert.match(js, /View comp/);
 });
 
+test('Web UI ships a swipeable full-size photo lightbox gallery', async (t) => {
+  const h = await webHarness(t);
+
+  const html = await (await fetch(`${h.baseUrl}/`)).text();
+  assert.match(html, /id="lightbox"/);
+  assert.match(html, /id="lightbox-stage"/);
+  assert.match(html, /id="lightbox-track"/);
+  assert.match(html, /id="lightbox-prev"/);
+  assert.match(html, /id="lightbox-next"/);
+  assert.match(html, /id="lightbox-counter"/);
+  assert.match(html, /id="lightbox-close"/);
+  assert.match(html, /id="lightbox-caption"/);
+  assert.doesNotMatch(html, /id="lightbox-img"/);
+
+  const css = await (await fetch(`${h.baseUrl}/styles.css`)).text();
+  assert.match(css, /\.lightbox-stage\s*\{[^}]*touch-action:\s*pan-y/);
+  assert.match(css, /\.lightbox-track\s*\{/);
+  assert.match(css, /\.lightbox-track\.is-dragging\s*\{[^}]*transition:\s*none/);
+  assert.match(css, /\.lightbox-slide\s*\{/);
+  assert.match(css, /\.lightbox-nav\s*\{/);
+  assert.match(css, /body\.lightbox-open\s*\{[^}]*overflow:\s*hidden/);
+  assert.match(css, /prefers-reduced-motion/);
+
+  const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
+  assert.match(js, /function resolveLightboxSwipe/);
+  assert.match(js, /ArrowLeft/);
+  assert.match(js, /ArrowRight/);
+  for (const eventName of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) {
+    assert.match(js, new RegExp(`lightboxStage\\.addEventListener\\(\\s*'${eventName}'`));
+  }
+  assert.match(js, /lightboxStage\.addEventListener\('pointerdown'/);
+  for (const eventName of ['pointermove', 'pointerup', 'pointercancel']) {
+    assert.match(js, new RegExp(`window\\.addEventListener\\('${eventName}'`));
+    assert.match(js, new RegExp(`window\\.removeEventListener\\('${eventName}'`));
+  }
+  // All three gallery call sites pass the whole photo list plus a start index.
+  assert.match(js, /openLightbox\(\s*state\.createFiles\.map\(/);
+  assert.match(js, /openLightbox\(\s*state\.createLinkFiles\.map\(/);
+  assert.match(js, /openLightbox\(\s*listing\.photos\.map\(/);
+  assert.doesNotMatch(js, /openLightbox\(\s*(?:item\.previewUrl|photo\.url)/);
+
+  const swipeFnMatch = /function resolveLightboxSwipe\([^)]*\)\s*\{[\s\S]*?\n\}/.exec(js);
+  assert.ok(swipeFnMatch, 'resolveLightboxSwipe should be defined in app.js');
+  const resolveLightboxSwipe = runInNewContext(`(${swipeFnMatch[0]})`) as (
+    dx: number,
+    elapsedMs: number,
+    stageWidth: number,
+    currentIndex: number,
+    total: number,
+  ) => number;
+
+  // Past the distance threshold: left advances, right retreats.
+  assert.equal(resolveLightboxSwipe(-80, 400, 375, 2, 5), 3);
+  assert.equal(resolveLightboxSwipe(80, 400, 375, 2, 5), 1);
+  // Fast flick below the distance threshold still triggers via velocity.
+  assert.equal(resolveLightboxSwipe(-30, 50, 375, 2, 5), 3);
+  assert.equal(resolveLightboxSwipe(30, 50, 375, 2, 5), 1);
+  // Short / slow drags snap back.
+  assert.equal(resolveLightboxSwipe(-20, 300, 375, 2, 5), 2);
+  assert.equal(resolveLightboxSwipe(-30, 200, 375, 2, 5), 2);
+  // Tiny-but-fast moves under the 24px floor don't count as flicks.
+  assert.equal(resolveLightboxSwipe(-20, 10, 375, 2, 5), 2);
+  // Bounds are clamped.
+  assert.equal(resolveLightboxSwipe(80, 400, 375, 0, 5), 0);
+  assert.equal(resolveLightboxSwipe(-80, 400, 375, 4, 5), 4);
+  // Single photo, zero and non-finite deltas stay put.
+  assert.equal(resolveLightboxSwipe(-80, 400, 375, 0, 1), 0);
+  assert.equal(resolveLightboxSwipe(0, 400, 375, 2, 5), 2);
+  assert.equal(resolveLightboxSwipe(Number.NaN, 400, 375, 2, 5), 2);
+  assert.equal(resolveLightboxSwipe(Number.POSITIVE_INFINITY, 400, 375, 2, 5), 2);
+  // Unknown stage width falls back to 320px (threshold 64 -> clamped to 60).
+  assert.equal(resolveLightboxSwipe(-59, 1000, 0, 1, 3), 1);
+  assert.equal(resolveLightboxSwipe(-60, 1000, 0, 1, 3), 2);
+  // Narrow stages use the 36px minimum distance threshold.
+  assert.equal(resolveLightboxSwipe(-36, 1000, 100, 1, 3), 2);
+  assert.equal(resolveLightboxSwipe(-35, 1000, 100, 1, 3), 1);
+});
+
 test('Web UI ships multi-shot camera overlay and accepts multi-photo camera uploads', async (t) => {
   const h = await webHarness(t);
 

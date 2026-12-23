@@ -81,9 +81,13 @@ const modalTitle = document.getElementById('modal-title');
 const modalBody = document.getElementById('modal-body');
 const modalClose = document.getElementById('modal-close');
 const lightbox = document.getElementById('lightbox');
-const lightboxImg = document.getElementById('lightbox-img');
+const lightboxStage = document.getElementById('lightbox-stage');
+const lightboxTrack = document.getElementById('lightbox-track');
+const lightboxCounter = document.getElementById('lightbox-counter');
 const lightboxCaption = document.getElementById('lightbox-caption');
 const lightboxClose = document.getElementById('lightbox-close');
+const lightboxPrev = document.getElementById('lightbox-prev');
+const lightboxNext = document.getElementById('lightbox-next');
 const cameraOverlay = document.getElementById('camera-overlay');
 const toastContainer = document.getElementById('toast-container');
 
@@ -773,20 +777,400 @@ modalBackdrop.addEventListener('click', (event) => {
   if (event.target === modalBackdrop) closeModal();
 });
 
-function openLightbox(url, caption) {
-  lightboxImg.src = url;
-  lightboxCaption.textContent = caption;
+/**
+ * Decide which slide a horizontal swipe/drag should land on. Pure so it can be unit-tested.
+ * dx < 0 (finger/cursor moved left) advances, dx > 0 retreats; clamped to [0, total - 1].
+ */
+function resolveLightboxSwipe(dx, elapsedMs, stageWidth, currentIndex, total) {
+  if (total <= 1 || !Number.isFinite(dx) || dx === 0) return currentIndex;
+  const effectiveWidth = stageWidth > 0 ? stageWidth : 320;
+  const distanceThreshold = Math.min(60, Math.max(36, effectiveWidth * 0.2));
+  const velocity = elapsedMs > 0 ? Math.abs(dx) / elapsedMs : 0;
+  const triggered = Math.abs(dx) >= distanceThreshold || (Math.abs(dx) >= 24 && velocity >= 0.35);
+  if (!triggered) return currentIndex;
+  if (dx < 0) return Math.min(total - 1, currentIndex + 1);
+  return Math.max(0, currentIndex - 1);
+}
+
+const LIGHTBOX_DRAG_SLOP_PX = 8;
+const LIGHTBOX_EDGE_DAMPING = 0.25;
+
+const lightboxState = {
+  items: [],
+  index: 0,
+  open: false,
+  suppressBackdropClick: false,
+  suppressTimer: null,
+  drag: null,
+  pointerCleanup: null,
+  keydownAttached: false,
+  returnFocus: null,
+};
+
+function setLightboxTrackOffset(offsetPx = 0) {
+  const base = -lightboxState.index * 100;
+  lightboxTrack.style.transform = offsetPx
+    ? `translate3d(calc(${base}% + ${offsetPx}px), 0, 0)`
+    : `translate3d(${base}%, 0, 0)`;
+}
+
+function renderLightboxSlides() {
+  lightboxTrack.replaceChildren(
+    ...lightboxState.items.map((item) =>
+      el('div', { className: 'lightbox-slide' }, [
+        el('img', {
+          className: 'lightbox-img',
+          src: item.url,
+          alt: item.alt || item.caption || 'Listing photo',
+          draggable: 'false',
+          decoding: 'async',
+        }),
+      ]),
+    ),
+  );
+}
+
+function updateLightboxUi() {
+  const total = lightboxState.items.length;
+  if (!total) return;
+  lightboxState.index = Math.min(total - 1, Math.max(0, lightboxState.index));
+  const index = lightboxState.index;
+  const current = lightboxState.items[index];
+  const multiple = total > 1;
+
+  setLightboxTrackOffset(0);
+  lightboxCounter.textContent = multiple ? `${index + 1} / ${total}` : '';
+  lightboxCounter.classList.toggle('hidden', !multiple);
+  lightboxPrev.classList.toggle('hidden', !multiple);
+  lightboxNext.classList.toggle('hidden', !multiple);
+  lightboxPrev.disabled = index === 0;
+  lightboxNext.disabled = index === total - 1;
+  lightboxCaption.textContent = current.caption || '';
+  Array.from(lightboxTrack.children).forEach((slide, slideIndex) => {
+    slide.setAttribute('aria-hidden', slideIndex === index ? 'false' : 'true');
+  });
+}
+
+function goToLightboxIndex(nextIndex) {
+  if (!lightboxState.open || !lightboxState.items.length) return;
+  const target = Number.isFinite(nextIndex) ? Math.trunc(nextIndex) : lightboxState.index;
+  lightboxState.index = Math.min(lightboxState.items.length - 1, Math.max(0, target));
+  updateLightboxUi();
+}
+
+function stepLightbox(delta) {
+  goToLightboxIndex(lightboxState.index + delta);
+}
+
+function clearLightboxClickSuppression() {
+  if (lightboxState.suppressTimer) clearTimeout(lightboxState.suppressTimer);
+  lightboxState.suppressTimer = null;
+  lightboxState.suppressBackdropClick = false;
+}
+
+// After a horizontal drag, swallow the click the browser may synthesize on release so lifting the
+// finger/mouse never closes the lightbox. Cleared by a short timer, by the next gesture start, or
+// when the click is consumed, so a later genuine backdrop tap always closes.
+function armLightboxClickSuppression() {
+  clearLightboxClickSuppression();
+  lightboxState.suppressBackdropClick = true;
+  lightboxState.suppressTimer = setTimeout(() => {
+    lightboxState.suppressTimer = null;
+    lightboxState.suppressBackdropClick = false;
+  }, 400);
+}
+
+function detachLightboxPointerListeners() {
+  const cleanup = lightboxState.pointerCleanup;
+  lightboxState.pointerCleanup = null;
+  if (cleanup) cleanup();
+}
+
+function isLightboxControlTarget(target) {
+  return Boolean(target?.closest?.('.lightbox-nav, button'));
+}
+
+function beginLightboxDrag(kind, x, y, pointerId = null) {
+  clearLightboxClickSuppression();
+  lightboxState.drag = {
+    kind,
+    pointerId,
+    startX: x,
+    startY: y,
+    startTime: performance.now(),
+    dx: 0,
+    dy: 0,
+    axis: null,
+  };
+}
+
+// Returns true once the gesture is locked horizontal (caller should preventDefault).
+function moveLightboxDrag(x, y) {
+  const drag = lightboxState.drag;
+  if (!drag) return false;
+  drag.dx = x - drag.startX;
+  drag.dy = y - drag.startY;
+  if (!drag.axis) {
+    if (Math.abs(drag.dx) <= LIGHTBOX_DRAG_SLOP_PX && Math.abs(drag.dy) <= LIGHTBOX_DRAG_SLOP_PX) return false;
+    drag.axis = Math.abs(drag.dx) > Math.abs(drag.dy) ? 'x' : 'y';
+  }
+  if (drag.axis !== 'x') return false;
+
+  const total = lightboxState.items.length;
+  const index = lightboxState.index;
+  const pastStart = drag.dx > 0 && index === 0;
+  const pastEnd = drag.dx < 0 && index === total - 1;
+  const effectiveDx = total <= 1 || pastStart || pastEnd ? drag.dx * LIGHTBOX_EDGE_DAMPING : drag.dx;
+  lightboxTrack.classList.add('is-dragging');
+  setLightboxTrackOffset(effectiveDx);
+  return true;
+}
+
+function endLightboxDrag(cancelled = false) {
+  const drag = lightboxState.drag;
+  lightboxState.drag = null;
+  lightboxTrack.classList.remove('is-dragging');
+  if (!drag) return;
+  if (drag.axis === 'x') armLightboxClickSuppression();
+  if (!lightboxState.open) return;
+  let nextIndex = lightboxState.index;
+  if (!cancelled && drag.axis === 'x') {
+    nextIndex = resolveLightboxSwipe(
+      drag.dx,
+      performance.now() - drag.startTime,
+      lightboxStage.clientWidth,
+      lightboxState.index,
+      lightboxState.items.length,
+    );
+  }
+  // Always re-apply the resting transform so an aborted/short drag animates back into place.
+  goToLightboxIndex(nextIndex);
+}
+
+function onLightboxKeydown(event) {
+  if (!lightboxState.open || event.defaultPrevented) return;
+  if (event.metaKey || event.ctrlKey || event.altKey) return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    closeLightbox();
+  } else if (event.key === 'ArrowLeft') {
+    event.preventDefault();
+    stepLightbox(-1);
+  } else if (event.key === 'ArrowRight') {
+    event.preventDefault();
+    stepLightbox(1);
+  }
+}
+
+function normalizeLightboxItems(itemsOrUrl, startIndexOrCaption) {
+  if (Array.isArray(itemsOrUrl)) {
+    const items = itemsOrUrl
+      .filter((item) => item && item.url)
+      .map((item) => ({
+        url: String(item.url),
+        caption: item.caption ? String(item.caption) : '',
+        alt: item.alt ? String(item.alt) : '',
+      }));
+    const requested = Number(startIndexOrCaption);
+    return { items, startIndex: Number.isFinite(requested) ? Math.trunc(requested) : 0 };
+  }
+  if (!itemsOrUrl) return { items: [], startIndex: 0 };
+  return {
+    items: [
+      {
+        url: String(itemsOrUrl),
+        caption: String(startIndexOrCaption || ''),
+        alt: String(startIndexOrCaption || 'Listing photo'),
+      },
+    ],
+    startIndex: 0,
+  };
+}
+
+/**
+ * Open the full-size photo lightbox.
+ *   openLightbox([{ url, caption, alt? }, ...], startIndex)  -> swipeable gallery
+ *   openLightbox(url, caption)                               -> legacy single photo
+ */
+function openLightbox(itemsOrUrl, startIndexOrCaption = 0) {
+  const { items, startIndex } = normalizeLightboxItems(itemsOrUrl, startIndexOrCaption);
+  if (!items.length) return;
+
+  detachLightboxPointerListeners();
+  lightboxState.drag = null;
+  clearLightboxClickSuppression();
+  if (!lightboxState.open) {
+    const active = document.activeElement;
+    lightboxState.returnFocus = active && active !== document.body && !lightbox.contains(active) ? active : null;
+  }
+
+  lightboxState.items = items;
+  lightboxState.index = Math.min(items.length - 1, Math.max(0, startIndex));
+  lightboxState.open = true;
+  renderLightboxSlides();
+
+  // Jump straight to the starting slide without animating across the gallery: disable the
+  // transition, position the track, un-hide, flush layout, then re-enable transitions.
+  lightboxTrack.classList.add('is-dragging');
+  lightboxTrack.style.transform = `translate3d(${-lightboxState.index * 100}%, 0, 0)`;
+  updateLightboxUi();
   lightbox.classList.remove('hidden');
+  document.body.classList.add('lightbox-open');
+  void lightboxTrack.offsetWidth;
+  lightboxTrack.classList.remove('is-dragging');
+
+  if (!lightboxState.keydownAttached) {
+    document.addEventListener('keydown', onLightboxKeydown);
+    lightboxState.keydownAttached = true;
+  }
+  // Move focus into the dialog so arrow keys don't also drive whatever was focused underneath.
+  try {
+    lightboxClose.focus({ preventScroll: true });
+  } catch {
+    lightboxClose.focus();
+  }
 }
 
 function closeLightbox() {
+  detachLightboxPointerListeners();
+  lightboxState.drag = null;
+  clearLightboxClickSuppression();
+  if (lightboxState.keydownAttached) {
+    document.removeEventListener('keydown', onLightboxKeydown);
+    lightboxState.keydownAttached = false;
+  }
   lightbox.classList.add('hidden');
-  lightboxImg.removeAttribute('src');
+  document.body.classList.remove('lightbox-open');
+  lightboxTrack.classList.remove('is-dragging');
+  lightboxTrack.style.transform = '';
+  lightboxTrack.replaceChildren();
+  lightboxCounter.textContent = '';
+  lightboxCaption.textContent = '';
+
+  const wasOpen = lightboxState.open;
+  const returnFocus = lightboxState.returnFocus;
+  lightboxState.items = [];
+  lightboxState.index = 0;
+  lightboxState.open = false;
+  lightboxState.suppressBackdropClick = false;
+  lightboxState.returnFocus = null;
+  if (wasOpen && returnFocus?.isConnected && typeof returnFocus.focus === 'function') {
+    try {
+      returnFocus.focus({ preventScroll: true });
+    } catch {
+      /* ignore */
+    }
+  }
 }
 
 lightboxClose.addEventListener('click', closeLightbox);
+lightboxPrev.addEventListener('click', () => stepLightbox(-1));
+lightboxNext.addEventListener('click', () => stepLightbox(1));
+
+// A new gesture anywhere in the lightbox starts fresh, so a stale suppression never eats a real tap.
+lightbox.addEventListener('pointerdown', () => {
+  if (lightboxState.suppressBackdropClick && !lightboxState.drag) clearLightboxClickSuppression();
+});
+
 lightbox.addEventListener('click', (event) => {
-  if (event.target === lightbox) closeLightbox();
+  if (!lightboxState.open) return;
+  if (lightboxState.suppressBackdropClick) {
+    clearLightboxClickSuppression();
+    return;
+  }
+  const target = event.target;
+  const isBackdrop =
+    target === lightbox ||
+    target === lightboxStage ||
+    target === lightboxTrack ||
+    target?.classList?.contains('lightbox-slide') ||
+    target?.classList?.contains('lightbox-topbar');
+  if (isBackdrop) closeLightbox();
+});
+
+// Touch swipe. touchmove is non-passive so we can stop the browser from scrolling once the gesture
+// is locked horizontal; vertical gestures and multi-finger pinch-zoom are left to the browser.
+lightboxStage.addEventListener(
+  'touchstart',
+  (event) => {
+    if (!lightboxState.open) return;
+    if (event.touches.length !== 1) {
+      if (lightboxState.drag?.kind === 'touch') endLightboxDrag(true);
+      return;
+    }
+    if (isLightboxControlTarget(event.target)) return;
+    const touch = event.touches[0];
+    beginLightboxDrag('touch', touch.clientX, touch.clientY);
+  },
+  { passive: true },
+);
+
+lightboxStage.addEventListener(
+  'touchmove',
+  (event) => {
+    const drag = lightboxState.drag;
+    if (!lightboxState.open || !drag || drag.kind !== 'touch') return;
+    if (event.touches.length > 1) {
+      endLightboxDrag(true);
+      return;
+    }
+    const touch = event.touches[0];
+    if (!touch) return;
+    if (moveLightboxDrag(touch.clientX, touch.clientY) && event.cancelable) event.preventDefault();
+  },
+  { passive: false },
+);
+
+lightboxStage.addEventListener('touchend', (event) => {
+  if (lightboxState.drag?.kind !== 'touch') return;
+  if (event.touches.length > 0) return;
+  const touch = event.changedTouches?.[0];
+  if (touch) moveLightboxDrag(touch.clientX, touch.clientY);
+  endLightboxDrag(false);
+});
+
+lightboxStage.addEventListener('touchcancel', () => {
+  if (lightboxState.drag?.kind !== 'touch') return;
+  endLightboxDrag(true);
+});
+
+// Mouse / pen drag. Window listeners are attached per gesture and always removed on release,
+// cancel, or closeLightbox().
+lightboxStage.addEventListener('pointerdown', (event) => {
+  if (!lightboxState.open || event.pointerType === 'touch' || event.button !== 0) return;
+  if (isLightboxControlTarget(event.target)) return;
+  if (event.pointerType === 'mouse') event.preventDefault();
+
+  detachLightboxPointerListeners();
+  const pointerId = event.pointerId;
+  beginLightboxDrag('pointer', event.clientX, event.clientY, pointerId);
+
+  const onMove = (moveEvent) => {
+    if (moveEvent.pointerId !== pointerId || lightboxState.drag?.kind !== 'pointer') return;
+    if (moveLightboxDrag(moveEvent.clientX, moveEvent.clientY)) moveEvent.preventDefault();
+  };
+  const onUp = (upEvent) => {
+    if (upEvent.pointerId !== pointerId) return;
+    detachLightboxPointerListeners();
+    if (lightboxState.drag?.kind === 'pointer') {
+      moveLightboxDrag(upEvent.clientX, upEvent.clientY);
+      endLightboxDrag(false);
+    }
+  };
+  const onCancel = (cancelEvent) => {
+    if (cancelEvent.pointerId !== pointerId) return;
+    detachLightboxPointerListeners();
+    if (lightboxState.drag?.kind === 'pointer') endLightboxDrag(true);
+  };
+
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onCancel);
+  lightboxState.pointerCleanup = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onCancel);
+  };
 });
 
 // ---- Multi-Shot In-App Camera -------------------------------------------------------------------
@@ -2304,7 +2688,11 @@ function renderCreatePhotosForm() {
             src: item.previewUrl,
             alt: item.file.name,
             draggable: false,
-            onClick: () => openLightbox(item.previewUrl, `${index + 1}. ${item.file.name}`),
+            onClick: () =>
+              openLightbox(
+                state.createFiles.map((f, i) => ({ url: f.previewUrl, caption: `${i + 1}. ${f.file.name}`, alt: f.file.name })),
+                Math.max(0, state.createFiles.indexOf(item)),
+              ),
           }),
           el('span', { className: `photo-badge${index === 0 ? ' cover' : ''}`, text: index === 0 ? '1 Cover' : String(index + 1) }),
           canReorder ? createPhotoDragHandle({ label: `Reorder photo ${index + 1}` }) : null,
@@ -2580,7 +2968,11 @@ function renderCreateLinkForm() {
             src: item.previewUrl,
             alt: item.file.name,
             draggable: false,
-            onClick: () => openLightbox(item.previewUrl, `Extra photo ${index + 1}`),
+            onClick: () =>
+              openLightbox(
+                state.createLinkFiles.map((f, i) => ({ url: f.previewUrl, caption: `Extra photo ${i + 1}`, alt: f.file.name })),
+                Math.max(0, state.createLinkFiles.indexOf(item)),
+              ),
           }),
           el('span', { className: 'photo-badge', text: String(index + 1) }),
           canReorderExtra ? createPhotoDragHandle({ label: `Reorder extra photo ${index + 1}` }) : null,
@@ -3485,7 +3877,11 @@ function renderPhotosCard(listing) {
               alt: photo.filename,
               loading: 'lazy',
               draggable: false,
-              onClick: () => openLightbox(photo.url, `${photo.index}. ${photo.filename}`),
+              onClick: () =>
+                openLightbox(
+                  listing.photos.map((p) => ({ url: p.url, caption: `${p.index}. ${p.filename}`, alt: p.filename })),
+                  Math.max(0, listing.photos.indexOf(photo)),
+                ),
             }),
             el('span', {
               className: `photo-badge${photo.index === 1 ? ' cover' : ''}`,
