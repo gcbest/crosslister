@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpsRequest } from 'node:https';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -40,6 +40,8 @@ interface WebHarnessOptions {
   appOptions?: Partial<AppOptions>;
   auth?: AuthManager;
   uploadLimits?: MultipartLimits;
+  publicDir?: string;
+  iconFile?: string;
 }
 
 async function webHarness(t: TestContext, options: WebHarnessOptions = {}) {
@@ -79,6 +81,8 @@ async function webHarness(t: TestContext, options: WebHarnessOptions = {}) {
     port: 0,
     password: options.password,
     dataDir,
+    publicDir: options.publicDir,
+    iconFile: options.iconFile,
     gmailEnabled: false,
     app,
     store,
@@ -1351,8 +1355,90 @@ test('WebServer exposes matching uiVersion in HTML, cache-busted asset URLs, /ap
 
   const js = await (await fetch(`${h.baseUrl}/app.js?v=${htmlVersion}`)).text();
   assert.match(js, /function checkUiVersion/);
+  assert.match(js, /addEventListener\('ui_version'/);
   assert.match(js, /window\.location\.reload\(\)/);
 
   const css = await (await fetch(`${h.baseUrl}/styles.css?v=${htmlVersion}`)).text();
   assert.match(css, /\.update-banner/);
+});
+
+test('WebServer.reloadUi atomically reloads assets, broadcasts ui_version over SSE, and preserves existing bundle on error', async (t) => {
+  const dir = tempDir(t);
+  const publicDir = path.join(dir, 'public');
+  mkdirSync(publicDir, { recursive: true });
+  const iconFile = path.join(dir, 'icon.svg');
+
+  const html = '<!doctype html><html><head><link rel="stylesheet" href="/styles.css"></head><body><script src="/app.js"></script></body></html>';
+  writeFileSync(path.join(publicDir, 'index.html'), html);
+  writeFileSync(path.join(publicDir, 'styles.css'), 'body { color: black; }');
+  writeFileSync(path.join(publicDir, 'app.js'), 'console.log("v1");');
+  writeFileSync(path.join(publicDir, 'manifest.webmanifest'), '{"name":"Test"}');
+  writeFileSync(iconFile, '<svg></svg>');
+
+  const h = await webHarness(t, { publicDir, iconFile });
+  const v1 = h.server.uiVersion;
+  assert.match(v1, /^[0-9a-f]{12}$/);
+
+  const controller = new AbortController();
+  const sseRes = await fetch(`${h.baseUrl}/api/events`, { signal: controller.signal });
+  assert.equal(sseRes.status, 200);
+  const reader = sseRes.body!.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  const readEvent = async (): Promise<string> => {
+    while (!buf.includes('\n\n')) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error('SSE stream closed unexpectedly');
+      buf += decoder.decode(value, { stream: true });
+    }
+    const idx = buf.indexOf('\n\n');
+    const frame = buf.slice(0, idx);
+    buf = buf.slice(idx + 2);
+    return frame;
+  };
+
+  try {
+    const initialFrame = await readEvent();
+    const initialMatch = /^event: state\ndata: (.+)$/s.exec(initialFrame);
+    assert.ok(initialMatch, `expected initial state SSE event, got: ${initialFrame}`);
+    assert.equal((JSON.parse(initialMatch[1]!) as { uiVersion: string }).uiVersion, v1);
+
+    const unchanged = h.server.reloadUi();
+    assert.deepEqual(unchanged, { ok: true, changed: false, uiVersion: v1 });
+
+    writeFileSync(path.join(publicDir, 'app.js'), 'console.log("v2");');
+    writeFileSync(path.join(publicDir, 'styles.css'), 'body { color: teal; }');
+    const reloaded = h.server.reloadUi();
+    assert.equal(reloaded.ok, true);
+    assert.equal(reloaded.changed, true);
+    const v2 = reloaded.uiVersion;
+    assert.notEqual(v2, v1);
+    assert.equal(h.server.uiVersion, v2);
+
+    const updateFrame = await readEvent();
+    const updateMatch = /^event: ui_version\ndata: (.+)$/s.exec(updateFrame);
+    assert.ok(updateMatch, `expected ui_version SSE event, got: ${updateFrame}`);
+    assert.deepEqual(JSON.parse(updateMatch[1]!), { uiVersion: v2 });
+
+    const htmlV2 = await (await fetch(`${h.baseUrl}/`)).text();
+    assert.match(htmlV2, new RegExp(`<meta name="ui-version" content="${v2}">`));
+    assert.match(htmlV2, new RegExp(`href="/styles\\.css\\?v=${v2}"`));
+    assert.match(htmlV2, new RegExp(`src="/app\\.js\\?v=${v2}"`));
+    assert.equal(await (await fetch(`${h.baseUrl}/styles.css`)).text(), 'body { color: teal; }');
+    assert.equal(await (await fetch(`${h.baseUrl}/app.js`)).text(), 'console.log("v2");');
+    const stateV2 = (await (await fetch(`${h.baseUrl}/api/state`)).json()) as { uiVersion: string };
+    assert.equal(stateV2.uiVersion, v2);
+
+    rmSync(path.join(publicDir, 'styles.css'));
+    const failed = h.server.reloadUi();
+    assert.deepEqual(failed, { ok: false, changed: false, uiVersion: v2 });
+    assert.equal(h.server.uiVersion, v2);
+    assert.equal(await (await fetch(`${h.baseUrl}/styles.css`)).text(), 'body { color: teal; }');
+    assert.match(await (await fetch(`${h.baseUrl}/`)).text(), new RegExp(`<meta name="ui-version" content="${v2}">`));
+    const stateAfterFail = (await (await fetch(`${h.baseUrl}/api/state`)).json()) as { uiVersion: string };
+    assert.equal(stateAfterFail.uiVersion, v2);
+  } finally {
+    controller.abort();
+    reader.releaseLock();
+  }
 });

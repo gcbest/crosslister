@@ -611,6 +611,11 @@ function connectSse() {
     applySnapshot(JSON.parse(event.data));
   });
 
+  es.addEventListener('ui_version', (event) => {
+    const payload = JSON.parse(event.data);
+    checkUiVersion(payload?.uiVersion);
+  });
+
   es.addEventListener('listings', (event) => {
     const payload = JSON.parse(event.data);
     applyListings(payload.listings || []);
@@ -680,10 +685,10 @@ function checkUiVersion(serverVersion) {
     state.clientUiVersion = serverVersion;
     return;
   }
-  if (serverVersion !== state.clientUiVersion && !state.updateAvailable) {
-    state.updateAvailable = true;
-    updateBanner?.classList.remove('hidden');
-  }
+  const mismatch = serverVersion !== state.clientUiVersion;
+  if (mismatch === state.updateAvailable) return;
+  state.updateAvailable = mismatch;
+  updateBanner?.classList.toggle('hidden', !mismatch);
 }
 
 function applySnapshot(snapshot) {

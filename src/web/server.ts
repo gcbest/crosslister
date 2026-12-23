@@ -108,6 +108,8 @@ export interface WebServerOptions {
   password?: string;
   tls?: WebServerTlsOptions;
   dataDir: string;
+  publicDir?: string;
+  iconFile?: string;
   gmailEnabled: boolean;
   app: App;
   store: ListingStore;
@@ -117,6 +119,17 @@ export interface WebServerOptions {
   auth?: AuthManager;
   uploadLimits?: MultipartLimits;
   heartbeatMs?: number;
+}
+
+interface UiBundle {
+  version: string;
+  assets: {
+    html: string;
+    css: string;
+    js: string;
+    manifest: string;
+    icon: string;
+  };
 }
 
 export function discoverUrls(
@@ -194,14 +207,10 @@ export class WebServer {
   readonly #httpsServer: HttpsServer | null;
   readonly #sseClients = new Set<ServerResponse>();
   readonly #unsubscribers: (() => void)[] = [];
-  readonly #uiVersion: string;
-  readonly #assets: {
-    html: string;
-    css: string;
-    js: string;
-    manifest: string;
-    icon: string;
-  };
+  readonly #publicDir: string;
+  readonly #iconFile: string;
+  #uiVersion: string;
+  #assets: UiBundle['assets'];
   #heartbeat: NodeJS.Timeout | undefined;
   #listeningPort: number;
 
@@ -215,18 +224,11 @@ export class WebServer {
         password: options.password,
         secretFile: path.join(options.dataDir, '.web-session-secret'),
       });
-    const rawAssets = {
-      html: readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf8'),
-      css: readFileSync(path.join(PUBLIC_DIR, 'styles.css'), 'utf8'),
-      js: readFileSync(path.join(PUBLIC_DIR, 'app.js'), 'utf8'),
-      manifest: readFileSync(path.join(PUBLIC_DIR, 'manifest.webmanifest'), 'utf8'),
-      icon: readFileSync(path.join(PROJECT_ROOT, 'assets', 'icon.svg'), 'utf8'),
-    };
-    this.#uiVersion = computeUiVersion(rawAssets);
-    this.#assets = {
-      ...rawAssets,
-      html: injectUiVersionIntoHtml(rawAssets.html, this.#uiVersion),
-    };
+    this.#publicDir = options.publicDir ?? PUBLIC_DIR;
+    this.#iconFile = options.iconFile ?? path.join(PROJECT_ROOT, 'assets', 'icon.svg');
+    const initialUi = this.#loadUiBundle();
+    this.#uiVersion = initialUi.version;
+    this.#assets = initialUi.assets;
     const onRequest = (req: IncomingMessage, res: ServerResponse) => {
       void this.#handleRequest(req, res).catch((error: unknown) => {
         if (error instanceof HttpError) {
@@ -275,6 +277,49 @@ export class WebServer {
       this.#listeningPort,
       this.#options.tls ? { scheme: 'https', tlsHost: this.#options.tls.host } : undefined,
     );
+  }
+
+  get uiVersion(): string {
+    return this.#uiVersion;
+  }
+
+  #loadUiBundle(): UiBundle {
+    const rawAssets = {
+      html: readFileSync(path.join(this.#publicDir, 'index.html'), 'utf8'),
+      css: readFileSync(path.join(this.#publicDir, 'styles.css'), 'utf8'),
+      js: readFileSync(path.join(this.#publicDir, 'app.js'), 'utf8'),
+      manifest: readFileSync(path.join(this.#publicDir, 'manifest.webmanifest'), 'utf8'),
+      icon: readFileSync(this.#iconFile, 'utf8'),
+    };
+    const version = computeUiVersion(rawAssets);
+    return {
+      version,
+      assets: {
+        ...rawAssets,
+        html: injectUiVersionIntoHtml(rawAssets.html, version),
+      },
+    };
+  }
+
+  reloadUi(): { ok: boolean; changed: boolean; uiVersion: string } {
+    let next: UiBundle;
+    try {
+      next = this.#loadUiBundle();
+    } catch (error) {
+      this.#log(`Web UI reload failed (keeping existing assets): ${error instanceof Error ? error.message : String(error)}`);
+      return { ok: false, changed: false, uiVersion: this.#uiVersion };
+    }
+    const previous = this.#uiVersion;
+    const changed = next.version !== previous;
+    this.#assets = next.assets;
+    this.#uiVersion = next.version;
+    if (changed) {
+      this.#log(`Web UI assets reloaded (${previous} -> ${next.version}).`);
+      this.#broadcast('ui_version', { uiVersion: next.version });
+    } else {
+      this.#log(`Web UI assets unchanged (${next.version}).`);
+    }
+    return { ok: true, changed, uiVersion: next.version };
   }
 
   reloadTls(): boolean {

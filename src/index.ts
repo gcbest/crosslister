@@ -203,6 +203,12 @@ async function main(): Promise<void> {
   process.on('SIGHUP', () => {
     web.reloadTls();
   });
+  process.on('SIGUSR2', () => {
+    web.reloadUi();
+  });
+  const uiReloadPidFile = path.join(config.dataDir, '.ui-reload.pid');
+  writeFileSync(uiReloadPidFile, String(process.pid));
+  process.on('exit', () => rmSync(uiReloadPidFile, { force: true }));
 
   // Listing can wait for a fix, so problems here are reported without holding up the Web UI.
   void localChecks().then((results) => {

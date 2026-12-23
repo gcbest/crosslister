@@ -52,13 +52,25 @@ export function parseShipping(value: unknown): ShippingTier | null {
   return null;
 }
 
+function mergeFlawsIntoDescription(description: string, flaws: string | null | undefined): string {
+  const desc = description.trim();
+  const flaw = flaws?.trim() ?? '';
+  if (desc && flaw && !desc.toLowerCase().includes(flaw.toLowerCase())) {
+    return `${desc}\n\n${flaw}`;
+  }
+  return desc || flaw;
+}
+
 export function validateDraft(value: JsonObject): Draft {
   const failure = optionalString(value['error']);
   if (failure && !value['title']) throw new Error(failure);
   const problems: string[] = [];
   const title = cleanTitle(optionalString(value['title']) ?? '');
   if (!title) problems.push('title is missing');
-  const description = optionalString(value['description']) ?? '';
+  const description = mergeFlawsIntoDescription(
+    optionalString(value['description']) ?? '',
+    optionalString(value['flaws']),
+  );
   const price = parsePrice(value['price']);
   if (price === null) problems.push('price must be more than 0');
   const condition = parseCondition(value['condition']);
@@ -72,13 +84,11 @@ export function validateDraft(value: JsonObject): Draft {
   }
   const draft: Draft = { title, description, price, condition, categoryHint, shippingTier };
   const brand = optionalString(value['brand']);
-  const flaws = optionalString(value['flaws']);
   if (brand) draft.brand = brand;
-  if (flaws) draft.flaws = flaws;
   return draft;
 }
 
-const DRAFT_SCHEMA = `Reply with one JSON object and nothing else (do not include a description):
+const DRAFT_SCHEMA = `Reply with one JSON object and nothing else:
 {
   "title": "at most ${MAX_TITLE} characters, searchable: brand, item, key attributes",
   "price": 25,
@@ -86,20 +96,19 @@ const DRAFT_SCHEMA = `Reply with one JSON object and nothing else (do not includ
   "brand": "brand name, or null if not visible",
   "categoryHint": "short category path, e.g. Men > Shoes > Sneakers",
   "shippingTier": "small | medium | heavy",
-  "flaws": "visible or stated flaws, or null"
+  "description": "visible or stated flaws, or empty string \\"\\""
 }
 Use shippingTier "small" for under 1 lb, "medium" for 1-5 lb, or "heavy" for over 5 lb.`;
 
 const REVISE_SCHEMA = `Reply with one JSON object and nothing else:
 {
   "title": "at most ${MAX_TITLE} characters, searchable: brand, item, key attributes",
-  "description": "item description if requested or already present, else empty string \\"\\"",
+  "description": "item description including any visible or stated flaws, or empty string \\"\\"",
   "price": 25,
   "condition": "New | Like New | Good | Fair | Poor",
   "brand": "brand name, or null if not visible",
   "categoryHint": "short category path, e.g. Men > Shoes > Sneakers",
-  "shippingTier": "small | medium | heavy",
-  "flaws": "visible or stated flaws, or null"
+  "shippingTier": "small | medium | heavy"
 }
 Use shippingTier "small" for under 1 lb, "medium" for 1-5 lb, or "heavy" for over 5 lb.`;
 
@@ -154,8 +163,8 @@ export function createFromCandidatesPrompt(
     ...compPromptFields(comp),
   }));
   const schemaWithPick = DRAFT_SCHEMA.replace(
-    '"flaws": "visible or stated flaws, or null"',
-    `"flaws": "visible or stated flaws, or null",\n  "selectedComp": "integer 1-${candidates.length} of the closest matching sold comp above, or null if none reasonably match"`,
+    '"description": "visible or stated flaws, or empty string \\"\\""',
+    `"description": "visible or stated flaws, or empty string \\"\\"",\n  "selectedComp": "integer 1-${candidates.length} of the closest matching sold comp above, or null if none reasonably match"`,
   );
   return `Draft a resale listing for ${siteList} from the attached photos of one item.
 

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -74,6 +74,74 @@ test('launchd.sh explains itself', { skip: process.platform !== 'darwin' && 'mac
   for (const args of [[], ['start']]) {
     const result = run(...args);
     assert.equal(result.status, 2);
-    assert.match(result.stderr, /install \| uninstall \| status/);
+    assert.match(result.stderr, /install \| uninstall \| status \| reload-ui/);
   }
+});
+
+test('launchd reload-ui validates app.js, requires capability marker, and sends SIGUSR2', { skip: process.platform !== 'darwin' && 'macOS only' }, async (t) => {
+  const { repo, run } = setUp(t);
+  const publicDir = path.join(repo, 'src', 'web', 'public');
+  const assetsDir = path.join(repo, 'assets');
+  const dataDir = path.join(repo, 'data');
+  for (const dir of [publicDir, assetsDir, dataDir]) mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(publicDir, 'index.html'), '<!doctype html><html></html>');
+  writeFileSync(path.join(publicDir, 'styles.css'), 'body {}');
+  writeFileSync(path.join(publicDir, 'app.js'), 'console.log("ok");');
+  writeFileSync(path.join(publicDir, 'manifest.webmanifest'), '{}');
+  writeFileSync(path.join(assetsDir, 'icon.svg'), '<svg></svg>');
+
+  const noLock = run('reload-ui');
+  assert.notEqual(noLock.status, 0);
+  assert.match(noLock.stderr, /not running/);
+
+  const readyFile = path.join(dataDir, 'ready');
+  const hitFile = path.join(dataDir, 'hit');
+  const child = spawn(
+    process.execPath,
+    [
+      '-e',
+      `const fs = require('node:fs');
+process.on('SIGUSR2', () => fs.writeFileSync(process.argv[2], 'ok'));
+fs.writeFileSync(process.argv[3], 'ready');
+setInterval(() => {}, 1000);`,
+      repo,
+      hitFile,
+      readyFile,
+    ],
+    { cwd: repo, stdio: 'ignore' },
+  );
+  t.after(() => {
+    child.kill('SIGKILL');
+  });
+  const deadline = Date.now() + 2000;
+  while (!existsSync(readyFile) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.ok(existsSync(readyFile), 'child process should register SIGUSR2 handler');
+  assert.ok(child.pid, 'child process should have a PID');
+
+  writeFileSync(path.join(dataDir, 'app.lock'), String(child.pid));
+  const noMarker = run('reload-ui');
+  assert.notEqual(noMarker.status, 0);
+  assert.match(noMarker.stderr, /Restart it once when idle/);
+  assert.equal(existsSync(hitFile), false);
+  process.kill(child.pid, 0);
+
+  writeFileSync(path.join(dataDir, '.ui-reload.pid'), String(child.pid));
+  writeFileSync(path.join(publicDir, 'app.js'), 'const = ;');
+  const badSyntax = run('reload-ui');
+  assert.notEqual(badSyntax.status, 0);
+  assert.equal(existsSync(hitFile), false);
+
+  writeFileSync(path.join(publicDir, 'app.js'), 'console.log("ok");');
+  const ok = run('reload-ui');
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, new RegExp(`SIGUSR2.*pid ${child.pid}`));
+
+  const hitDeadline = Date.now() + 2000;
+  while (!existsSync(hitFile) && Date.now() < hitDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(existsSync(hitFile), true, 'child should receive SIGUSR2');
+  assert.equal(readFileSync(hitFile, 'utf8'), 'ok');
 });

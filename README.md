@@ -42,10 +42,11 @@ For a first run, keep `PUBLISH_MODE=draft` and set `AUTO_DELIST_DRY_RUN=true`: d
 ```sh
 scripts/launchd.sh install      # start now, at login, and again after a crash
 scripts/launchd.sh status
+scripts/launchd.sh reload-ui    # hot-reload Web UI files without restarting
 scripts/launchd.sh uninstall
 ```
 
-Stop any copy running in a terminal first. The log is `data/app.log`. Run `install` again after moving this folder or changing Node, and to restart with a new `.env`.
+Stop any copy running in a terminal first. The log is `data/app.log`. Run `install` again after moving this folder or changing Node, and to restart with a new `.env`. Pure Web UI edits (`src/web/public/*` and `assets/icon.svg`) can be pushed with `reload-ui` (or `npm run reload-ui`) without interrupting active jobs.
 
 ## Using it
 

@@ -47,6 +47,12 @@ export function draftMessage(
   platforms: readonly Platform[] = DEFAULT_PLATFORMS,
   comp?: SoldComp,
 ): string {
+  const rawDesc = draft.description.trim();
+  const rawFlaws = draft.flaws?.trim() ?? '';
+  const description =
+    rawDesc && rawFlaws && !rawDesc.toLowerCase().includes(rawFlaws.toLowerCase())
+      ? `${rawDesc}\n\n${rawFlaws}`
+      : rawDesc || rawFlaws;
   const lines = [
     `${heading}:`,
     `Title: ${draft.title}`,
@@ -55,9 +61,8 @@ export function draftMessage(
     `Brand: ${draft.brand ?? 'none'}`,
     `Category: ${draft.categoryHint}`,
     `Shipping: ${draft.shippingTier}`,
-    `Flaws: ${draft.flaws ?? 'none'}`,
     ...(comp ? [formatCompLine(comp)] : []),
-    ...(draft.description.trim() ? ['', draft.description] : []),
+    ...(description ? ['', description] : []),
     '',
     ...(footer
       ? [footer]

@@ -502,18 +502,23 @@ export function parseImport(json: JsonObject, platform: Platform, requestedUrl: 
   if (problems.length > 0 || price === null || !condition) {
     return { status: 'error', url, platformItemId, detail: `Could not read the listing: ${problems.join('; ')}` };
   }
+  const rawDescription = (optionalString(json['description']) ?? title).slice(0, MAX_DESCRIPTION);
+  const rawFlaws = optionalString(json['flaws']);
+  const validFlaws = rawFlaws && !/^(no|none|no flaws)$/i.test(rawFlaws) ? rawFlaws.slice(0, 1000) : '';
+  const description =
+    rawDescription && validFlaws && !rawDescription.toLowerCase().includes(validFlaws.toLowerCase())
+      ? `${rawDescription}\n\n${validFlaws}`.slice(0, MAX_DESCRIPTION)
+      : (rawDescription || validFlaws).slice(0, MAX_DESCRIPTION);
   const draft: Draft = {
     title,
-    description: (optionalString(json['description']) ?? title).slice(0, MAX_DESCRIPTION),
+    description,
     price,
     condition,
     categoryHint: optionalString(json['categoryHint'])?.slice(0, 200) ?? 'Other',
     shippingTier: parseShipping(json['shippingTier']) ?? 'medium',
   };
   const brand = optionalString(json['brand']);
-  const flaws = optionalString(json['flaws']);
   if (brand && !/^(unbranded|no brand|generic)$/i.test(brand)) draft.brand = brand.slice(0, 100);
-  if (flaws && !/^(no|none|no flaws)$/i.test(flaws)) draft.flaws = flaws.slice(0, 1000);
   return { status, draft, url, platformItemId, photoUrls, detail };
 }
 

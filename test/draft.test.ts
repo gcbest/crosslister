@@ -28,9 +28,12 @@ test('finds JSON in fences, in prose, and next to stray braces', () => {
   assert.deepEqual(findJsonObjects('none'), []);
 });
 
+const { flaws: draftFlaws, ...draftBase } = DRAFT;
+const EXPECTED_DRAFT = { ...draftBase, description: `${DRAFT.description}\n\n${draftFlaws}` };
+
 test('creates a draft from fenced JSON, attaching the photos and note', async () => {
   const { writer, requests } = runner(`Here you go:\n\`\`\`json\n${JSON.stringify(DRAFT)}\n\`\`\``);
-  assert.deepEqual(await writer.create(['/p/1.jpg', '/p/2.jpg'], '$45, "scuffed"'), DRAFT);
+  assert.deepEqual(await writer.create(['/p/1.jpg', '/p/2.jpg'], '$45, "scuffed"'), EXPECTED_DRAFT);
   assert.deepEqual(requests[0]!.files, ['/p/1.jpg', '/p/2.jpg']);
   assert.equal(requests[0]!.agent, 'crosslister-draft');
   assert.equal(requests[0]!.model, 'a/b');
@@ -79,11 +82,12 @@ test('validation coerces close values', () => {
   assert.equal(parseShipping('medium (1-5 lb)'), 'medium');
   assert.equal(parseShipping('heavy (over 5 lb)'), 'heavy');
   assert.equal(validateDraft({ ...DRAFT, shippingTier: 'small (under 1 lb)' }).shippingTier, 'small');
-  assert.equal(validateDraft({ ...DRAFT, description: '' }).description, '');
-  assert.equal(validateDraft({ ...DRAFT, description: undefined }).description, '');
+  assert.equal(validateDraft({ ...DRAFT, description: '' }).description, DRAFT.flaws);
+  assert.equal(validateDraft({ ...DRAFT, description: undefined }).description, DRAFT.flaws);
+  assert.equal(validateDraft({ ...DRAFT, description: '', flaws: undefined }).description, '');
   assert.match(createPrompt(''), /"shippingTier": "small \| medium \| heavy"/);
-  assert.match(createPrompt(''), /do not include a description/i);
-  assert.doesNotMatch(createPrompt(''), /"description":/);
+  assert.match(createPrompt(''), /"description":/);
+  assert.doesNotMatch(createPrompt(''), /"flaws":/);
 });
 
 test('validation rejects what it cannot fix', () => {
@@ -111,7 +115,7 @@ test('escalates through configured draft models until one succeeds', async () =>
     timeoutMs: 1000,
     log: (message) => logs.push(message),
   });
-  assert.deepEqual(await writer.create(['/p/1.jpg'], ''), DRAFT);
+  assert.deepEqual(await writer.create(['/p/1.jpg'], ''), EXPECTED_DRAFT);
   assert.deepEqual(attempted, ['google/free', 'opencode/free', 'opencode/paid']);
   assert.equal(logs.length, 2);
   assert.match(logs[0]!, /google\/free failed \(429 rate limited\); escalating to opencode\/free/);

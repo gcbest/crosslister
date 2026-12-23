@@ -6,6 +6,8 @@ LABEL="com.slack-crosslister"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOG="$REPO/data/app.log"
+LOCK="$REPO/data/app.lock"
+UI_RELOAD_PID="$REPO/data/.ui-reload.pid"
 DOMAIN="gui/$(id -u)"
 
 fail() {
@@ -109,10 +111,45 @@ status() {
   echo "Log: $LOG"
 }
 
+reload_ui() {
+  local node
+  node="$(find_node)"
+  local file
+  for file in \
+    "$REPO/src/web/public/index.html" \
+    "$REPO/src/web/public/styles.css" \
+    "$REPO/src/web/public/app.js" \
+    "$REPO/src/web/public/manifest.webmanifest" \
+    "$REPO/assets/icon.svg"
+  do
+    [ -f "$file" ] || fail "Missing Web UI file: $file"
+  done
+  "$node" --check "$REPO/src/web/public/app.js"
+  [ -f "$LOCK" ] || fail "Crosslister is not running ($LOCK not found)."
+  local pid
+  pid="$(tr -d '\r\n ' < "$LOCK")"
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null || fail "Crosslister is not running (stale PID in $LOCK)."
+  local cmd
+  cmd="$(/bin/ps -p "$pid" -o command= 2>/dev/null || true)"
+  case "$cmd" in
+    *"src/index.ts"* | *"$REPO"*) ;;
+    *) fail "PID $pid in $LOCK does not appear to be Crosslister." ;;
+  esac
+  local cap_pid=""
+  if [ -f "$UI_RELOAD_PID" ]; then
+    cap_pid="$(tr -d '\r\n ' < "$UI_RELOAD_PID")"
+  fi
+  [ "$cap_pid" = "$pid" ] || fail "Running Crosslister (pid $pid) does not support hot UI reload yet. Restart it once when idle (scripts/launchd.sh install) to enable reload-ui."
+  kill -USR2 "$pid"
+  echo "Sent SIGUSR2 to Crosslister (pid $pid) to reload Web UI assets."
+  echo "Log: $LOG"
+}
+
 case "${1:-}" in
   install | uninstall | status) "$1" ;;
+  reload-ui) reload_ui ;;
   *)
-    echo "Usage: scripts/launchd.sh install | uninstall | status" >&2
+    echo "Usage: scripts/launchd.sh install | uninstall | status | reload-ui" >&2
     exit 2
     ;;
 esac

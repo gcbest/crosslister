@@ -11,7 +11,8 @@
     "start": "node src/index.ts",
     "check": "node src/index.ts --check",
     "test": "node --test \"test/**/*.test.ts\"",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "reload-ui": "scripts/launchd.sh reload-ui"
   },
   "dependencies": {},
   "devDependencies": {
