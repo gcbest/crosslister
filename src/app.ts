@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { rm } from 'node:fs/promises';
+import { rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import {
   applyDraftEdits,
@@ -13,7 +13,7 @@ import { cleanTitle, parseCondition, parsePrice, parseShipping } from './draft.t
 import { channelHelp, draftMessage, isOpen, listingStage, photoList, platformLines } from './messages.ts';
 import { OpencodeShutdownError } from './opencode.ts';
 import { nextPhotoIndex, savePhotoBuffers, savePhotos } from './photos.ts';
-import type { UploadedPhoto } from './photos.ts';
+import type { PhotoOptimizeOptions, UploadedPhoto } from './photos.ts';
 import {
   DEFAULT_PLATFORMS,
   formatPlatformList,
@@ -61,6 +61,14 @@ export interface AppOptions {
   /** Also check configured marketplaces for sales of items created outside Crosslister. */
   watchUntrackedSales?: boolean;
   dataDir: string;
+  /** Max pixel length of the long edge on ingested photos (0 disables resize/compression). */
+  photoMaxDimension?: number;
+  /** macOS `sips` JPEG quality (1-100) for ingested photos. */
+  photoJpegQuality?: number;
+  /** Days after a listing is sold/delisted/cancelled before pruning non-cover photos (0 disables). */
+  pruneClosedPhotosDays?: number;
+  /** How often closed-listing photos are checked for pruning. Default 1 hour. */
+  photoPruneIntervalMs?: number;
   /** How often owed delists are retried, whatever the sale-check interval. Default 5 minutes. */
   delistRetryMs?: number;
   /** Clock override for testing scheduled sale-check times. */
@@ -100,9 +108,32 @@ export interface AppDeps {
   onUserMessage?: (event: UserMessageEvent) => void;
 }
 
+export const DEFAULT_PRUNE_CLOSED_PHOTOS_DAYS = 3;
+export const PHOTO_PRUNE_INTERVAL_MS = 60 * 60_000;
+const DAY_MS = 86_400_000;
 const DELIST_RETRY_MS = 5 * 60_000;
 const SCHEDULE_POLL_CAP_MS = 60_000;
 const GMAIL_ALERT = 'gmail:fatal';
+
+/** Returns when a closed listing became closed (ms since epoch), or undefined if it is not eligible for pruning. */
+export function closedAtMs(listing: Listing): number | undefined {
+  if (!['sold', 'delisted', 'cancelled'].includes(listing.status) || isOpen(listing)) return undefined;
+  let ts = NaN;
+  if (listing.status === 'sold') {
+    const sold = Date.parse(listing.soldAt ?? '');
+    ts = Number.isFinite(sold) ? sold : Date.parse(listing.updatedAt);
+  } else if (listing.status === 'delisted') {
+    let latest = -Infinity;
+    for (const platform of listingPlatforms(listing)) {
+      const parsed = Date.parse(listing.platforms[platform]?.delistedAt ?? '');
+      if (Number.isFinite(parsed) && parsed > latest) latest = parsed;
+    }
+    ts = Number.isFinite(latest) ? latest : Date.parse(listing.updatedAt);
+  } else {
+    ts = Date.parse(listing.updatedAt);
+  }
+  return Number.isFinite(ts) ? ts : undefined;
+}
 
 /** Returns the earliest local Date strictly after `now` matching one of the `HH:MM` times. */
 export function nextScheduledRun(times: readonly string[], now: Date): Date {
@@ -138,6 +169,8 @@ export class App {
   #syncTimer: NodeJS.Timeout | undefined;
   #scheduleTimer: NodeJS.Timeout | undefined;
   #delistTimer: NodeJS.Timeout | undefined;
+  #pruneTimer: NodeJS.Timeout | undefined;
+  #pruning = false;
   #stopped = false;
 
   constructor(options: AppOptions, deps: AppDeps) {
@@ -168,6 +201,16 @@ export class App {
     const retry = () => this.#run('delist retry', () => this.#sales.retryFailedDelists());
     this.#delistTimer = setInterval(retry, this.#options.delistRetryMs ?? DELIST_RETRY_MS);
     retry();
+
+    const pruneDays = this.#options.pruneClosedPhotosDays ?? DEFAULT_PRUNE_CLOSED_PHOTOS_DAYS;
+    if (pruneDays > 0) {
+      const prune = () =>
+        this.#run('photo prune', async () => {
+          await this.pruneClosedPhotos();
+        });
+      this.#pruneTimer = setInterval(prune, this.#options.photoPruneIntervalMs ?? PHOTO_PRUNE_INTERVAL_MS);
+      prune();
+    }
   }
 
   #armSchedule(target: Date): void {
@@ -196,6 +239,69 @@ export class App {
     clearInterval(this.#syncTimer);
     clearTimeout(this.#scheduleTimer);
     clearInterval(this.#delistTimer);
+    clearInterval(this.#pruneTimer);
+  }
+
+  /** Deletes non-cover photos for closed listings older than `pruneClosedPhotosDays`, preserving `updatedAt`. */
+  async pruneClosedPhotos(): Promise<{ listings: number; photosRemoved: number; bytesFreed: number }> {
+    const pruneDays = this.#options.pruneClosedPhotosDays ?? DEFAULT_PRUNE_CLOSED_PHOTOS_DAYS;
+    if (pruneDays <= 0 || this.#pruning) return { listings: 0, photosRemoved: 0, bytesFreed: 0 };
+    this.#pruning = true;
+    let listingsPruned = 0;
+    let photosRemoved = 0;
+    let bytesFreed = 0;
+    try {
+      const cutoffMs = this.#now().getTime() - pruneDays * DAY_MS;
+      const candidates = this.#deps.store.all().filter((listing) => {
+        if (listing.photos.length <= 1) return false;
+        const closed = closedAtMs(listing);
+        return closed !== undefined && closed <= cutoffMs;
+      });
+      for (const candidate of candidates) {
+        await this.#inListing(candidate.id, async () => {
+          let removed: string[] = [];
+          try {
+            await this.#deps.store.update(
+              candidate.id,
+              (entry) => {
+                if (entry.photos.length <= 1) return;
+                const closed = closedAtMs(entry);
+                if (closed === undefined || closed > cutoffMs) return;
+                const cover = entry.photos[0]!;
+                removed = entry.photos.slice(1).filter((file) => file !== cover);
+                entry.photos = [cover];
+              },
+              { touch: false },
+            );
+          } catch {
+            return;
+          }
+          if (removed.length === 0) return;
+          listingsPruned += 1;
+          photosRemoved += removed.length;
+          for (const file of removed) {
+            try {
+              bytesFreed += (await stat(file)).size;
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+                this.#deps.log(`Could not stat pruned photo ${file}: ${error instanceof Error ? error.message : String(error)}`);
+              }
+            }
+            await rm(file, { force: true }).catch((error: unknown) => {
+              this.#deps.log(`Could not delete pruned photo ${file}: ${error instanceof Error ? error.message : String(error)}`);
+            });
+          }
+        });
+      }
+      if (photosRemoved > 0) {
+        this.#deps.log(
+          `Pruned ${photosRemoved} non-cover photo(s) from ${listingsPruned} closed listing(s) (freed ${(bytesFreed / (1024 * 1024)).toFixed(2)} MB).`,
+        );
+      }
+      return { listings: listingsPruned, photosRemoved, bytesFreed };
+    } finally {
+      this.#pruning = false;
+    }
   }
 
   /** One background sale check, as the timer does it. */
@@ -255,7 +361,7 @@ export class App {
     const now = new Date().toISOString();
     const id = `${now.slice(0, 10)}-${randomBytes(4).toString('hex')}`;
     const directory = path.join(this.#options.dataDir, 'photos', id);
-    const saved = await savePhotoBuffers(files, directory, this.#deps.log);
+    const saved = await savePhotoBuffers(files, directory, this.#deps.log, 0, this.#photoOptimizeOptions());
     if (saved.photos.length === 0) {
       throw new Error(`No photo could be saved. ${saved.failures[0] ?? ''}`.trim());
     }
@@ -392,7 +498,7 @@ export class App {
         return;
       }
       const directory = path.join(this.#options.dataDir, 'photos', current.id);
-      const saved = await savePhotoBuffers(photos, directory, this.#deps.log, nextPhotoIndex(current.photos));
+      const saved = await savePhotoBuffers(photos, directory, this.#deps.log, nextPhotoIndex(current.photos), this.#photoOptimizeOptions());
       if (saved.failures.length > 0) {
         await this.#say(`Skipped ${saved.failures.length} photo(s):\n${saved.failures.join('\n')}`, current.id);
       }
@@ -1149,6 +1255,8 @@ export class App {
       directory,
       this.#images,
       log,
+      0,
+      this.#photoOptimizeOptions(),
     );
     if (imported.photos.length === 0) {
       return this.#importFailed(listingId, {
@@ -1168,7 +1276,7 @@ export class App {
             : `Left out ${extraPhotos.length - files.length} attached photo(s): target sites take at most ${max}.`,
         );
       }
-      const attached = await savePhotoBuffers(files, directory, log, nextPhotoIndex(photos));
+      const attached = await savePhotoBuffers(files, directory, log, nextPhotoIndex(photos), this.#photoOptimizeOptions());
       failures.push(...attached.failures);
       photos = [...photos, ...attached.photos];
     }
@@ -1605,6 +1713,13 @@ export class App {
   }
 
   // ---- Plumbing --------------------------------------------------------------------------------
+
+  #photoOptimizeOptions(): PhotoOptimizeOptions {
+    return {
+      ...(this.#options.photoMaxDimension !== undefined ? { maxDimension: this.#options.photoMaxDimension } : {}),
+      ...(this.#options.photoJpegQuality !== undefined ? { jpegQuality: this.#options.photoJpegQuality } : {}),
+    };
+  }
 
   #recordUserMessage(text: string, listingId?: string): void {
     try {

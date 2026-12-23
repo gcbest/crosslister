@@ -2,12 +2,14 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { DEFAULT_PRUNE_CLOSED_PHOTOS_DAYS } from './app.ts';
 import {
   DEFAULT_DECISIONS_MIN_CONFIDENCE,
   DEFAULT_GEMINI_DECISIONS_MODEL,
   resolveGeminiDecisionsApiKey,
 } from './gemini-decisions.ts';
 import type { ApiKeySource } from './gemini-decisions.ts';
+import { DEFAULT_PHOTO_JPEG_QUALITY, DEFAULT_PHOTO_MAX_DIMENSION } from './photos.ts';
 import { ALL_PLATFORMS, DEFAULT_PLATFORMS, parsePlatformList } from './platforms.ts';
 import type { Platform, PublishMode } from './types.ts';
 
@@ -68,6 +70,12 @@ export interface Config {
   compTimeoutMs: number;
   browserTimeoutMs: number;
   dataDir: string;
+  /** Max pixel length of the long edge on ingested photos (0 disables resize/compression). */
+  photoMaxDimension: number;
+  /** macOS `sips` JPEG quality (1-100) for ingested photos. */
+  photoJpegQuality: number;
+  /** Days after a listing is sold/delisted/cancelled before pruning non-cover photos (0 disables). */
+  pruneClosedPhotosDays: number;
   gmail?: GmailConfig;
   geminiDecisions: GeminiDecisionsConfig;
 }
@@ -217,6 +225,9 @@ export function loadConfig(env: Env = process.env): Config {
     compTimeoutMs: number('OPENCODE_COMP_TIMEOUT_SECONDS', 60, 10, 600) * 1000,
     browserTimeoutMs: number('OPENCODE_BROWSER_TIMEOUT_MINUTES', 20, 1, 120) * 60_000,
     dataDir: path.resolve(PROJECT_ROOT, get('DATA_DIR') || 'data'),
+    photoMaxDimension: number('PHOTO_MAX_DIMENSION', DEFAULT_PHOTO_MAX_DIMENSION, 0, 8000),
+    photoJpegQuality: number('PHOTO_JPEG_QUALITY', DEFAULT_PHOTO_JPEG_QUALITY, 1, 100),
+    pruneClosedPhotosDays: number('PRUNE_CLOSED_PHOTOS_DAYS', DEFAULT_PRUNE_CLOSED_PHOTOS_DAYS, 0, 3650),
     gmail,
     geminiDecisions: {
       enabled: decisionsEnabled && Boolean(resolvedDecisionsKey),

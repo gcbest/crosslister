@@ -129,6 +129,9 @@ async function main(): Promise<void> {
       dryRun: config.autoDelistDryRun,
       watchUntrackedSales: config.watchUntrackedSales,
       dataDir: config.dataDir,
+      photoMaxDimension: config.photoMaxDimension,
+      photoJpegQuality: config.photoJpegQuality,
+      pruneClosedPhotosDays: config.pruneClosedPhotosDays,
     },
     {
       post: async (text, listingId) => {
@@ -243,8 +246,13 @@ async function main(): Promise<void> {
       ? ' Untracked sales: dry run.'
       : ' Untracked sales: auto-delist.'
     : '';
+  const photoNote =
+    config.photoMaxDimension > 0
+      ? ` Photos: max ${config.photoMaxDimension}px q=${config.photoJpegQuality}.`
+      : ' Photos: resize off.';
+  const pruneNote = config.pruneClosedPhotosDays > 0 ? ` Prune closed photos: after ${config.pruneClosedPhotosDays}d.` : ' Prune closed photos: off.';
   log(
-    `Platforms: ${config.platforms.join(', ')}. Publish mode: ${config.publishMode}. Sale checks: ${checks}. Status sync: ${statusSync}.${decisionsNote}${gmailNote}${config.autoDelistDryRun ? ' Automatic delisting is a dry run.' : ''}${untrackedNote}`,
+    `Platforms: ${config.platforms.join(', ')}. Publish mode: ${config.publishMode}. Sale checks: ${checks}. Status sync: ${statusSync}.${photoNote}${pruneNote}${decisionsNote}${gmailNote}${config.autoDelistDryRun ? ' Automatic delisting is a dry run.' : ''}${untrackedNote}`,
   );
 }
 

@@ -32,6 +32,9 @@ test('config defaults', () => {
   assert.equal(config.autoDelistDryRun, false);
   assert.equal(config.watchUntrackedSales, false);
   assert.match(config.dataDir, /data$/);
+  assert.equal(config.photoMaxDimension, 1600);
+  assert.equal(config.photoJpegQuality, 60);
+  assert.equal(config.pruneClosedPhotosDays, 3);
 });
 
 test('config overrides', () => {
@@ -45,6 +48,9 @@ test('config overrides', () => {
     AUTO_DELIST_DRY_RUN: 'true',
     WATCH_UNTRACKED_SALES: 'true',
     OPENCODE_BIN: '/x/opencode',
+    PHOTO_MAX_DIMENSION: '2048',
+    PHOTO_JPEG_QUALITY: '72',
+    PRUNE_CLOSED_PHOTOS_DAYS: '7',
     OPENCODE_DRAFT_MODEL: ' google/gemini-4-hydrogen , opencode/deepseek-v4.1-flash-free, , google/gemini-4-hydrogen, opencode/deepseek-v4.1-flash ',
     OPENCODE_BROWSER_MODEL: 'google/gemini-3.8-flash, opencode/deepseek-v4.1-flash-free, opencode/deepseek-v4.1-flash',
   });
@@ -55,6 +61,9 @@ test('config overrides', () => {
   assert.equal(config.autoDelistDryRun, true);
   assert.equal(config.watchUntrackedSales, true);
   assert.equal(config.opencodeBin, '/x/opencode');
+  assert.equal(config.photoMaxDimension, 2048);
+  assert.equal(config.photoJpegQuality, 72);
+  assert.equal(config.pruneClosedPhotosDays, 7);
   assert.deepEqual(config.draftModels, [
     'google/gemini-4-hydrogen',
     'opencode/deepseek-v4.1-flash-free',
@@ -81,9 +90,12 @@ test('config reports every problem at once, without echoing secrets', () => {
         STATUS_SYNC_INTERVAL_MINUTES: '9999',
         AUTO_DELIST_DRY_RUN: 'yep',
         WATCH_UNTRACKED_SALES: 'maybe',
+        PHOTO_MAX_DIMENSION: '-1',
+        PHOTO_JPEG_QUALITY: '101',
+        PRUNE_CLOSED_PHOTOS_DAYS: '-2',
       }),
     (error: Error) => {
-      for (const key of ['WEB_PORT', 'WEB_HOST', 'WEB_PASSWORD', 'PUBLISH_MODE', 'SALE_CHECK_INTERVAL_MINUTES', 'STATUS_SYNC_INTERVAL_MINUTES', 'AUTO_DELIST_DRY_RUN', 'WATCH_UNTRACKED_SALES']) {
+      for (const key of ['WEB_PORT', 'WEB_HOST', 'WEB_PASSWORD', 'PUBLISH_MODE', 'SALE_CHECK_INTERVAL_MINUTES', 'STATUS_SYNC_INTERVAL_MINUTES', 'AUTO_DELIST_DRY_RUN', 'WATCH_UNTRACKED_SALES', 'PHOTO_MAX_DIMENSION', 'PHOTO_JPEG_QUALITY', 'PRUNE_CLOSED_PHOTOS_DAYS']) {
         assert.match(error.message, new RegExp(key));
       }
       assert.doesNotMatch(error.message, /secretwebpass/);

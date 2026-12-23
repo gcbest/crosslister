@@ -12,7 +12,8 @@
     "check": "node src/index.ts --check",
     "test": "node --test \"test/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
-    "reload-ui": "scripts/launchd.sh reload-ui"
+    "reload-ui": "scripts/launchd.sh reload-ui",
+    "optimize-photos": "node scripts/optimize-photos.ts"
   },
   "dependencies": {},
   "devDependencies": {

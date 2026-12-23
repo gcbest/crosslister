@@ -161,12 +161,12 @@ export class ListingStore {
   }
 
   /** Read-modify-write under the write lock, so callers can check and claim in one step. */
-  async update(id: string, change: (listing: Listing) => void): Promise<Listing> {
+  async update(id: string, change: (listing: Listing) => void, options?: { touch?: boolean }): Promise<Listing> {
     return this.#write((data) => {
       const listing = data.listings.find((candidate) => candidate.id === id);
       if (!listing) throw new Error(`Unknown listing ${id}`);
       change(listing);
-      listing.updatedAt = new Date().toISOString();
+      if (options?.touch !== false) listing.updatedAt = new Date().toISOString();
       return structuredClone(listing);
     });
   }
