@@ -416,6 +416,22 @@ function formatTime(iso) {
   }
 }
 
+function formatDateTime(iso) {
+  try {
+    const d = new Date(iso);
+    const sameYear = d.getFullYear() === new Date().getFullYear();
+    return d.toLocaleString([], {
+      month: 'short',
+      day: 'numeric',
+      ...(sameYear ? {} : { year: 'numeric' }),
+      hour: 'numeric',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
 function statusPillClass(status) {
   switch (status) {
     case 'published':
@@ -3771,7 +3787,7 @@ function populateActivityList(container, listingId, countBadge = document.getEle
     const item = el('div', { className: `activity-item ${entry.role}` }, [
       el('div', { className: 'activity-meta' }, [
         el('span', { text: entry.role === 'user' ? 'You' : 'Crosslister' }),
-        el('span', { text: formatTime(entry.at) }),
+        el('span', { text: formatDateTime(entry.at) }),
       ]),
       el('div', {}, [linkifiedText(entry.text)]),
       itemListing
