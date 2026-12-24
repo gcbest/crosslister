@@ -144,14 +144,14 @@ test('Etsy URLs, item IDs, image hosts, photo upscaling, prompts, and Gmail sale
   assert.equal(classifySaleEmail({ from: 'Etsy Transactions <transaction@etsy.com>', subject: 'You made a sale on Etsy!' }, 'INBOX'), 'etsy');
   assert.equal(
     classifySaleEmail(
-      { from: 'Etsy Transactions <transaction@etsy.com>', subject: 'You made a sale on Etsy - Ship by Dec 24 - [$46.08, Order #4289722320]' },
+      { from: 'Etsy Transactions <transaction@etsy.com>', subject: 'You made a sale on Etsy - Ship by Dec 24 - [$46.08, Order #1234567890]' },
       'INBOX',
     ),
     'etsy',
   );
   assert.equal(
     classifySaleEmail(
-      { from: 'Etsy <noreply@mail.etsy.com>', subject: 'Zakiya, congrats on your first sale! Here are your order details.' },
+      { from: 'Etsy <noreply@mail.etsy.com>', subject: 'Alex, congrats on your first sale! Here are your order details.' },
       'INBOX',
     ),
     'etsy',

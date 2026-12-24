@@ -254,7 +254,7 @@ test('classifies eBay and Mercari sold emails accurately in INBOX vs dedicated l
   // Non-sale emails in INBOX are ignored
   assert.equal(classifySaleEmail({ from: 'eBay <ebay@ebay.com>', subject: 'A buyer sent you an offer!' }, 'INBOX'), null);
   assert.equal(classifySaleEmail({ from: 'eBay <ebay@ebay.com>', subject: "Your listing didn't sell" }, 'INBOX'), null);
-  assert.equal(classifySaleEmail({ from: 'eBay <ebay@ebay.com>', subject: 'Order 14-15267-17253 has been refunded' }, 'INBOX'), null);
+  assert.equal(classifySaleEmail({ from: 'eBay <ebay@ebay.com>', subject: 'Order 01-23456-78901 has been refunded' }, 'INBOX'), null);
   assert.equal(classifySaleEmail({ from: 'eBay <ebay@ebay.com>', subject: 'You successfully canceled an order' }, 'INBOX'), null);
   assert.equal(classifySaleEmail({ from: 'Mercari <no-reply@mercari.com>', subject: 'Someone liked your item' }, 'INBOX'), null);
   assert.equal(
