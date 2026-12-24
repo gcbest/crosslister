@@ -2321,7 +2321,7 @@ function renderListingCard(listing) {
             priceText ? el('span', { className: 'price-text', text: priceText }) : null,
             el('span', {
               className: 'muted',
-              text: `${listing.photos.length} photo${listing.photos.length === 1 ? '' : 's'} · ${formatTime(listing.updatedAt)}`,
+              text: `${listing.photos.length} photo${listing.photos.length === 1 ? '' : 's'}`,
             }),
           ]),
           badges,
