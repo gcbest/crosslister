@@ -4,7 +4,7 @@ import { copyFile, mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { loadConfig, loadEnvFile, PROJECT_ROOT } from '../src/config.ts';
-import { DEFAULT_PHOTO_JPEG_QUALITY, DEFAULT_PHOTO_MAX_DIMENSION, optimizePhoto } from '../src/photos.ts';
+import { DEFAULT_PHOTO_JPEG_QUALITY, DEFAULT_PHOTO_MAX_DIMENSION, optimizePhoto, removePhotoThumbnail } from '../src/photos.ts';
 import { ListingStore } from '../src/store.ts';
 import type { Listing, Logger } from '../src/types.ts';
 
@@ -130,7 +130,9 @@ export async function optimizeExistingPhotos(options: OptimizeExistingOptions): 
           summary.afterBytes += result.afterBytes;
           if (result.changed) {
             summary.optimized += 1;
+            await removePhotoThumbnail(resolved);
             if (result.file !== resolved) {
+              await removePhotoThumbnail(result.file);
               summary.renamed += 1;
               renames.set(resolved, result.file);
             }

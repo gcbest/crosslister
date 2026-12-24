@@ -10,9 +10,23 @@ import type { Logger } from './types.ts';
 export const DEFAULT_PHOTO_MAX_DIMENSION = 1600;
 /** macOS `sips` formatOptions scale (~libjpeg Q=84 on typical photos). */
 export const DEFAULT_PHOTO_JPEG_QUALITY = 60;
+export const THUMBS_DIR_NAME = '.thumbs';
+export const DEFAULT_THUMB_MAX_DIMENSION = 400;
+export const DEFAULT_THUMB_JPEG_QUALITY = 55;
+const MAX_CONCURRENT_THUMBS = 4;
+const SMALL_PHOTO_SKIP_THUMB_BYTES = 32 * 1024;
 
 export interface PhotoOptimizeOptions {
   /** Max pixel length of the long edge (0 disables resizing and JPEG compression). */
+  maxDimension?: number;
+  /** macOS `sips` JPEG quality (1-100). */
+  jpegQuality?: number;
+  /** Override path to `sips` (mainly for testing). */
+  sipsBin?: string;
+}
+
+export interface PhotoThumbOptions {
+  /** Max pixel length of the long edge (0 disables thumbnails). */
   maxDimension?: number;
   /** macOS `sips` JPEG quality (1-100). */
   jpegQuality?: number;
@@ -230,4 +244,144 @@ function makeTempPhotoPath(targetFile: string, ext: string): string {
     path.dirname(targetFile),
     `.${path.basename(targetFile)}.${process.pid}.${randomBytes(4).toString('hex')}.tmp.${ext}`,
   );
+}
+
+/** Deterministic cache path for a photo's thumbnail inside `<photoDir>/.thumbs/`. */
+export function thumbnailPath(sourceFile: string): string {
+  const resolved = path.resolve(sourceFile);
+  const ext = path.extname(resolved).toLowerCase();
+  const base = path.basename(resolved, path.extname(resolved));
+  const thumbExt = ext === '.png' ? '.png' : '.jpg';
+  return path.join(path.dirname(resolved), THUMBS_DIR_NAME, `${base}${thumbExt}`);
+}
+
+/** Best-effort removal of a cached thumbnail when its source photo is deleted or modified. */
+export async function removePhotoThumbnail(sourceFile: string): Promise<void> {
+  await rm(thumbnailPath(sourceFile), { force: true }).catch(() => {});
+}
+
+let activeThumbJobs = 0;
+const thumbWaiters: (() => void)[] = [];
+const inFlightThumbs = new Map<string, Promise<string | null>>();
+
+async function withThumbSlot<T>(work: () => Promise<T>): Promise<T> {
+  if (activeThumbJobs >= MAX_CONCURRENT_THUMBS) {
+    await new Promise<void>((resolve) => {
+      thumbWaiters.push(resolve);
+    });
+  }
+  activeThumbJobs += 1;
+  try {
+    return await work();
+  } finally {
+    activeThumbJobs -= 1;
+    const next = thumbWaiters.shift();
+    if (next) next();
+  }
+}
+
+async function isFreshThumbnail(target: string, sourceMtimeMs: number): Promise<boolean> {
+  try {
+    const thumbStat = await stat(target);
+    return thumbStat.size > 0 && thumbStat.mtimeMs >= sourceMtimeMs;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Generates (or reuses) a cached thumbnail under `<photoDir>/.thumbs/` via macOS `sips`.
+ * Returns `null` if thumbnails are disabled, unsupported, invalid, or no smaller than the original.
+ */
+export async function ensurePhotoThumbnail(
+  sourceFile: string,
+  options: PhotoThumbOptions = {},
+  log: Logger = () => {},
+): Promise<string | null> {
+  const resolved = path.resolve(sourceFile);
+  const ext = path.extname(resolved).toLowerCase();
+  if (ext === '.gif') return null;
+
+  const maxDimension = options.maxDimension ?? DEFAULT_THUMB_MAX_DIMENSION;
+  const jpegQuality = options.jpegQuality ?? DEFAULT_THUMB_JPEG_QUALITY;
+  const sipsBin = options.sipsBin ?? '/usr/bin/sips';
+  if (maxDimension <= 0) return null;
+
+  let sourceStat: Awaited<ReturnType<typeof stat>>;
+  try {
+    sourceStat = await stat(resolved);
+  } catch {
+    return null;
+  }
+
+  const target = thumbnailPath(resolved);
+  if (await isFreshThumbnail(target, sourceStat.mtimeMs)) {
+    return target;
+  }
+
+  const key = `${resolved}:${maxDimension}:${jpegQuality}:${sipsBin}`;
+  const existing = inFlightThumbs.get(key);
+  if (existing) return existing;
+
+  const task = withThumbSlot(async (): Promise<string | null> => {
+    let latestSourceStat: Awaited<ReturnType<typeof stat>>;
+    try {
+      latestSourceStat = await stat(resolved);
+    } catch {
+      return null;
+    }
+    if (await isFreshThumbnail(target, latestSourceStat.mtimeMs)) {
+      return target;
+    }
+
+    let pixelWidth = 0;
+    let pixelHeight = 0;
+    try {
+      const { stdout } = await execFileAsync(
+        sipsBin,
+        ['-g', 'pixelWidth', '-g', 'pixelHeight', resolved],
+        { timeout: 15_000 },
+      );
+      const widthMatch = /pixelWidth:\s*(\d+)/.exec(stdout);
+      const heightMatch = /pixelHeight:\s*(\d+)/.exec(stdout);
+      if (!widthMatch || !heightMatch) return null;
+      pixelWidth = Number(widthMatch[1]);
+      pixelHeight = Number(heightMatch[1]);
+      if (!(pixelWidth > 0 && pixelHeight > 0)) return null;
+    } catch {
+      return null;
+    }
+
+    const needsResize = Math.max(pixelWidth, pixelHeight) > maxDimension;
+    if (!needsResize && latestSourceStat.size <= SMALL_PHOTO_SKIP_THUMB_BYTES) return null;
+
+    const keepPng = ext === '.png';
+    const targetFormat = keepPng ? 'png' : 'jpeg';
+    const finalExt = keepPng ? 'png' : 'jpg';
+    const tempOut = makeTempPhotoPath(target, finalExt);
+
+    try {
+      await mkdir(path.dirname(target), { recursive: true });
+      const args: string[] = [];
+      if (needsResize) args.push('-Z', String(maxDimension));
+      args.push('-s', 'format', targetFormat);
+      if (targetFormat === 'jpeg') args.push('-s', 'formatOptions', String(jpegQuality));
+      args.push(resolved, '--out', tempOut);
+      await execFileAsync(sipsBin, args, { timeout: 15_000 });
+      const afterBytes = (await stat(tempOut)).size;
+      if (afterBytes <= 0 || afterBytes >= latestSourceStat.size) return null;
+      await rename(tempOut, target);
+      return target;
+    } catch (error) {
+      log(`Could not generate thumbnail for ${path.basename(resolved)}: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    } finally {
+      await rm(tempOut, { force: true }).catch(() => {});
+    }
+  }).finally(() => {
+    inFlightThumbs.delete(key);
+  });
+
+  inFlightThumbs.set(key, task);
+  return task;
 }

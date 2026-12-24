@@ -148,3 +148,29 @@ test('externalSalesState seeds, deduplicates, caps at 500, survives reload, and 
   await reloaded.load();
   assert.deepEqual(reloaded.externalSalesState('ebay'), state);
 });
+
+test('peek returns O(1) indexed live listing and stays consistent across load, insert, update, and delete', async (t) => {
+  const file = path.join(tempDir(t), 'l.json');
+  const store = new ListingStore(file);
+  assert.equal(store.peek('one'), undefined);
+
+  await store.insert(makeListing({ id: 'one', status: 'review' }));
+  await store.insert(makeListing({ id: 'two', status: 'listed' }));
+  assert.equal(store.peek('one')?.status, 'review');
+  assert.equal(store.peek('one'), store.peek('one'));
+  assert.equal(store.peek('missing'), undefined);
+
+  await store.update('one', (entry) => {
+    entry.status = 'listed';
+  });
+  assert.equal(store.peek('one')?.status, 'listed');
+
+  await store.delete('one');
+  assert.equal(store.peek('one'), undefined);
+  assert.equal(store.peek('two')?.status, 'listed');
+
+  const reloaded = new ListingStore(file);
+  await reloaded.load();
+  assert.equal(reloaded.peek('one'), undefined);
+  assert.equal(reloaded.peek('two')?.id, 'two');
+});

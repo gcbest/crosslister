@@ -3,15 +3,17 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import type { Server as HttpsServer } from 'node:https';
-import { readFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { createReadStream, readFileSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { networkInterfaces } from 'node:os';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
 import type { App, DraftPatch } from '../app.ts';
 import { PROJECT_ROOT } from '../config.ts';
 import { isOpen, listingStage } from '../messages.ts';
+import { ensurePhotoThumbnail } from '../photos.ts';
 import {
   ALL_PLATFORMS,
   getPlatform,
@@ -62,6 +64,7 @@ export interface WebPhoto {
   index: number;
   filename: string;
   url: string;
+  thumbUrl: string;
 }
 
 export interface WebPlatformState extends PlatformState {
@@ -94,6 +97,7 @@ export interface WebListing {
 
 export interface WebStateSnapshot {
   uiVersion: string;
+  stateRev: number;
   config: {
     platforms: Platform[];
     allPlatforms: { id: Platform; name: string; maxPhotos: number; appName: string; draftLabel: string; androidPackage: string }[];
@@ -137,14 +141,21 @@ export interface WebServerOptions {
   heartbeatMs?: number;
 }
 
+interface PreparedAsset {
+  raw: Buffer;
+  gzip: Buffer | null;
+  br: Buffer | null;
+  etagBase: string;
+}
+
 interface UiBundle {
   version: string;
   assets: {
-    html: string;
-    css: string;
-    js: string;
-    manifest: string;
-    icon: string;
+    html: PreparedAsset;
+    css: PreparedAsset;
+    js: PreparedAsset;
+    manifest: PreparedAsset;
+    icon: PreparedAsset;
   };
 }
 
@@ -190,10 +201,12 @@ export function serializeListing(listing: Listing, preferredPlatforms: readonly 
     note: listing.note,
     photos: listing.photos.map((filePath, idx) => {
       const filename = path.basename(filePath);
+      const url = `/api/listings/${encodeURIComponent(listing.id)}/photos/${encodeURIComponent(filename)}`;
       return {
         index: idx + 1,
         filename,
-        url: `/api/listings/${encodeURIComponent(listing.id)}/photos/${encodeURIComponent(filename)}`,
+        url,
+        thumbUrl: `${url}?size=thumb`,
       };
     }),
     draft: listing.draft,
@@ -229,6 +242,7 @@ export class WebServer {
   readonly #iconFile: string;
   #uiVersion: string;
   #assets: UiBundle['assets'];
+  #stateRev = 0;
   #heartbeat: NodeJS.Timeout | undefined;
   #listeningPort: number;
 
@@ -250,10 +264,10 @@ export class WebServer {
     const onRequest = (req: IncomingMessage, res: ServerResponse) => {
       void this.#handleRequest(req, res).catch((error: unknown) => {
         if (error instanceof HttpError) {
-          this.#sendJson(res, error.status, { error: error.message });
+          if (!res.headersSent) this.#sendJson(req, res, error.status, { error: error.message });
         } else {
           this.#log(`web error: ${error instanceof Error ? error.message : String(error)}`);
-          if (!res.headersSent) this.#sendJson(res, 500, { error: 'Internal server error.' });
+          if (!res.headersSent) this.#sendJson(req, res, 500, { error: 'Internal server error.' });
         }
       });
     };
@@ -270,12 +284,15 @@ export class WebServer {
 
     this.#unsubscribers.push(
       options.store.subscribe(() => {
+        this.#stateRev += 1;
         this.#broadcast('listings', { listings: this.#serializedListings() });
       }),
       options.activity.subscribe((entry) => {
+        this.#stateRev += 1;
         this.#broadcast('activity', entry);
       }),
       options.queue.subscribe((queueSize) => {
+        this.#stateRev += 1;
         this.#broadcast('queue', { queueSize });
       }),
     );
@@ -313,8 +330,11 @@ export class WebServer {
     return {
       version,
       assets: {
-        ...rawAssets,
-        html: injectUiVersionIntoHtml(rawAssets.html, version),
+        html: prepareStaticAsset(injectUiVersionIntoHtml(rawAssets.html, version)),
+        css: prepareStaticAsset(rawAssets.css),
+        js: prepareStaticAsset(rawAssets.js),
+        manifest: prepareStaticAsset(rawAssets.manifest),
+        icon: prepareStaticAsset(rawAssets.icon),
       },
     };
   }
@@ -332,6 +352,7 @@ export class WebServer {
     this.#assets = next.assets;
     this.#uiVersion = next.version;
     if (changed) {
+      this.#stateRev += 1;
       this.#log(`Web UI assets reloaded (${previous} -> ${next.version}).`);
       this.#broadcast('ui_version', { uiVersion: next.version });
     } else {
@@ -420,6 +441,7 @@ export class WebServer {
     const app = this.#options.app;
     return {
       uiVersion: this.#uiVersion,
+      stateRev: this.#stateRev,
       config: {
         platforms: [...app.platforms],
         allPlatforms: ALL_PLATFORMS.map((id) => {
@@ -471,30 +493,32 @@ export class WebServer {
     // Static PWA shell (contains zero listing/config secrets)
     if (method === 'GET' || method === 'HEAD') {
       if (pathname === '/' || pathname === '/index.html') {
-        return this.#sendStatic(res, method, 'text/html; charset=utf-8', this.#assets.html, 'no-cache');
+        return this.#sendStatic(req, res, method, 'text/html; charset=utf-8', this.#assets.html, 'no-cache');
       }
       if (pathname === '/styles.css') {
-        return this.#sendStatic(res, method, 'text/css; charset=utf-8', this.#assets.css, 'no-cache');
+        const cache = url.searchParams.get('v') === this.#uiVersion ? 'public, max-age=31536000, immutable' : 'no-cache';
+        return this.#sendStatic(req, res, method, 'text/css; charset=utf-8', this.#assets.css, cache);
       }
       if (pathname === '/app.js') {
-        return this.#sendStatic(res, method, 'text/javascript; charset=utf-8', this.#assets.js, 'no-cache');
+        const cache = url.searchParams.get('v') === this.#uiVersion ? 'public, max-age=31536000, immutable' : 'no-cache';
+        return this.#sendStatic(req, res, method, 'text/javascript; charset=utf-8', this.#assets.js, cache);
       }
       if (pathname === '/manifest.webmanifest') {
-        return this.#sendStatic(res, method, 'application/manifest+json; charset=utf-8', this.#assets.manifest, 'public, max-age=3600');
+        return this.#sendStatic(req, res, method, 'application/manifest+json; charset=utf-8', this.#assets.manifest, 'public, max-age=3600');
       }
       if (pathname === '/icon.svg' || pathname === '/apple-touch-icon.svg') {
-        return this.#sendStatic(res, method, 'image/svg+xml', this.#assets.icon, 'public, max-age=86400');
+        return this.#sendStatic(req, res, method, 'image/svg+xml', this.#assets.icon, 'public, max-age=86400');
       }
     }
 
     // Mutating requests must satisfy Origin check when Origin header is present
     if (method !== 'GET' && method !== 'HEAD' && !isOriginAllowed(req)) {
-      return this.#sendJson(res, 403, { error: 'Cross-origin request rejected.' });
+      return this.#sendJson(req, res, 403, { error: 'Cross-origin request rejected.' });
     }
 
     // Auth endpoints
     if (pathname === '/api/auth/status' && method === 'GET') {
-      return this.#sendJson(res, 200, {
+      return this.#sendJson(req, res, 200, {
         authRequired: this.#auth.enabled,
         authenticated: this.#auth.isAuthenticated(req),
       });
@@ -505,50 +529,50 @@ export class WebServer {
       const result = this.#auth.login(req, password);
       if (!result.ok) {
         if (result.status === 429) res.setHeader('Retry-After', String(result.retryAfterSeconds));
-        return this.#sendJson(res, result.status, { error: result.error });
+        return this.#sendJson(req, res, result.status, { error: result.error });
       }
       if (result.cookie) res.setHeader('Set-Cookie', result.cookie);
-      return this.#sendJson(res, 200, { authenticated: true });
+      return this.#sendJson(req, res, 200, { authenticated: true });
     }
     if (pathname === '/api/auth/logout' && method === 'POST') {
       res.setHeader('Set-Cookie', this.#auth.logoutCookie(req));
-      return this.#sendJson(res, 200, { authenticated: !this.#auth.enabled });
+      return this.#sendJson(req, res, 200, { authenticated: !this.#auth.enabled });
     }
 
     // All remaining /api/* routes require authentication when WEB_PASSWORD is set
     if (pathname.startsWith('/api/')) {
       if (!this.#auth.isAuthenticated(req)) {
-        return this.#sendJson(res, 401, { error: 'Authentication required.' });
+        return this.#sendJson(req, res, 401, { error: 'Authentication required.' });
       }
       return this.#handleApi(req, res, method, pathname, url);
     }
 
-    this.#sendJson(res, 404, { error: 'Not found.' });
+    this.#sendJson(req, res, 404, { error: 'Not found.' });
   }
 
   async #handleApi(req: IncomingMessage, res: ServerResponse, method: string, pathname: string, url: URL): Promise<void> {
     if (pathname === '/api/state' && method === 'GET') {
-      return this.#sendJson(res, 200, this.#snapshot());
+      return this.#sendJson(req, res, 200, this.#snapshot());
     }
 
     if (pathname === '/api/events' && method === 'GET') {
-      return this.#handleSse(req, res);
+      return this.#handleSse(req, res, url);
     }
 
     if (pathname === '/api/sales/check' && method === 'POST') {
       this.#options.app.checkSalesNow();
-      return this.#sendJson(res, 202, { ok: true });
+      return this.#sendJson(req, res, 202, { ok: true });
     }
 
     if (pathname === '/api/sync' && method === 'POST') {
       this.#options.app.syncStatusNow();
-      return this.#sendJson(res, 202, { ok: true });
+      return this.#sendJson(req, res, 202, { ok: true });
     }
 
     if (pathname === '/api/listings' && method === 'GET') {
       const query = url.searchParams.get('q') ?? '';
       const listings = filterListingsByQuery(this.#serializedListings(), query);
-      return this.#sendJson(res, 200, { listings });
+      return this.#sendJson(req, res, 200, { listings });
     }
 
     if (pathname === '/api/listings' && method === 'POST') {
@@ -558,7 +582,7 @@ export class WebServer {
       const platforms = parseRequestedPlatforms(fields['platforms']);
       const shipping = parseRequestShipping(fields);
       const listing = await this.#options.app.createListingFromPhotos(photos, note, platforms, shipping);
-      return this.#sendJson(res, 201, { listing: serializeListing(listing, this.#options.app.platforms) });
+      return this.#sendJson(req, res, 201, { listing: serializeListing(listing, this.#options.app.platforms) });
     }
 
     if (pathname === '/api/listings/import' && method === 'POST') {
@@ -602,7 +626,7 @@ export class WebServer {
       const outcome = await this.#options.app.createListingFromLink(text, photos, importOptions);
       if (outcome.error) throw new HttpError(400, outcome.error);
       if (!outcome.listing) throw new HttpError(500, 'Could not create listing.');
-      return this.#sendJson(res, outcome.duplicate ? 200 : 201, {
+      return this.#sendJson(req, res, outcome.duplicate ? 200 : 201, {
         listing: serializeListing(outcome.listing, this.#options.app.platforms),
         ...(outcome.duplicate ? { duplicate: true } : {}),
       });
@@ -613,7 +637,7 @@ export class WebServer {
     if (photoMatch && (method === 'GET' || method === 'HEAD')) {
       const listingId = safeDecode(photoMatch[1]!);
       const filename = safeDecode(photoMatch[2]!);
-      return this.#servePhoto(res, method, listingId, filename);
+      return this.#servePhoto(req, res, method, listingId, filename, url.searchParams.get('size') ?? undefined);
     }
 
     // /api/listings/:id/photos/order
@@ -627,7 +651,7 @@ export class WebServer {
       }
       const outcome = await this.#options.app.reorderListingPhotos(listingId, order);
       if (outcome.error) throw new HttpError(outcome.statusCode ?? 400, outcome.error);
-      return this.#sendJson(res, 200, { listing: serializeListing(outcome.listing!, this.#options.app.platforms) });
+      return this.#sendJson(req, res, 200, { listing: serializeListing(outcome.listing!, this.#options.app.platforms) });
     }
 
     // /api/listings/:id/photos
@@ -638,7 +662,7 @@ export class WebServer {
       if (photos.length === 0) throw new HttpError(400, 'Select at least one photo.');
       const outcome = await this.#options.app.addListingPhotos(listingId, photos, fields['text'] ?? fields['note'] ?? '');
       if (outcome.error) throw new HttpError(outcome.statusCode ?? 400, outcome.error);
-      return this.#sendJson(res, 200, { listing: serializeListing(outcome.listing!, this.#options.app.platforms) });
+      return this.#sendJson(req, res, 200, { listing: serializeListing(outcome.listing!, this.#options.app.platforms) });
     }
 
     // /api/listings/:id/draft
@@ -648,7 +672,7 @@ export class WebServer {
       const body = await readJsonBody(req);
       const outcome = await this.#options.app.updateDraft(listingId, body as DraftPatch);
       if (outcome.error) throw new HttpError(outcome.statusCode ?? 400, outcome.error);
-      return this.#sendJson(res, 200, { listing: serializeListing(outcome.listing!, this.#options.app.platforms) });
+      return this.#sendJson(req, res, 200, { listing: serializeListing(outcome.listing!, this.#options.app.platforms) });
     }
 
     // /api/listings/:id/publish
@@ -666,7 +690,7 @@ export class WebServer {
         ...(mode !== undefined ? { mode } : {}),
       });
       if (outcome.error) throw new HttpError(outcome.statusCode ?? 400, outcome.error);
-      return this.#sendJson(res, 200, {
+      return this.#sendJson(req, res, 200, {
         listing: outcome.listing ? serializeListing(outcome.listing, this.#options.app.platforms) : null,
       });
     }
@@ -679,7 +703,7 @@ export class WebServer {
       const text = typeof body['text'] === 'string' ? body['text'] : '';
       const outcome = await this.#options.app.runListingCommand(listingId, text);
       if (outcome.error) throw new HttpError(outcome.statusCode ?? 400, outcome.error);
-      return this.#sendJson(res, 200, {
+      return this.#sendJson(req, res, 200, {
         listing: outcome.listing ? serializeListing(outcome.listing, this.#options.app.platforms) : null,
       });
     }
@@ -690,7 +714,7 @@ export class WebServer {
       const listingId = safeDecode(detailMatch[1]!);
       const listing = this.#options.store.get(listingId);
       if (!listing) throw new HttpError(404, 'Listing not found.');
-      return this.#sendJson(res, 200, {
+      return this.#sendJson(req, res, 200, {
         listing: serializeListing(listing, this.#options.app.platforms),
         activity: this.#options.activity.forListing(listing.id),
       });
@@ -700,15 +724,16 @@ export class WebServer {
       const outcome = await this.#options.app.deleteListing(listingId);
       if (outcome.error) throw new HttpError(outcome.statusCode ?? 400, outcome.error);
       if (this.#options.activity.removeListing(listingId)) {
+        this.#stateRev += 1;
         this.#broadcast('activity_sync', { activity: this.#options.activity.all() });
       }
-      return this.#sendJson(res, 200, { deleted: true, id: listingId });
+      return this.#sendJson(req, res, 200, { deleted: true, id: listingId });
     }
 
-    this.#sendJson(res, 404, { error: 'Not found.' });
+    this.#sendJson(req, res, 404, { error: 'Not found.' });
   }
 
-  #handleSse(req: IncomingMessage, res: ServerResponse): void {
+  #handleSse(req: IncomingMessage, res: ServerResponse, url: URL): void {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-store, must-revalidate',
@@ -717,7 +742,13 @@ export class WebServer {
     });
     res.flushHeaders?.();
     this.#sseClients.add(res);
-    res.write(`event: state\ndata: ${JSON.stringify(this.#snapshot())}\n\n`);
+    const afterRevParam = url.searchParams.get('afterRev');
+    const hasLastEventId = Boolean(req.headers['last-event-id']);
+    if (!hasLastEventId && afterRevParam !== null && /^\d+$/.test(afterRevParam) && Number(afterRevParam) === this.#stateRev) {
+      res.write(`id: ${this.#stateRev}\nevent: ready\ndata: ${JSON.stringify({ stateRev: this.#stateRev })}\n\n`);
+    } else {
+      res.write(`event: state\ndata: ${JSON.stringify(this.#snapshot())}\n\n`);
+    }
     const cleanup = () => {
       this.#sseClients.delete(res);
     };
@@ -725,11 +756,21 @@ export class WebServer {
     res.on('close', cleanup);
   }
 
-  async #servePhoto(res: ServerResponse, method: string, listingId: string, filename: string): Promise<void> {
+  async #servePhoto(
+    req: IncomingMessage,
+    res: ServerResponse,
+    method: string,
+    listingId: string,
+    filename: string,
+    sizeParam?: string,
+  ): Promise<void> {
     if (!filename || filename.includes('/') || filename.includes('\\') || filename.includes('..') || filename.includes('\0')) {
       throw new HttpError(400, 'Invalid photo filename.');
     }
-    const listing = this.#options.store.get(listingId);
+    if (sizeParam !== undefined && sizeParam !== '' && sizeParam !== 'full' && sizeParam !== 'thumb') {
+      throw new HttpError(400, 'Invalid photo size.');
+    }
+    const listing = this.#options.store.peek(listingId);
     if (!listing) throw new HttpError(404, 'Listing not found.');
     const matched = listing.photos.find((candidate) => path.basename(candidate) === filename);
     if (!matched) throw new HttpError(404, 'Photo not found.');
@@ -743,20 +784,96 @@ export class WebServer {
     const mime = SAFE_PHOTO_MIME[ext];
     if (!mime) throw new HttpError(415, 'Unsupported photo file type.');
 
-    let data: Buffer;
+    let targetPath = resolved;
+    let targetMime = mime;
+    let targetStat: Awaited<ReturnType<typeof stat>>;
     try {
-      data = await readFile(resolved);
+      targetStat = await stat(resolved);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new HttpError(404, 'Photo file missing on disk.');
       throw error;
     }
-    res.writeHead(200, {
-      'Content-Type': mime,
-      'Content-Length': String(data.length),
-      'Cache-Control': 'private, max-age=3600',
+
+    if (sizeParam === 'thumb') {
+      const thumbPath = await ensurePhotoThumbnail(resolved, undefined, this.#log);
+      if (thumbPath) {
+        const resolvedThumb = path.resolve(thumbPath);
+        const thumbMime = SAFE_PHOTO_MIME[path.extname(resolvedThumb).toLowerCase()];
+        if (thumbMime && resolvedThumb.startsWith(`${listingDir}${path.sep}`)) {
+          try {
+            const thumbStat = await stat(resolvedThumb);
+            targetPath = resolvedThumb;
+            targetStat = thumbStat;
+            targetMime = thumbMime;
+          } catch {
+            // Fall back to original photo if thumbnail disappeared
+          }
+        }
+      }
+    }
+
+    const etag = formatStatEtag(targetStat);
+    const lastModified = targetStat.mtime.toUTCString();
+    const cacheControl = 'private, max-age=31536000, immutable';
+    if (ifNoneMatchMatches(req.headers['if-none-match'], etag)) {
+      res.writeHead(304, {
+        ETag: etag,
+        'Last-Modified': lastModified,
+        'Cache-Control': cacheControl,
+      });
+      res.end();
+      return;
+    }
+
+    if (method === 'HEAD') {
+      res.writeHead(200, {
+        'Content-Type': targetMime,
+        'Content-Length': String(targetStat.size),
+        ETag: etag,
+        'Last-Modified': lastModified,
+        'Cache-Control': cacheControl,
+      });
+      res.end();
+      return;
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      const stream = createReadStream(targetPath);
+      let opened = false;
+      const onResClose = () => {
+        stream.destroy();
+        resolve();
+      };
+      stream.once('open', () => {
+        opened = true;
+        res.writeHead(200, {
+          'Content-Type': targetMime,
+          'Content-Length': String(targetStat.size),
+          ETag: etag,
+          'Last-Modified': lastModified,
+          'Cache-Control': cacheControl,
+        });
+        stream.pipe(res);
+      });
+      stream.once('end', () => {
+        res.off('close', onResClose);
+        resolve();
+      });
+      stream.once('error', (error) => {
+        res.off('close', onResClose);
+        if (!opened) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+            reject(new HttpError(404, 'Photo file missing on disk.'));
+          } else {
+            reject(error);
+          }
+          return;
+        }
+        if (!res.destroyed) res.destroy(error);
+        resolve();
+      });
+      res.once('close', onResClose);
     });
-    if (method === 'HEAD') res.end();
-    else res.end(data);
   }
 
   #setSecurityHeaders(res: ServerResponse): void {
@@ -765,24 +882,82 @@ export class WebServer {
     res.setHeader('X-Frame-Options', 'DENY');
   }
 
-  #sendStatic(res: ServerResponse, method: string, contentType: string, content: string, cacheControl: string): void {
-    const body = Buffer.from(content, 'utf8');
-    res.writeHead(200, {
+  #sendStatic(
+    req: IncomingMessage,
+    res: ServerResponse,
+    method: string,
+    contentType: string,
+    asset: PreparedAsset,
+    cacheControl: string,
+  ): void {
+    const preferred = negotiateEncoding(req);
+    const encoding: 'br' | 'gzip' | null =
+      preferred === 'br' && asset.br
+        ? 'br'
+        : preferred === 'gzip' && asset.gzip
+          ? 'gzip'
+          : null;
+    const body = encoding === 'br' ? asset.br! : encoding === 'gzip' ? asset.gzip! : asset.raw;
+    const etag = encoding ? `"${asset.etagBase}-${encoding}"` : `"${asset.etagBase}"`;
+
+    if (ifNoneMatchMatches(req.headers['if-none-match'], etag)) {
+      res.writeHead(304, {
+        ETag: etag,
+        Vary: 'Accept-Encoding',
+        'Cache-Control': cacheControl,
+      });
+      res.end();
+      return;
+    }
+
+    const headers: Record<string, string> = {
       'Content-Type': contentType,
       'Content-Length': String(body.length),
+      ETag: etag,
+      Vary: 'Accept-Encoding',
       'Cache-Control': cacheControl,
-    });
+    };
+    if (encoding) headers['Content-Encoding'] = encoding;
+    res.writeHead(200, headers);
     if (method === 'HEAD') res.end();
     else res.end(body);
   }
 
-  #sendJson(res: ServerResponse, status: number, payload: unknown): void {
-    const body = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8');
-    res.writeHead(status, {
+  #sendJson(req: IncomingMessage, res: ServerResponse, status: number, payload: unknown): void {
+    const raw = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8');
+    let body = raw;
+    let encoding: 'br' | 'gzip' | null = null;
+    if (raw.length >= 1024) {
+      const preferred = negotiateEncoding(req);
+      if (preferred === 'br') {
+        const compressed = brotliCompressSync(raw, {
+          params: {
+            [zlibConstants.BROTLI_PARAM_QUALITY]: 4,
+            [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
+          },
+        });
+        if (compressed.length < raw.length) {
+          body = compressed;
+          encoding = 'br';
+        }
+      } else if (preferred === 'gzip') {
+        const compressed = gzipSync(raw, { level: 6 });
+        if (compressed.length < raw.length) {
+          body = compressed;
+          encoding = 'gzip';
+        }
+      }
+    }
+    const headers: Record<string, string> = {
       'Content-Type': 'application/json; charset=utf-8',
       'Content-Length': String(body.length),
       'Cache-Control': 'no-store',
-    });
+    };
+    if (encoding) {
+      headers['Content-Encoding'] = encoding;
+      headers['Vary'] = 'Accept-Encoding';
+    }
+    res.writeHead(status, headers);
     res.end(body);
   }
 }
@@ -863,6 +1038,79 @@ function parseRequestShipping(raw: Record<string, unknown>): { weight?: PackageW
 
   if (!weight && !dimensions) return undefined;
   return { ...(weight ? { weight } : {}), ...(dimensions ? { dimensions } : {}) };
+}
+
+function prepareStaticAsset(content: string): PreparedAsset {
+  const raw = Buffer.from(content, 'utf8');
+  const etagBase = createHash('sha256').update(raw).digest('hex').slice(0, 16);
+  const gzipCandidate = gzipSync(raw);
+  const brCandidate = brotliCompressSync(raw, {
+    params: {
+      [zlibConstants.BROTLI_PARAM_QUALITY]: 6,
+      [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
+    },
+  });
+  return {
+    raw,
+    gzip: gzipCandidate.length < raw.length ? gzipCandidate : null,
+    br: brCandidate.length < raw.length ? brCandidate : null,
+    etagBase,
+  };
+}
+
+function negotiateEncoding(req: IncomingMessage): 'br' | 'gzip' | null {
+  const rawHeader = req.headers['accept-encoding'];
+  const header = Array.isArray(rawHeader) ? rawHeader.join(',') : rawHeader;
+  if (!header) return null;
+  let brQ = 0;
+  let gzipQ = 0;
+  let wildcardQ: number | null = null;
+  let brExplicit = false;
+  let gzipExplicit = false;
+  for (const part of header.split(',')) {
+    const [tokenRaw, ...params] = part.trim().toLowerCase().split(';');
+    const token = tokenRaw?.trim();
+    if (!token) continue;
+    let q = 1;
+    for (const param of params) {
+      const match = /^\s*q\s*=\s*([0-9.]+)\s*$/.exec(param);
+      if (match) {
+        const parsed = Number(match[1]);
+        q = Number.isFinite(parsed) ? Math.max(0, Math.min(1, parsed)) : 0;
+      }
+    }
+    if (token === 'br') {
+      brExplicit = true;
+      brQ = q;
+    } else if (token === 'gzip' || token === 'x-gzip') {
+      gzipExplicit = true;
+      gzipQ = Math.max(gzipQ, q);
+    } else if (token === '*') {
+      wildcardQ = q;
+    }
+  }
+  const effectiveBr = brExplicit ? brQ : (wildcardQ ?? 0);
+  const effectiveGzip = gzipExplicit ? gzipQ : (wildcardQ ?? 0);
+  if (effectiveBr > 0 && effectiveBr >= effectiveGzip) return 'br';
+  if (effectiveGzip > 0) return 'gzip';
+  if (effectiveBr > 0) return 'br';
+  return null;
+}
+
+function formatStatEtag(fileStat: { size: number; mtimeMs: number }): string {
+  return `"${fileStat.size.toString(16)}-${Math.trunc(fileStat.mtimeMs).toString(16)}"`;
+}
+
+function ifNoneMatchMatches(header: string | string[] | undefined, etag: string): boolean {
+  if (!header) return false;
+  const raw = Array.isArray(header) ? header.join(',') : header;
+  const target = etag.replace(/^W\//i, '').trim();
+  for (const part of raw.split(',')) {
+    const candidate = part.trim();
+    if (candidate === '*') return true;
+    if (candidate.replace(/^W\//i, '').trim() === target) return true;
+  }
+  return false;
 }
 
 function computeUiVersion(assets: { html: string; css: string; js: string; manifest: string; icon: string }): string {

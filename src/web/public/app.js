@@ -799,13 +799,18 @@ function setSseDot(status) {
   sseDot.title = status === 'connected' ? 'Live updates connected' : status === 'offline' ? 'Disconnected — reconnecting…' : 'Connecting…';
 }
 
-function connectSse() {
+function connectSse({ afterRev } = {}) {
   closeSse();
   setSseDot('connecting');
-  const es = new EventSource('/api/events');
+  const query = typeof afterRev === 'number' && Number.isFinite(afterRev) ? `?afterRev=${afterRev}` : '';
+  const es = new EventSource(`/api/events${query}`);
   state.eventSource = es;
 
   es.addEventListener('open', () => {
+    setSseDot('connected');
+  });
+
+  es.addEventListener('ready', () => {
     setSseDot('connected');
   });
 
@@ -995,13 +1000,18 @@ function setLightboxTrackOffset(offsetPx = 0) {
     : `translate3d(${base}%, 0, 0)`;
 }
 
+function shouldLoadLightboxSlide(slideIndex, currentIndex, radius = 1) {
+  return Math.abs(slideIndex - currentIndex) <= radius;
+}
+
 function renderLightboxSlides() {
   lightboxTrack.replaceChildren(
-    ...lightboxState.items.map((item) =>
+    ...lightboxState.items.map((item, slideIndex) =>
       el('div', { className: 'lightbox-slide' }, [
         el('img', {
           className: 'lightbox-img',
-          src: item.url,
+          src: shouldLoadLightboxSlide(slideIndex, lightboxState.index) ? item.url : undefined,
+          dataset: { src: item.url },
           alt: item.alt || item.caption || 'Listing photo',
           draggable: 'false',
           decoding: 'async',
@@ -1029,6 +1039,12 @@ function updateLightboxUi() {
   lightboxCaption.textContent = current.caption || '';
   Array.from(lightboxTrack.children).forEach((slide, slideIndex) => {
     slide.setAttribute('aria-hidden', slideIndex === index ? 'false' : 'true');
+    if (shouldLoadLightboxSlide(slideIndex, index)) {
+      const img = slide.querySelector('img');
+      if (img && img.dataset.src && !img.getAttribute('src')) {
+        img.src = img.dataset.src;
+      }
+    }
   });
 }
 
@@ -2245,7 +2261,15 @@ function isListingDeletable(listing) {
 function renderListingCard(listing) {
   const cover = listing.photos[0];
   const thumb = cover
-    ? el('img', { src: cover.url, alt: '', className: 'listing-thumb', loading: 'lazy' })
+    ? el('img', {
+        src: cover.thumbUrl || cover.url,
+        alt: '',
+        className: 'listing-thumb',
+        width: 72,
+        height: 72,
+        loading: 'lazy',
+        decoding: 'async',
+      })
     : el('div', { className: 'listing-thumb', text: listing.importFrom ? 'Link' : 'No photo' });
 
   const title = listing.draft?.title || listing.importFrom?.url || listing.note || 'Untitled item';
@@ -2868,6 +2892,7 @@ function renderCreatePhotosForm() {
           el('img', {
             src: item.previewUrl,
             alt: item.file.name,
+            decoding: 'async',
             draggable: false,
             onClick: () =>
               openLightbox(
@@ -3180,6 +3205,7 @@ function renderCreateLinkForm() {
           el('img', {
             src: item.previewUrl,
             alt: item.file.name,
+            decoding: 'async',
             draggable: false,
             onClick: () =>
               openLightbox(
@@ -4125,9 +4151,10 @@ function renderPhotosCard(listing) {
         [
           el('div', { className: 'photo-tile-img-wrap' }, [
             el('img', {
-              src: photo.url,
+              src: photo.thumbUrl || photo.url,
               alt: photo.filename,
               loading: 'lazy',
+              decoding: 'async',
               draggable: false,
               onClick: () =>
                 openLightbox(
@@ -5006,7 +5033,7 @@ async function startAuthenticatedSession() {
   loginView.classList.add('hidden');
   appView.classList.remove('hidden');
   applySnapshot(snapshot);
-  connectSse();
+  connectSse({ afterRev: snapshot.stateRev });
 }
 
 async function boot() {

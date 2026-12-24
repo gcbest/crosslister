@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import path from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 import { App } from '../src/app.ts';
 import type { AppOptions } from '../src/app.ts';
 import { JobQueue } from '../src/queue.ts';
@@ -1675,4 +1677,244 @@ test('Web API accepts weight and dimensions on photo upload, link import, and dr
   assert.match(appJs, /Weight \(lbs\)/);
   assert.match(appJs, /Length \(in\)/);
   execFileSync(process.execPath, ['--check', path.resolve('src/web/public/app.js')]);
+});
+
+function rawHttpGet(
+  port: number,
+  urlPath: string,
+  headers: Record<string, string> = {},
+  method: 'GET' | 'HEAD' = 'GET',
+): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ host: '127.0.0.1', port, path: urlPath, method, headers }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer) => chunks.push(chunk));
+      res.on('end', () => {
+        resolve({
+          status: res.statusCode ?? 0,
+          headers: res.headers,
+          body: Buffer.concat(chunks),
+        });
+      });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function makeRealJpegForWeb(dir: string, name: string, width: number, height: number): string {
+  const bmp = path.join(dir, `${name}.bmp`);
+  const jpg = path.join(dir, `${name}.jpg`);
+  const rowStride = Math.ceil((width * 3) / 4) * 4;
+  const headerSize = 54;
+  const buf = Buffer.alloc(headerSize + rowStride * height);
+  buf.write('BM', 0, 'ascii');
+  buf.writeUInt32LE(buf.length, 2);
+  buf.writeUInt32LE(headerSize, 10);
+  buf.writeUInt32LE(40, 14);
+  buf.writeInt32LE(width, 18);
+  buf.writeInt32LE(height, 22);
+  buf.writeUInt16LE(1, 26);
+  buf.writeUInt16LE(24, 28);
+  buf.writeUInt32LE(rowStride * height, 34);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const offset = headerSize + y * rowStride + x * 3;
+      const u = x / width;
+      const v = y / height;
+      const wave = 0.5 + 0.5 * Math.sin(u * 18 + Math.cos(v * 14) * 2.5) * Math.cos(v * 15 - u * 7);
+      buf[offset] = Math.round((u * 0.6 + wave * 0.4) * 255);
+      buf[offset + 1] = Math.round((v * 0.5 + (1 - wave) * 0.5) * 255);
+      buf[offset + 2] = Math.round(((1 - u) * 0.4 + v * 0.3 + wave * 0.3) * 255);
+    }
+  }
+  writeFileSync(bmp, buf);
+  execFileSync('/usr/bin/sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', '100', bmp, '--out', jpg], { stdio: 'ignore' });
+  return jpg;
+}
+
+test('photo routes serve thumbnails, fallback on tiny stubs, validate size, and support ETag/304/immutable/HEAD', async (t) => {
+  const h = await webHarness(t);
+  const photoDir = path.join(h.dataDir, 'photos', 'item-opt');
+  mkdirSync(photoDir, { recursive: true });
+  const realPhoto = makeRealJpegForWeb(photoDir, '01-real', 1200, 900);
+  const stubPhoto = path.join(photoDir, '02-stub.jpg');
+  writeFileSync(stubPhoto, JPEG_BYTES);
+
+  await h.store.insert(makeListing({ id: 'item-opt', photos: [realPhoto, stubPhoto] }));
+
+  const detail = (await (await fetch(`${h.baseUrl}/api/listings/item-opt`)).json()) as { listing: WebListing };
+  assert.equal(detail.listing.photos[0]!.thumbUrl, `${detail.listing.photos[0]!.url}?size=thumb`);
+  assert.equal(detail.listing.photos[1]!.thumbUrl, `${detail.listing.photos[1]!.url}?size=thumb`);
+
+  // Invalid size returns 400
+  const badSize = await fetch(`${h.baseUrl}${detail.listing.photos[0]!.url}?size=huge`);
+  assert.equal(badSize.status, 400);
+
+  // Real photo thumbnail is smaller than full photo with immutable caching + ETag + Last-Modified
+  const thumbRes = await rawHttpGet(h.server.port, detail.listing.photos[0]!.thumbUrl);
+  assert.equal(thumbRes.status, 200);
+  assert.equal(thumbRes.headers['content-type'], 'image/jpeg');
+  assert.equal(thumbRes.headers['cache-control'], 'private, max-age=31536000, immutable');
+  assert.ok(thumbRes.headers['etag']);
+  assert.ok(thumbRes.headers['last-modified']);
+  assert.ok(thumbRes.body.length > 0 && thumbRes.body.length < statSync(realPhoto).size);
+
+  // If-None-Match returns 304 with no body
+  const etag = String(thumbRes.headers['etag']);
+  const notMod = await rawHttpGet(h.server.port, detail.listing.photos[0]!.thumbUrl, { 'if-none-match': etag });
+  assert.equal(notMod.status, 304);
+  assert.equal(notMod.body.length, 0);
+
+  // Weak ETag also matches 304
+  const weakNotMod = await rawHttpGet(h.server.port, detail.listing.photos[0]!.thumbUrl, { 'if-none-match': `W/${etag}` });
+  assert.equal(weakNotMod.status, 304);
+
+  // HEAD returns headers and empty body
+  const headRes = await rawHttpGet(h.server.port, detail.listing.photos[0]!.thumbUrl, {}, 'HEAD');
+  assert.equal(headRes.status, 200);
+  assert.equal(Number(headRes.headers['content-length']), thumbRes.body.length);
+  assert.equal(headRes.body.length, 0);
+
+  // Full photo serves exact original bytes
+  const fullRes = await rawHttpGet(h.server.port, `${detail.listing.photos[0]!.url}?size=full`);
+  assert.equal(fullRes.status, 200);
+  assert.equal(fullRes.headers['cache-control'], 'private, max-age=31536000, immutable');
+  assert.equal(fullRes.body.length, statSync(realPhoto).size);
+
+  // Minimal stub image falls back cleanly to original bytes on ?size=thumb
+  const stubThumb = await rawHttpGet(h.server.port, detail.listing.photos[1]!.thumbUrl);
+  assert.equal(stubThumb.status, 200);
+  assert.deepEqual(stubThumb.body, JPEG_BYTES);
+});
+
+test('static assets and JSON responses negotiate br/gzip compression, cache versioned assets immutably, and return 304', async (t) => {
+  const listings = Array.from({ length: 12 }, (_, i) =>
+    makeListing({ id: `item-${i}`, note: `Large payload listing note ${i} `.repeat(4) }),
+  );
+  const h = await webHarness(t, { listings });
+  const version = h.server.uiVersion;
+
+  // Versioned static asset gets immutable cache + brotli compression
+  const jsBr = await rawHttpGet(h.server.port, `/app.js?v=${version}`, { 'accept-encoding': 'br, gzip' });
+  assert.equal(jsBr.status, 200);
+  assert.equal(jsBr.headers['cache-control'], 'public, max-age=31536000, immutable');
+  assert.equal(jsBr.headers['content-encoding'], 'br');
+  assert.equal(jsBr.headers['vary'], 'Accept-Encoding');
+  assert.ok(jsBr.headers['etag']);
+  const decompressedBr = brotliDecompressSync(jsBr.body).toString('utf8');
+  assert.match(decompressedBr, /function connectSse/);
+
+  // 304 on matching ETag
+  const js304 = await rawHttpGet(h.server.port, `/app.js?v=${version}`, {
+    'accept-encoding': 'br, gzip',
+    'if-none-match': String(jsBr.headers['etag']),
+  });
+  assert.equal(js304.status, 304);
+  assert.equal(js304.body.length, 0);
+
+  // Unversioned asset stays no-cache; gzip works
+  const cssGz = await rawHttpGet(h.server.port, '/styles.css', { 'accept-encoding': 'gzip' });
+  assert.equal(cssGz.status, 200);
+  assert.equal(cssGz.headers['cache-control'], 'no-cache');
+  assert.equal(cssGz.headers['content-encoding'], 'gzip');
+  assert.equal(cssGz.headers['vary'], 'Accept-Encoding');
+  assert.match(gunzipSync(cssGz.body).toString('utf8'), /\.listing-card/);
+
+  // q=0 excludes br and gzip
+  const jsIdentity = await rawHttpGet(h.server.port, `/app.js?v=${version}`, { 'accept-encoding': 'br;q=0, gzip;q=0' });
+  assert.equal(jsIdentity.status, 200);
+  assert.equal(jsIdentity.headers['content-encoding'], undefined);
+  assert.equal(jsIdentity.headers['vary'], 'Accept-Encoding');
+
+  // Large JSON response compresses when accepted
+  const stateBr = await rawHttpGet(h.server.port, '/api/state', { 'accept-encoding': 'br, gzip' });
+  assert.equal(stateBr.status, 200);
+  assert.equal(stateBr.headers['content-encoding'], 'br');
+  assert.equal(stateBr.headers['vary'], 'Accept-Encoding');
+  const parsedBr = JSON.parse(brotliDecompressSync(stateBr.body).toString('utf8')) as { stateRev: number; listings: WebListing[] };
+  assert.equal(typeof parsedBr.stateRev, 'number');
+  assert.equal(parsedBr.listings.length, 12);
+
+  const stateGz = await rawHttpGet(h.server.port, '/api/state', { 'accept-encoding': 'gzip' });
+  assert.equal(stateGz.status, 200);
+  assert.equal(stateGz.headers['content-encoding'], 'gzip');
+  assert.equal(JSON.parse(gunzipSync(stateGz.body).toString('utf8')).listings.length, 12);
+
+  // Small JSON response stays uncompressed
+  const authRaw = await rawHttpGet(h.server.port, '/api/auth/status', { 'accept-encoding': 'br, gzip' });
+  assert.equal(authRaw.status, 200);
+  assert.equal(authRaw.headers['content-encoding'], undefined);
+});
+
+test('SSE afterRev skips duplicate snapshot on matching revision and resyncs on stale revision or Last-Event-ID', async (t) => {
+  const h = await webHarness(t);
+
+  const readFirstSseFrame = async (urlPath: string, headers: Record<string, string> = {}): Promise<string> => {
+    const controller = new AbortController();
+    const res = await fetch(`${h.baseUrl}${urlPath}`, { headers, signal: controller.signal });
+    assert.equal(res.status, 200);
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    try {
+      while (!buf.includes('\n\n')) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+      }
+      return buf.slice(0, buf.indexOf('\n\n'));
+    } finally {
+      controller.abort();
+      reader.releaseLock();
+    }
+  };
+
+  const stateSnapshot = (await (await fetch(`${h.baseUrl}/api/state`)).json()) as { stateRev: number };
+  assert.equal(typeof stateSnapshot.stateRev, 'number');
+
+  // Matching afterRev without Last-Event-ID emits lightweight ready frame with id:
+  const readyFrame = await readFirstSseFrame(`/api/events?afterRev=${stateSnapshot.stateRev}`);
+  assert.match(readyFrame, new RegExp(`^id: ${stateSnapshot.stateRev}\\nevent: ready\\ndata: `));
+  const readyData = JSON.parse(readyFrame.split('data: ')[1]!) as { stateRev: number };
+  assert.equal(readyData.stateRev, stateSnapshot.stateRev);
+
+  // Stale afterRev sends full state snapshot
+  const staleFrame = await readFirstSseFrame(`/api/events?afterRev=${stateSnapshot.stateRev + 99}`);
+  assert.match(staleFrame, /^event: state\ndata: /);
+
+  // Last-Event-ID reconnect forces full state snapshot even when afterRev matches
+  const reconnectFrame = await readFirstSseFrame(`/api/events?afterRev=${stateSnapshot.stateRev}`, {
+    'last-event-id': String(stateSnapshot.stateRev),
+  });
+  assert.match(reconnectFrame, /^event: state\ndata: /);
+});
+
+test('Web UI uses thumbnails, async decoding, afterRev SSE boot, and adjacent-only lightbox loading', async (t) => {
+  const h = await webHarness(t);
+  const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
+
+  assert.match(js, /afterRev/);
+  assert.match(js, /addEventListener\('ready'/);
+  assert.match(js, /connectSse\(\{\s*afterRev:\s*snapshot\.stateRev\s*\}\)/);
+  assert.match(js, /cover\.thumbUrl \|\| cover\.url/);
+  assert.match(js, /photo\.thumbUrl \|\| photo\.url/);
+  assert.match(js, /decoding:\s*'async'/);
+  assert.match(js, /dataset:\s*\{\s*src:\s*item\.url\s*\}/);
+
+  const fnMatch = /function shouldLoadLightboxSlide\([^)]*\)\s*\{[\s\S]*?\n\}/.exec(js);
+  assert.ok(fnMatch, 'shouldLoadLightboxSlide should be defined in app.js');
+  const shouldLoadLightboxSlide = runInNewContext(`(${fnMatch[0]})`) as (
+    slideIndex: number,
+    currentIndex: number,
+    radius?: number,
+  ) => boolean;
+
+  assert.equal(shouldLoadLightboxSlide(0, 0), true);
+  assert.equal(shouldLoadLightboxSlide(1, 0), true);
+  assert.equal(shouldLoadLightboxSlide(2, 0), false);
+  assert.equal(shouldLoadLightboxSlide(3, 4), true);
+  assert.equal(shouldLoadLightboxSlide(5, 4), true);
+  assert.equal(shouldLoadLightboxSlide(2, 4), false);
+  assert.equal(shouldLoadLightboxSlide(6, 4), false);
 });

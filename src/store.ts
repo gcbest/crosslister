@@ -49,6 +49,7 @@ export class ListingStore {
   readonly #writes = new JobQueue();
   readonly #listeners = new Set<() => void>();
   #data: StoreData = { version: 1, listings: [], alerts: {} };
+  #byId = new Map<string, Listing>();
 
   constructor(file: string) {
     this.#file = file;
@@ -79,6 +80,7 @@ export class ListingStore {
       throw new Error(`${this.#file} is unreadable (${(error as Error).message}). Fix or move it, then restart.`);
     }
     this.#data = { ...data, alerts: data.alerts ?? {} };
+    this.#rebuildIndex();
   }
 
   all(): Listing[] {
@@ -86,7 +88,13 @@ export class ListingStore {
   }
 
   get(id: string): Listing | undefined {
-    return structuredClone(this.#data.listings.find((listing) => listing.id === id));
+    const found = this.#byId.get(id);
+    return found ? structuredClone(found) : undefined;
+  }
+
+  /** Read-only O(1) lookup without cloning. Never mutate the returned object. */
+  peek(id: string): Readonly<Listing> | undefined {
+    return this.#byId.get(id);
   }
 
   get gmailCursor(): GmailCursor | undefined {
@@ -220,6 +228,7 @@ export class ListingStore {
         throw error;
       }
       this.#data = next; // only after it is safely on disk
+      this.#rebuildIndex();
       for (const listener of [...this.#listeners]) {
         try {
           listener();
@@ -229,5 +238,11 @@ export class ListingStore {
       }
       return result;
     });
+  }
+
+  #rebuildIndex(): void {
+    const next = new Map<string, Listing>();
+    for (const listing of this.#data.listings) next.set(listing.id, listing);
+    this.#byId = next;
   }
 }

@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { optimizeExistingPhotos } from '../scripts/optimize-photos.ts';
 import { closedAtMs } from '../src/app.ts';
-import { optimizePhoto, savePhotoBuffers, savePhotos } from '../src/photos.ts';
+import { ensurePhotoThumbnail, optimizePhoto, removePhotoThumbnail, savePhotoBuffers, savePhotos, thumbnailPath } from '../src/photos.ts';
 import { ListingStore } from '../src/store.ts';
 import type { Listing } from '../src/types.ts';
 import { harness, makeListing, platform, tempDir } from './helpers.ts';
@@ -299,4 +299,98 @@ test('pruneClosedPhotos respects disabled setting and runs on App.start()', asyn
   await active.app.idle();
   assert.deepEqual(active.listing('old-sold').photos, [prunedPhotos[0]]);
   assert.equal(existsSync(prunedPhotos[1]!), false);
+});
+
+test('ensurePhotoThumbnail generates cached thumbnails, refreshes stale mtime, handles alpha PNG/GIF/small/invalid, dedupes concurrent calls, and cleans up', async (t) => {
+  const dir = tempDir(t);
+  const largeJpg = makeRealImage(dir, 'large', 1600, 1200, 'jpeg');
+  const expectedThumb = thumbnailPath(largeJpg);
+  assert.match(expectedThumb, /[\\/]\.thumbs[\\/]large\.jpg$/);
+
+  // Deduplicated concurrent generation
+  const [t1, t2, t3] = await Promise.all([
+    ensurePhotoThumbnail(largeJpg),
+    ensurePhotoThumbnail(largeJpg),
+    ensurePhotoThumbnail(largeJpg),
+  ]);
+  assert.equal(t1, expectedThumb);
+  assert.equal(t2, expectedThumb);
+  assert.equal(t3, expectedThumb);
+  assert.equal(existsSync(expectedThumb), true);
+  const thumbDims = dimensions(expectedThumb);
+  assert.ok(Math.max(thumbDims.width, thumbDims.height) <= 400);
+  assert.ok(statSync(expectedThumb).size < statSync(largeJpg).size);
+
+  // Reuses cached thumbnail on repeat call (mtime unchanged)
+  const firstMtime = statSync(expectedThumb).mtimeMs;
+  const cached = await ensurePhotoThumbnail(largeJpg);
+  assert.equal(cached, expectedThumb);
+  assert.equal(statSync(expectedThumb).mtimeMs, firstMtime);
+
+  // Regenerates when cached thumbnail is older than source file
+  const past = new Date(statSync(largeJpg).mtimeMs - 5000);
+  utimesSync(expectedThumb, past, past);
+  const regenerated = await ensurePhotoThumbnail(largeJpg);
+  assert.equal(regenerated, expectedThumb);
+  assert.ok(statSync(expectedThumb).mtimeMs >= statSync(largeJpg).mtimeMs);
+
+  // Alpha PNG keeps .png extension and resizes
+  const alphaPng = makeRealImage(dir, 'alpha', 1200, 800, 'png', true);
+  const alphaThumb = await ensurePhotoThumbnail(alphaPng);
+  assert.ok(alphaThumb);
+  assert.ok(alphaThumb.endsWith('.png'));
+  const alphaDims = dimensions(alphaThumb);
+  assert.ok(Math.max(alphaDims.width, alphaDims.height) <= 400);
+
+  // GIF, disabled option, already-small image, and invalid stub JPEG return null
+  const gif = path.join(dir, 'anim.gif');
+  writeFileSync(gif, Buffer.from('GIF89a\x01\x00\x01\x00\x00\x00\x00;'));
+  assert.equal(await ensurePhotoThumbnail(gif), null);
+  assert.equal(await ensurePhotoThumbnail(largeJpg, { maxDimension: 0 }), null);
+
+  const tinyJpg = makeRealImage(dir, 'tiny', 120, 90, 'jpeg');
+  assert.ok(statSync(tinyJpg).size <= 32 * 1024);
+  assert.equal(await ensurePhotoThumbnail(tinyJpg), null);
+
+  const invalidJpg = path.join(dir, 'invalid.jpg');
+  writeFileSync(invalidJpg, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]));
+  assert.equal(await ensurePhotoThumbnail(invalidJpg), null);
+
+  // removePhotoThumbnail removes cached file
+  await removePhotoThumbnail(largeJpg);
+  assert.equal(existsSync(expectedThumb), false);
+});
+
+test('pruneClosedPhotos deletes cached thumbnails for pruned non-cover photos while keeping cover thumbnail', async (t) => {
+  const now = new Date('2026-12-23T12:00:00.000Z');
+  const fourDaysAgo = '2026-12-19T11:00:00.000Z';
+  const h = await harness(t, { now: () => now, pruneClosedPhotosDays: 3 });
+
+  const photoDir = path.join(h.dataDir, 'photos', 'sold-thumbs');
+  mkdirSync(photoDir, { recursive: true });
+  const cover = makeRealImage(photoDir, '01-cover', 1200, 900, 'jpeg');
+  const extra = makeRealImage(photoDir, '02-extra', 1200, 900, 'jpeg');
+  const coverThumb = await ensurePhotoThumbnail(cover);
+  const extraThumb = await ensurePhotoThumbnail(extra);
+  assert.ok(coverThumb && existsSync(coverThumb));
+  assert.ok(extraThumb && existsSync(extraThumb));
+
+  await h.store.insert(
+    makeListing({
+      id: 'sold-thumbs',
+      status: 'sold',
+      soldOn: 'ebay',
+      soldAt: fourDaysAgo,
+      updatedAt: fourDaysAgo,
+      photos: [cover, extra],
+    }),
+  );
+
+  const res = await h.app.pruneClosedPhotos();
+  assert.equal(res.listings, 1);
+  assert.equal(res.photosRemoved, 1);
+  assert.equal(existsSync(cover), true);
+  assert.equal(existsSync(coverThumb), true);
+  assert.equal(existsSync(extra), false);
+  assert.equal(existsSync(extraThumb), false);
 });

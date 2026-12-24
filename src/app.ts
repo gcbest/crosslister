@@ -12,7 +12,7 @@ import type { PriceChange, ThreadCommand } from './commands.ts';
 import { cleanTitle, parseCondition, parsePrice, parseShipping } from './draft.ts';
 import { channelHelp, draftMessage, isOpen, listingStage, photoList, platformLines } from './messages.ts';
 import { OpencodeShutdownError } from './opencode.ts';
-import { nextPhotoIndex, savePhotoBuffers, savePhotos } from './photos.ts';
+import { nextPhotoIndex, removePhotoThumbnail, savePhotoBuffers, savePhotos } from './photos.ts';
 import type { PhotoOptimizeOptions, UploadedPhoto } from './photos.ts';
 import {
   DEFAULT_PLATFORMS,
@@ -295,6 +295,7 @@ export class App {
             await rm(file, { force: true }).catch((error: unknown) => {
               this.#deps.log(`Could not delete pruned photo ${file}: ${error instanceof Error ? error.message : String(error)}`);
             });
+            await removePhotoThumbnail(file);
           }
         });
       }
@@ -547,12 +548,18 @@ export class App {
           appended = true;
         });
       } catch {
-        for (const file of saved.photos) await rm(file, { force: true }).catch(() => {});
+        for (const file of saved.photos) {
+          await rm(file, { force: true }).catch(() => {});
+          await removePhotoThumbnail(file);
+        }
         result = { error: 'Listing not found.', statusCode: 404 };
         return;
       }
       if (!appended) {
-        for (const file of saved.photos) await rm(file, { force: true }).catch(() => {});
+        for (const file of saved.photos) {
+          await rm(file, { force: true }).catch(() => {});
+          await removePhotoThumbnail(file);
+        }
         result = { error: rejectedReason || 'Could not add photos right now.', statusCode: 409 };
         return;
       }
@@ -1368,7 +1375,10 @@ export class App {
         const arranged = applyPhotoChanges(photos, request.edits.photos);
         problems.push(...arranged.errors);
         if (arranged.errors.length === 0) {
-          for (const photo of photos.filter((file) => !arranged.photos.includes(file))) await rm(photo, { force: true });
+          for (const photo of photos.filter((file) => !arranged.photos.includes(file))) {
+            await rm(photo, { force: true });
+            await removePhotoThumbnail(photo);
+          }
           photosReordered = true;
           photos = arranged.photos;
         }
@@ -1673,6 +1683,7 @@ export class App {
         addedPhotos = addedPhotos.filter((photo) => after.includes(photo));
         for (const photo of before.filter((file) => !after.includes(file))) {
           await rm(photo, { force: true }).catch((error: unknown) => this.#deps.log(`Could not delete ${photo}: ${String(error)}`));
+          await removePhotoThumbnail(photo);
         }
       }
     }
