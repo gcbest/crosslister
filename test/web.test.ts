@@ -1918,3 +1918,126 @@ test('Web UI uses thumbnails, async decoding, afterRev SSE boot, and adjacent-on
   assert.equal(shouldLoadLightboxSlide(2, 4), false);
   assert.equal(shouldLoadLightboxSlide(6, 4), false);
 });
+
+test('storage location API saves, serves, replaces, searches, preserves after sale, and deletes cleanly', async (t) => {
+  const listing = makeListing({
+    id: '2026-04-20-storage1',
+    status: 'review',
+    draft: DRAFT,
+    photos: [],
+  });
+  const h = await webHarness(t, { listings: [listing], appOptions: { pruneClosedPhotosDays: 1 } });
+
+  // Put two listing photos on disk so we can verify pruning preserves storage photo
+  const photoDir = path.join(h.dataDir, 'photos', listing.id);
+  mkdirSync(photoDir, { recursive: true });
+  const coverPath = path.join(photoDir, '01-cover.jpg');
+  const extraPath = path.join(photoDir, '02-extra.jpg');
+  writeFileSync(coverPath, JPEG_BYTES);
+  writeFileSync(extraPath, JPEG_BYTES);
+  await h.store.update(listing.id, (entry) => {
+    entry.photos = [coverPath, extraPath];
+  });
+
+  // 1. Save description + photo via multipart PUT
+  const form = new FormData();
+  form.append('description', 'Garage shelf B, clear bin #3');
+  form.append('photo', new Blob([PNG_BYTES], { type: 'image/png' }), 'bin-3.png');
+  const saveRes = await fetch(`${h.baseUrl}/api/listings/${listing.id}/storage`, {
+    method: 'PUT',
+    body: form,
+  });
+  assert.equal(saveRes.status, 200);
+  const savedBody = (await saveRes.json()) as { listing: WebListing };
+  assert.equal(savedBody.listing.storage?.description, 'Garage shelf B, clear bin #3');
+  assert.ok(savedBody.listing.storage?.photo?.url.includes('/storage/photo/'));
+  assert.equal(savedBody.listing.photos.length, 2, 'storage photo must never enter marketplace listing.photos');
+
+  const firstStoredPath = h.store.get(listing.id)?.storage?.photo;
+  assert.ok(firstStoredPath && existsSync(firstStoredPath));
+
+  // 2. Serve the storage photo (GET & HEAD) and reject unknown filename
+  const photoRes = await fetch(`${h.baseUrl}${savedBody.listing.storage!.photo!.url}`);
+  assert.equal(photoRes.status, 200);
+  assert.match(photoRes.headers.get('content-type') ?? '', /^image\/(png|jpeg)$/);
+  const headRes = await fetch(`${h.baseUrl}${savedBody.listing.storage!.photo!.url}`, { method: 'HEAD' });
+  assert.equal(headRes.status, 200);
+  const missingRes = await fetch(`${h.baseUrl}/api/listings/${listing.id}/storage/photo/does-not-exist.jpg`);
+  assert.equal(missingRes.status, 404);
+
+  // 3. Search matches storage description
+  const searchRes = await fetch(`${h.baseUrl}/api/listings?q=${encodeURIComponent('clear bin #3')}`);
+  assert.equal(searchRes.status, 200);
+  const searchBody = (await searchRes.json()) as { listings: WebListing[] };
+  assert.deepEqual(
+    searchBody.listings.map((item) => item.id),
+    [listing.id],
+  );
+
+  // 4. Update description via JSON PUT without losing the photo
+  const patchRes = await fetch(`${h.baseUrl}/api/listings/${listing.id}/storage`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ description: 'Hall closet, top shelf' }),
+  });
+  assert.equal(patchRes.status, 200);
+  const patchBody = (await patchRes.json()) as { listing: WebListing };
+  assert.equal(patchBody.listing.storage?.description, 'Hall closet, top shelf');
+  assert.equal(patchBody.listing.storage?.photo?.filename, savedBody.listing.storage?.photo?.filename);
+
+  // 5. Replace photo via multipart PUT -> old file removed from disk
+  const replaceForm = new FormData();
+  replaceForm.append('photo', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'closet.jpg');
+  const replaceRes = await fetch(`${h.baseUrl}/api/listings/${listing.id}/storage`, {
+    method: 'PUT',
+    body: replaceForm,
+  });
+  assert.equal(replaceRes.status, 200);
+  const replaceBody = (await replaceRes.json()) as { listing: WebListing };
+  const secondStoredPath = h.store.get(listing.id)?.storage?.photo;
+  assert.ok(secondStoredPath && secondStoredPath !== firstStoredPath);
+  assert.equal(existsSync(firstStoredPath!), false, 'replaced storage photo should be removed from disk');
+  assert.equal(existsSync(secondStoredPath!), true);
+  assert.equal(replaceBody.listing.storage?.description, 'Hall closet, top shelf');
+
+  // 6. Mark listing sold in the past and run pruneClosedPhotos -> storage photo is preserved!
+  const oldSoldAt = new Date(Date.now() - 5 * 86_400_000).toISOString();
+  await h.store.update(listing.id, (entry) => {
+    entry.status = 'sold';
+    entry.soldOn = 'ebay';
+    entry.soldAt = oldSoldAt;
+    if (entry.platforms.ebay) entry.platforms.ebay.status = 'sold';
+    if (entry.platforms.mercari) entry.platforms.mercari.status = 'delisted';
+  });
+  const pruned = await h.app.pruneClosedPhotos();
+  assert.equal(pruned.photosRemoved, 1, 'non-cover marketplace photo should be pruned');
+  assert.equal(existsSync(secondStoredPath!), true, 'storage photo must survive closed-listing pruning');
+
+  // Still editable even after sold
+  const soldEditRes = await fetch(`${h.baseUrl}/api/listings/${listing.id}/storage`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ description: 'Packed on dining table' }),
+  });
+  assert.equal(soldEditRes.status, 200);
+  assert.equal(h.store.get(listing.id)?.storage?.description, 'Packed on dining table');
+
+  // 7. Remove photo only via JSON removePhoto: true
+  const removePhotoRes = await fetch(`${h.baseUrl}/api/listings/${listing.id}/storage`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ removePhoto: true }),
+  });
+  assert.equal(removePhotoRes.status, 200);
+  const afterRemovePhoto = (await removePhotoRes.json()) as { listing: WebListing };
+  assert.equal(afterRemovePhoto.listing.storage?.photo, undefined);
+  assert.equal(afterRemovePhoto.listing.storage?.description, 'Packed on dining table');
+  assert.equal(existsSync(secondStoredPath!), false);
+
+  // 8. DELETE /api/listings/:id/storage clears storage completely
+  const clearRes = await fetch(`${h.baseUrl}/api/listings/${listing.id}/storage`, { method: 'DELETE' });
+  assert.equal(clearRes.status, 200);
+  const clearedBody = (await clearRes.json()) as { listing: WebListing };
+  assert.equal(clearedBody.listing.storage, undefined);
+  assert.equal(h.store.get(listing.id)?.storage, undefined);
+});

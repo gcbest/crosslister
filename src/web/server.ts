@@ -10,7 +10,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
-import type { App, DraftPatch } from '../app.ts';
+import type { App, DraftPatch, StoragePatch } from '../app.ts';
 import { PROJECT_ROOT } from '../config.ts';
 import { isOpen, listingStage } from '../messages.ts';
 import { ensurePhotoThumbnail } from '../photos.ts';
@@ -67,6 +67,18 @@ export interface WebPhoto {
   thumbUrl: string;
 }
 
+export interface WebStoragePhoto {
+  filename: string;
+  url: string;
+  thumbUrl: string;
+}
+
+export interface WebStorageLocation {
+  description?: string;
+  photo?: WebStoragePhoto;
+  updatedAt: string;
+}
+
 export interface WebPlatformState extends PlatformState {
   appUrl?: string;
 }
@@ -77,6 +89,7 @@ export interface WebListing {
   photos: WebPhoto[];
   draft: Draft | null;
   comp?: SoldComp;
+  storage?: WebStorageLocation;
   status: ListingStatus;
   stage: string;
   open: boolean;
@@ -196,6 +209,24 @@ export function serializeListing(listing: Listing, preferredPlatforms: readonly 
         ? { ...pState, appUrl: draftAppUrl(platform, pState.url, pState.platformItemId) }
         : { ...pState };
   }
+  let storage: WebStorageLocation | undefined;
+  if (listing.storage) {
+    let storagePhoto: WebStoragePhoto | undefined;
+    if (listing.storage.photo) {
+      const filename = path.basename(listing.storage.photo);
+      const url = `/api/listings/${encodeURIComponent(listing.id)}/storage/photo/${encodeURIComponent(filename)}`;
+      storagePhoto = {
+        filename,
+        url,
+        thumbUrl: `${url}?size=thumb`,
+      };
+    }
+    storage = {
+      ...(listing.storage.description ? { description: listing.storage.description } : {}),
+      ...(storagePhoto ? { photo: storagePhoto } : {}),
+      updatedAt: listing.storage.updatedAt,
+    };
+  }
   return {
     id: listing.id,
     note: listing.note,
@@ -211,6 +242,7 @@ export function serializeListing(listing: Listing, preferredPlatforms: readonly 
     }),
     draft: listing.draft,
     ...(listing.comp ? { comp: listing.comp } : {}),
+    ...(storage ? { storage } : {}),
     status: listing.status,
     stage: listingStage(listing),
     open: isOpen(listing),
@@ -665,6 +697,55 @@ export class WebServer {
       return this.#sendJson(req, res, 200, { listing: serializeListing(outcome.listing!, this.#options.app.platforms) });
     }
 
+    // /api/listings/:id/storage/photo/:filename
+    const storagePhotoMatch = /^\/api\/listings\/([^/]+)\/storage\/photo\/([^/]+)$/.exec(pathname);
+    if (storagePhotoMatch && (method === 'GET' || method === 'HEAD')) {
+      const listingId = safeDecode(storagePhotoMatch[1]!);
+      const filename = safeDecode(storagePhotoMatch[2]!);
+      return this.#serveStoragePhoto(req, res, method, listingId, filename, url.searchParams.get('size') ?? undefined);
+    }
+
+    // /api/listings/:id/storage
+    const storageMatch = /^\/api\/listings\/([^/]+)\/storage$/.exec(pathname);
+    if (storageMatch && (method === 'PUT' || method === 'PATCH')) {
+      const listingId = safeDecode(storageMatch[1]!);
+      const contentType = (req.headers['content-type'] ?? '').toLowerCase();
+      const patch: StoragePatch = {};
+      if (contentType.startsWith('multipart/form-data')) {
+        const parsed = await parseMultipartUpload(req, { ...this.#options.uploadLimits, maxPhotos: 1 });
+        if (Object.hasOwn(parsed.fields, 'description')) {
+          patch.description = parsed.fields['description'];
+        }
+        const removePhoto = parseRequestedBool(parsed.fields['removePhoto']);
+        if (parsed.photos.length > 0) {
+          patch.photo = parsed.photos[0]!;
+        } else if (removePhoto === true) {
+          patch.photo = null;
+        }
+      } else {
+        const body = await readJsonBody(req);
+        if (body['description'] !== undefined) {
+          if (body['description'] !== null && typeof body['description'] !== 'string') {
+            throw new HttpError(400, 'description must be a string.');
+          }
+          patch.description = body['description'] ?? '';
+        }
+        const removePhoto = parseRequestedBool(body['removePhoto']);
+        if (removePhoto === true) {
+          patch.photo = null;
+        }
+      }
+      const outcome = await this.#options.app.updateStorageLocation(listingId, patch);
+      if (outcome.error) throw new HttpError(outcome.statusCode ?? 400, outcome.error);
+      return this.#sendJson(req, res, 200, { listing: serializeListing(outcome.listing!, this.#options.app.platforms) });
+    }
+    if (storageMatch && method === 'DELETE') {
+      const listingId = safeDecode(storageMatch[1]!);
+      const outcome = await this.#options.app.updateStorageLocation(listingId, { description: '', photo: null });
+      if (outcome.error) throw new HttpError(outcome.statusCode ?? 400, outcome.error);
+      return this.#sendJson(req, res, 200, { listing: serializeListing(outcome.listing!, this.#options.app.platforms) });
+    }
+
     // /api/listings/:id/draft
     const draftMatch = /^\/api\/listings\/([^/]+)\/draft$/.exec(pathname);
     if (draftMatch && method === 'PATCH') {
@@ -776,8 +857,42 @@ export class WebServer {
     if (!matched) throw new HttpError(404, 'Photo not found.');
 
     const listingDir = path.resolve(this.#options.dataDir, 'photos', listing.id);
+    return this.#serveImageFile(req, res, method, matched, listingDir, sizeParam);
+  }
+
+  async #serveStoragePhoto(
+    req: IncomingMessage,
+    res: ServerResponse,
+    method: string,
+    listingId: string,
+    filename: string,
+    sizeParam?: string,
+  ): Promise<void> {
+    if (!filename || filename.includes('/') || filename.includes('\\') || filename.includes('..') || filename.includes('\0')) {
+      throw new HttpError(400, 'Invalid photo filename.');
+    }
+    if (sizeParam !== undefined && sizeParam !== '' && sizeParam !== 'full' && sizeParam !== 'thumb') {
+      throw new HttpError(400, 'Invalid photo size.');
+    }
+    const listing = this.#options.store.peek(listingId);
+    if (!listing) throw new HttpError(404, 'Listing not found.');
+    const matched = listing.storage?.photo;
+    if (!matched || path.basename(matched) !== filename) throw new HttpError(404, 'Storage photo not found.');
+
+    const storageDir = path.resolve(this.#options.dataDir, 'photos', listing.id, 'storage');
+    return this.#serveImageFile(req, res, method, matched, storageDir, sizeParam);
+  }
+
+  async #serveImageFile(
+    req: IncomingMessage,
+    res: ServerResponse,
+    method: string,
+    matched: string,
+    allowedDir: string,
+    sizeParam?: string,
+  ): Promise<void> {
     const resolved = path.resolve(matched);
-    if (!resolved.startsWith(`${listingDir}${path.sep}`)) {
+    if (!resolved.startsWith(`${allowedDir}${path.sep}`)) {
       throw new HttpError(403, 'Photo path is outside listing storage.');
     }
     const ext = path.extname(resolved).toLowerCase();
@@ -799,7 +914,7 @@ export class WebServer {
       if (thumbPath) {
         const resolvedThumb = path.resolve(thumbPath);
         const thumbMime = SAFE_PHOTO_MIME[path.extname(resolvedThumb).toLowerCase()];
-        if (thumbMime && resolvedThumb.startsWith(`${listingDir}${path.sep}`)) {
+        if (thumbMime && resolvedThumb.startsWith(`${allowedDir}${path.sep}`)) {
           try {
             const thumbStat = await stat(resolvedThumb);
             targetPath = resolvedThumb;

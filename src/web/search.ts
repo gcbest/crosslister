@@ -61,6 +61,10 @@ export function listingSearchText(listing: WebListing): string {
     );
   }
 
+  if (listing.storage?.description) {
+    parts.push(listing.storage.description);
+  }
+
   if (listing.draft) {
     const { draft } = listing;
     parts.push(

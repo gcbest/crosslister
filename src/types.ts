@@ -150,6 +150,15 @@ export interface ImportState {
   review?: boolean;
 }
 
+/** Private record of where the physical item is stored, so it is easy to find after selling. */
+export interface StorageLocation {
+  /** Freeform description of where the item is stored (e.g., "Garage shelf B, clear bin #3"). */
+  description?: string;
+  /** Local photo file path showing where the item is stored (never uploaded to marketplaces). */
+  photo?: string;
+  updatedAt: string;
+}
+
 export interface Listing {
   id: string;
   note: string;
@@ -157,6 +166,8 @@ export interface Listing {
   draft: Draft | null;
   /** Recently sold eBay comparable item used when generating the draft, if one was found. */
   comp?: SoldComp;
+  /** Private storage location (description and/or photo) for finding the item after it sells. */
+  storage?: StorageLocation;
   status: ListingStatus;
   mode: PublishMode;
   /** User-supplied weight preserved across drafting/importing until applied to `draft`. */

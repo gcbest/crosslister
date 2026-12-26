@@ -60,6 +60,10 @@ const state = {
   draftListingId: null,
   draftUpdatedAt: null,
   draftServerChanged: false,
+  storageDirty: false,
+  storageListingId: null,
+  storageStagedFile: null, // { file, previewUrl } | null
+  storageRemovePending: false,
   sseState: 'connecting',
   eventSource: null,
   busy: false,
@@ -699,6 +703,10 @@ function listingSearchText(listing) {
     parts.push(listing.comp.title, listing.comp.brand, listing.comp.categoryHint);
   }
 
+  if (listing.storage?.description) {
+    parts.push(listing.storage.description);
+  }
+
   if (listing.draft) {
     const { draft } = listing;
     parts.push(
@@ -920,17 +928,30 @@ function applyListings(nextListings) {
   if (r.name === 'detail' && !next) {
     state.draftDirty = false;
     state.draftListingId = null;
+    state.storageDirty = false;
+    state.storageListingId = null;
+    clearStorageStagedFile();
   }
 
-  if (r.name === 'detail' && state.draftDirty && state.draftListingId === r.id) {
-    // Do not clobber the draft form while user is typing
-    if (prev && next && JSON.stringify(prev.draft) !== JSON.stringify(next.draft)) {
+  const editingDraft = r.name === 'detail' && state.draftDirty && state.draftListingId === r.id;
+  const editingStorage = r.name === 'detail' && state.storageDirty && state.storageListingId === r.id;
+  if (editingDraft || editingStorage) {
+    // Do not clobber forms while user is typing or staging a photo
+    if (editingDraft && prev && next && JSON.stringify(prev.draft) !== JSON.stringify(next.draft)) {
       state.draftServerChanged = true;
       const banner = document.getElementById('draft-stale-banner');
       if (banner) banner.classList.remove('hidden');
     }
     if (prev && next && JSON.stringify(prev.photos) !== JSON.stringify(next.photos)) {
       refreshPhotosCardInPlace(next);
+    }
+    if (prev && next && JSON.stringify(prev.storage ?? null) !== JSON.stringify(next.storage ?? null)) {
+      if (editingStorage) {
+        const banner = document.getElementById('storage-stale-banner');
+        if (banner) banner.classList.remove('hidden');
+      } else {
+        refreshStorageCardInPlace(next);
+      }
     }
     return;
   }
@@ -1428,6 +1449,9 @@ function svgIcon(kind, className = '') {
     add('rect', { x: '6', y: '3', width: '12', height: '18', rx: '2', ry: '2' });
   } else if (kind === 'aspect-square') {
     add('rect', { x: '4', y: '4', width: '16', height: '16', rx: '2', ry: '2' });
+  } else if (kind === 'pin') {
+    add('path', { d: 'M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z' });
+    add('circle', { cx: '12', cy: '10', r: '3' });
   }
   return svg;
 }
@@ -2211,7 +2235,7 @@ function renderHomeView() {
       type: 'search',
       className: 'search-input',
       value: state.searchQuery,
-      placeholder: 'Search by keyword (title, brand, note, site…)',
+      placeholder: 'Search by keyword (title, brand, storage, site…)',
       autocomplete: 'off',
       spellcheck: 'false',
       'aria-label': 'Search listings by keyword',
@@ -2274,6 +2298,11 @@ function renderListingCard(listing) {
 
   const title = listing.draft?.title || listing.importFrom?.url || listing.note || 'Untitled item';
   const priceText = listing.draft ? formatDraftPrices(listing.draft, listing.trackedPlatforms) : '';
+  const storageText = listing.storage?.description
+    ? listing.storage.description
+    : listing.storage?.photo
+      ? 'Storage photo saved'
+      : '';
 
   const badges = el('div', { className: 'row' }, [
     el('span', { className: `pill ${statusPillClass(listing.stage)}`, text: stageLabel(listing.stage) }),
@@ -2324,6 +2353,12 @@ function renderListingCard(listing) {
               text: `${listing.photos.length} photo${listing.photos.length === 1 ? '' : 's'}`,
             }),
           ]),
+          storageText
+            ? el('div', { className: 'listing-storage' }, [
+                svgIcon('pin', 'listing-storage-icon'),
+                el('span', { className: 'listing-storage-text', text: storageText }),
+              ])
+            : null,
           badges,
         ]),
       ],
@@ -3446,6 +3481,9 @@ function renderDetailView(listingId) {
   state.draftUpdatedAt = listing.updatedAt;
   state.draftDirty = false;
   state.draftServerChanged = false;
+  state.storageListingId = listing.id;
+  state.storageDirty = false;
+  clearStorageStagedFile();
 
   const title = listing.draft?.title || listing.importFrom?.url || listing.note || 'Untitled item';
   const priceSummary = listing.draft ? formatDraftPrices(listing.draft, listing.trackedPlatforms) : '';
@@ -3470,6 +3508,30 @@ function renderDetailView(listingId) {
     listing.draft?.weight ?? listing.initialWeight,
     listing.draft?.dimensions ?? listing.initialDimensions,
   );
+  const storageChipLabel = listing.storage?.description
+    ? listing.storage.description
+    : listing.storage?.photo
+      ? 'Storage photo'
+      : '';
+  const headerStorageChip = storageChipLabel
+    ? el(
+        'button',
+        {
+          type: 'button',
+          className: 'storage-chip',
+          title: 'Jump to storage location',
+          onClick: () => {
+            const card = document.getElementById('storage-card');
+            if (card) {
+              card.open = true;
+              card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }
+          },
+        },
+        [svgIcon('pin', 'storage-chip-icon'), el('span', { className: 'storage-chip-text', text: storageChipLabel })],
+      )
+    : null;
+
   const header = el('div', { className: 'card stack-sm' }, [
     el('div', { className: 'row-between' }, [
       el('button', { type: 'button', className: 'btn btn-secondary btn-sm', text: '← Back', onClick: () => navigate('#/') }),
@@ -3481,23 +3543,28 @@ function renderDetailView(listingId) {
       packageSummary ? el('span', { className: 'pill pill-muted', text: packageSummary }) : null,
       renderCopyIdButton(listing.id),
     ]),
+    headerStorageChip,
     headerComp,
   ]);
 
   const isClosed = ['sold', 'delisted', 'cancelled'].includes(listing.status);
+  const isSold = listing.status === 'sold';
   const platformsCard = renderPlatformsCard(listing);
   const actionsCard = renderActionsCard(listing);
   const photosCard = renderPhotosCard(listing);
   const draftCard = listing.draft && !isClosed ? renderDraftEditorCard(listing) : null;
+  const storageCard = renderStorageCard(listing);
   const commandCard = renderCommandCard(listing);
   const activityCard = renderActivityCard(listing.id);
 
   mainContent.replaceChildren(
     header,
+    ...(isSold ? [storageCard] : []),
     platformsCard,
     actionsCard,
     photosCard,
     ...(draftCard ? [draftCard] : []),
+    ...(!isSold ? [storageCard] : []),
     commandCard,
     activityCard,
   );
@@ -3548,13 +3615,23 @@ function setDetailSectionOpen(key, isOpen) {
   }
 }
 
-function renderCollapsibleCard({ id, key, title, meta = null, bodyChildren = [], bodyClass = 'stack-sm', defaultOpen = true }) {
+function renderCollapsibleCard({
+  id,
+  key,
+  title,
+  meta = null,
+  bodyChildren = [],
+  bodyClass = 'stack-sm',
+  defaultOpen = true,
+  forceOpen = false,
+  extraClass = '',
+}) {
   const details = el(
     'details',
     {
       ...(id ? { id } : {}),
-      className: 'card collapsible-card',
-      open: getDetailSectionOpen(key, defaultOpen),
+      className: `card collapsible-card${extraClass ? ` ${extraClass}` : ''}`,
+      open: forceOpen ? true : getDetailSectionOpen(key, defaultOpen),
     },
     [
       el('summary', { className: 'collapsible-summary' }, [
@@ -3568,7 +3645,7 @@ function renderCollapsibleCard({ id, key, title, meta = null, bodyChildren = [],
     ],
   );
   details.addEventListener('toggle', () => {
-    setDetailSectionOpen(key, details.open);
+    if (!forceOpen) setDetailSectionOpen(key, details.open);
   });
   return details;
 }
@@ -4505,6 +4582,307 @@ function renderDraftEditorCard(listing) {
     if (card.open) autoResizeTitle();
   });
   return card;
+}
+
+function clearStorageStagedFile() {
+  if (state.storageStagedFile?.previewUrl) {
+    URL.revokeObjectURL(state.storageStagedFile.previewUrl);
+  }
+  state.storageStagedFile = null;
+  state.storageRemovePending = false;
+}
+
+function collectStorageSuggestions() {
+  const seen = new Set();
+  const out = [];
+  const sorted = [...state.listings].sort((a, b) =>
+    (b.storage?.updatedAt || b.updatedAt || '').localeCompare(a.storage?.updatedAt || a.updatedAt || ''),
+  );
+  for (const item of sorted) {
+    const desc = item.storage?.description?.trim();
+    if (!desc) continue;
+    const key = desc.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(desc);
+    if (out.length >= 25) break;
+  }
+  return out;
+}
+
+function refreshStorageCardInPlace(listing) {
+  const existing = document.getElementById('storage-card');
+  if (!existing) return;
+  existing.replaceWith(renderStorageCard(listing));
+}
+
+function renderStorageCard(listing) {
+  const isSold = listing.status === 'sold';
+  const savedStorage = listing.storage || null;
+  let saving = false;
+
+  const markDirty = () => {
+    state.storageDirty = true;
+    saveBtn.disabled = false;
+  };
+
+  const staleBanner = el('div', { id: 'storage-stale-banner', className: 'notice-banner hidden' }, [
+    el('span', { text: 'Storage location changed on the server.' }),
+    el('button', {
+      type: 'button',
+      className: 'btn btn-secondary btn-xs',
+      text: 'Reload',
+      onClick: () => {
+        state.storageDirty = false;
+        clearStorageStagedFile();
+        const latest = state.listings.find((l) => l.id === listing.id) || listing;
+        refreshStorageCardInPlace(latest);
+      },
+    }),
+  ]);
+
+  const previewWrap = el('div', { className: 'storage-preview-wrap' });
+  const photoBtnRow = el('div', { className: 'row' });
+
+  const fileInput = el('input', {
+    type: 'file',
+    accept: 'image/*',
+    className: 'hidden',
+    onChange: (event) => {
+      const file = event.target.files?.[0];
+      event.target.value = '';
+      if (!file) return;
+      stageStoragePhoto(file);
+    },
+  });
+
+  const stageStoragePhoto = (file) => {
+    clearStorageStagedFile();
+    state.storageStagedFile = { file, previewUrl: URL.createObjectURL(file) };
+    state.storageRemovePending = false;
+    markDirty();
+    syncPhotoPreview();
+  };
+
+  const takePhotoBtn = el('button', {
+    type: 'button',
+    className: 'btn btn-primary btn-sm',
+    text: 'Take Photo',
+    onClick: () =>
+      openMultiShotCamera({
+        existingCount: 0,
+        maxPhotos: 1,
+        onDone: (files) => {
+          const first = Array.from(files || [])[0];
+          if (first) stageStoragePhoto(first);
+        },
+      }),
+  });
+
+  const choosePhotoBtn = el('button', {
+    type: 'button',
+    className: 'btn btn-secondary btn-sm',
+    text: 'Choose Photo',
+    onClick: () => fileInput.click(),
+  });
+
+  const removePhotoBtn = el('button', {
+    type: 'button',
+    className: 'btn btn-danger btn-sm hidden',
+    text: 'Remove Photo',
+    onClick: () => {
+      clearStorageStagedFile();
+      if (savedStorage?.photo) state.storageRemovePending = true;
+      markDirty();
+      syncPhotoPreview();
+    },
+  });
+
+  photoBtnRow.append(takePhotoBtn, choosePhotoBtn, removePhotoBtn);
+
+  const syncPhotoPreview = () => {
+    const staged = state.storageStagedFile;
+    const activeSaved = !state.storageRemovePending ? savedStorage?.photo : null;
+    const hasPhoto = Boolean(staged || activeSaved);
+
+    choosePhotoBtn.textContent = hasPhoto ? 'Replace Photo' : 'Choose Photo';
+    removePhotoBtn.classList.toggle('hidden', !hasPhoto);
+
+    if (staged) {
+      previewWrap.replaceChildren(
+        el('div', { className: 'storage-photo-box' }, [
+          el('img', {
+            src: staged.previewUrl,
+            alt: 'Storage location preview',
+            className: 'storage-photo-img',
+            onClick: () =>
+              openLightbox([{ url: staged.previewUrl, caption: descInput.value.trim() || 'Storage location (unsaved)', alt: 'Storage location' }], 0),
+          }),
+          el('span', { className: 'storage-photo-badge unsaved', text: 'Unsaved photo' }),
+        ]),
+      );
+      previewWrap.classList.remove('hidden');
+    } else if (activeSaved) {
+      previewWrap.replaceChildren(
+        el('div', { className: 'storage-photo-box' }, [
+          el('img', {
+            src: activeSaved.thumbUrl || activeSaved.url,
+            alt: savedStorage?.description || 'Storage location',
+            className: 'storage-photo-img',
+            loading: 'lazy',
+            decoding: 'async',
+            onClick: () =>
+              openLightbox(
+                [{ url: activeSaved.url, caption: descInput.value.trim() || savedStorage?.description || 'Storage location', alt: 'Storage location' }],
+                0,
+              ),
+          }),
+          el('span', { className: 'storage-photo-badge', text: 'Tap to zoom' }),
+        ]),
+      );
+      previewWrap.classList.remove('hidden');
+    } else {
+      previewWrap.replaceChildren();
+      previewWrap.classList.add('hidden');
+    }
+  };
+
+  const suggestions = collectStorageSuggestions();
+  const datalistId = `storage-suggestions-${listing.id.replace(/[^a-z0-9_-]/gi, '')}`;
+  const datalist = el(
+    'datalist',
+    { id: datalistId },
+    suggestions.map((item) => el('option', { value: item })),
+  );
+
+  const descInput = el('input', {
+    type: 'text',
+    value: savedStorage?.description || '',
+    maxlength: 500,
+    list: datalistId,
+    placeholder: 'e.g. Garage shelf B, clear bin #3',
+    autocomplete: 'off',
+    onInput: markDirty,
+  });
+
+  const saveBtn = el('button', {
+    type: 'submit',
+    className: 'btn btn-primary',
+    style: 'flex:1',
+    text: 'Save Storage',
+  });
+
+  const clearBtn = savedStorage
+    ? el('button', {
+        type: 'button',
+        className: 'btn btn-secondary',
+        text: 'Clear',
+        onClick: async () => {
+          if (saving) return;
+          saving = true;
+          saveBtn.disabled = true;
+          clearBtn.disabled = true;
+          try {
+            const res = await api(`/api/listings/${encodeURIComponent(listing.id)}/storage`, { method: 'DELETE' });
+            state.storageDirty = false;
+            clearStorageStagedFile();
+            const idx = state.listings.findIndex((l) => l.id === listing.id);
+            if (idx !== -1 && res.listing) state.listings[idx] = res.listing;
+            showToast('Storage location cleared.', 'ok');
+            renderDetailView(listing.id);
+          } catch (error) {
+            showToast(error.message, 'error');
+            saving = false;
+            saveBtn.disabled = false;
+            clearBtn.disabled = false;
+          }
+        },
+      })
+    : null;
+
+  syncPhotoPreview();
+
+  const form = el(
+    'form',
+    {
+      className: 'stack-sm',
+      onSubmit: async (event) => {
+        event.preventDefault();
+        if (saving) return;
+        saving = true;
+        saveBtn.disabled = true;
+        saveBtn.textContent = 'Saving…';
+        try {
+          const description = descInput.value.trim();
+          let res;
+          if (state.storageStagedFile) {
+            const fd = new FormData();
+            fd.append('description', description);
+            fd.append('photo', state.storageStagedFile.file, state.storageStagedFile.file.name);
+            res = await api(`/api/listings/${encodeURIComponent(listing.id)}/storage`, {
+              method: 'PUT',
+              body: fd,
+            });
+          } else {
+            res = await api(`/api/listings/${encodeURIComponent(listing.id)}/storage`, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                description,
+                ...(state.storageRemovePending ? { removePhoto: true } : {}),
+              }),
+            });
+          }
+          state.storageDirty = false;
+          clearStorageStagedFile();
+          const idx = state.listings.findIndex((l) => l.id === listing.id);
+          if (idx !== -1 && res.listing) state.listings[idx] = res.listing;
+          showToast(res.listing?.storage ? 'Storage location saved.' : 'Storage location cleared.', 'ok');
+          renderDetailView(listing.id);
+        } catch (error) {
+          showToast(error.message, 'error');
+          saving = false;
+          saveBtn.disabled = false;
+          saveBtn.textContent = 'Save Storage';
+        }
+      },
+    },
+    [
+      staleBanner,
+      el('p', {
+        className: 'muted',
+        style: 'margin:0;font-size:13px',
+        text: isSold
+          ? 'Where you stored this item for packing & shipping.'
+          : 'Private — never posted to marketplaces. Kept even after the item sells so you can find it fast.',
+      }),
+      previewWrap,
+      fileInput,
+      photoBtnRow,
+      el('label', { className: 'field' }, [
+        el('span', { text: 'Where is it stored?' }),
+        descInput,
+        datalist,
+      ]),
+      el('div', { className: 'row' }, [saveBtn, clearBtn]),
+    ],
+  );
+
+  const metaBadge = savedStorage
+    ? el('span', { className: 'pill pill-ok', text: 'Saved' })
+    : el('span', { className: 'pill pill-muted', text: 'Private' });
+
+  return renderCollapsibleCard({
+    id: 'storage-card',
+    key: 'storage',
+    title: 'Storage Location',
+    meta: metaBadge,
+    bodyClass: 'stack-sm',
+    defaultOpen: true,
+    forceOpen: isSold,
+    extraClass: isSold && savedStorage ? 'storage-card-sold' : '',
+    bodyChildren: [form],
+  });
 }
 
 function renderCommandCard(listing) {

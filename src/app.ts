@@ -97,6 +97,13 @@ export interface DraftPatch {
   flaws?: unknown;
 }
 
+export interface StoragePatch {
+  /** Freeform description of where the item is stored. Pass empty string to clear. */
+  description?: string;
+  /** Uploaded photo to set/replace, `null` to remove the existing photo, or `undefined` to keep it. */
+  photo?: UploadedPhoto | null;
+}
+
 export interface AppDeps {
   post: Poster;
   store: ListingStore;
@@ -910,6 +917,104 @@ export class App {
             ? `Reply "update" to push changes to ${onSiteNames}, or "go" / "retry" for the rest.`
             : `Reply "update" to push these changes to ${onSiteNames}.`;
       await this.#say(draftMessage(next, this.#options.publishMode, 'Updated draft', footer, this.#platforms, updated.comp), updated.id);
+      result = { listing: updated };
+    });
+    return result;
+  }
+
+  /**
+   * Saves, updates, or clears the private storage location (description and/or photo) for a listing.
+   * Storage info is strictly local (never published to marketplaces) and is preserved after selling.
+   */
+  async updateStorageLocation(
+    listingId: string,
+    patch: StoragePatch,
+  ): Promise<{ listing?: Listing; error?: string; statusCode?: number }> {
+    const initial = this.#deps.store.get(listingId);
+    if (!initial) return { error: 'Listing not found.', statusCode: 404 };
+    const MAX_STORAGE_DESCRIPTION = 500;
+    if (patch.description !== undefined && patch.description.trim().length > MAX_STORAGE_DESCRIPTION) {
+      return {
+        error: `Storage description must be ${MAX_STORAGE_DESCRIPTION} characters or fewer.`,
+        statusCode: 400,
+      };
+    }
+
+    let result: { listing?: Listing; error?: string; statusCode?: number } = {};
+    await this.#inListing(listingId, async () => {
+      const current = this.#deps.store.get(listingId);
+      if (!current) {
+        result = { error: 'Listing not found.', statusCode: 404 };
+        return;
+      }
+
+      let newPhotoPath: string | undefined;
+      if (patch.photo) {
+        const storageDir = path.join(this.#options.dataDir, 'photos', current.id, 'storage');
+        const uniquePhoto: UploadedPhoto = {
+          ...patch.photo,
+          name: `storage-${randomBytes(4).toString('hex')}-${patch.photo.name}`,
+        };
+        const saved = await savePhotoBuffers([uniquePhoto], storageDir, this.#deps.log, 0, this.#photoOptimizeOptions());
+        if (saved.photos.length === 0) {
+          result = { error: `Could not save storage photo. ${saved.failures[0] ?? ''}`.trim(), statusCode: 400 };
+          return;
+        }
+        newPhotoPath = saved.photos[0]!;
+      }
+
+      let previousPhotoToDelete: string | undefined;
+      let updated: Listing;
+      try {
+        updated = await this.#deps.store.update(current.id, (entry) => {
+          const prev = entry.storage;
+          const nextDescription =
+            patch.description !== undefined ? patch.description.trim() : (prev?.description ?? '');
+          let nextPhoto = prev?.photo;
+          if (newPhotoPath) {
+            if (prev?.photo && prev.photo !== newPhotoPath) previousPhotoToDelete = prev.photo;
+            nextPhoto = newPhotoPath;
+          } else if (patch.photo === null) {
+            if (prev?.photo) previousPhotoToDelete = prev.photo;
+            nextPhoto = undefined;
+          }
+          if (!nextDescription && !nextPhoto) {
+            delete entry.storage;
+          } else {
+            entry.storage = {
+              ...(nextDescription ? { description: nextDescription } : {}),
+              ...(nextPhoto ? { photo: nextPhoto } : {}),
+              updatedAt: new Date().toISOString(),
+            };
+          }
+        });
+      } catch {
+        if (newPhotoPath) {
+          await rm(newPhotoPath, { force: true }).catch(() => {});
+          await removePhotoThumbnail(newPhotoPath);
+        }
+        result = { error: 'Listing not found.', statusCode: 404 };
+        return;
+      }
+
+      if (previousPhotoToDelete) {
+        await rm(previousPhotoToDelete, { force: true }).catch((error: unknown) => {
+          this.#deps.log(
+            `Could not delete old storage photo ${previousPhotoToDelete}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        });
+        await removePhotoThumbnail(previousPhotoToDelete);
+      }
+
+      const summary = updated.storage
+        ? [
+            updated.storage.description ? `Updated storage location: ${updated.storage.description}` : 'Updated storage photo',
+            updated.storage.description && newPhotoPath ? '(+ photo)' : '',
+          ]
+            .filter(Boolean)
+            .join(' ')
+        : 'Cleared storage location';
+      this.#recordUserMessage(summary, updated.id);
       result = { listing: updated };
     });
     return result;
