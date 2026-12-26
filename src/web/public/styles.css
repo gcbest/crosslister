@@ -153,6 +153,28 @@ textarea {
   }
 }
 
+.network-banner {
+  background: var(--warn-soft);
+  border-top: 1px solid var(--border);
+}
+
+.network-banner-inner {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 8px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--warn);
+}
+
+.network-banner-inner .btn {
+  flex-shrink: 0;
+}
+
 .update-banner {
   background: var(--accent-soft);
   border-top: 1px solid var(--border);
@@ -230,6 +252,10 @@ textarea {
 .login-card form {
   margin-top: 18px;
   text-align: left;
+}
+
+.offline-actions {
+  margin-top: 20px;
 }
 
 /* Cards & sections */

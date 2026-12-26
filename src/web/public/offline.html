@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0891b2">
+  <title>Crosslister — Connect to Wi-Fi</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <style>
+    :root {
+      --bg: #f1f5f9;
+      --surface: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --accent: #0891b2;
+      --accent-hover: #0e7490;
+      --radius: 14px;
+      --radius-sm: 10px;
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+      color-scheme: light dark;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120;
+        --surface: #131c31;
+        --border: #24324d;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --accent: #06b6d4;
+        --accent-hover: #22d3ee;
+        --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+      }
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100dvh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      font-size: 15px;
+      line-height: 1.45;
+    }
+    .offline-view {
+      min-height: 100dvh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .offline-card {
+      width: 100%;
+      max-width: 380px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 28px 22px;
+      box-shadow: var(--shadow);
+      text-align: center;
+    }
+    .offline-card img {
+      display: inline-block;
+      margin-bottom: 10px;
+    }
+    h1 {
+      margin: 6px 0 8px;
+      font-size: 21px;
+    }
+    p {
+      margin: 0 0 16px;
+      color: var(--muted);
+    }
+    .hint {
+      font-size: 13px;
+      margin-bottom: 20px;
+    }
+    button {
+      width: 100%;
+      min-height: 44px;
+      border: 0;
+      border-radius: var(--radius-sm);
+      background: var(--accent);
+      color: #ffffff;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+      padding: 10px 16px;
+    }
+    button:hover { background: var(--accent-hover); }
+    button:disabled { opacity: 0.7; cursor: default; }
+  </style>
+</head>
+<body>
+  <main class="offline-view">
+    <section class="offline-card" role="alert">
+      <img src="/icon.svg" alt="Crosslister" width="56" height="56">
+      <h1 id="title">Can't Reach Crosslister</h1>
+      <p id="message">
+        Make sure this device is connected to the correct home Wi-Fi network — not cellular data or a different Wi-Fi network — and try again.
+      </p>
+      <p class="hint" id="status"></p>
+      <button id="retry" type="button">Try Again</button>
+    </section>
+  </main>
+  <script>
+    const messageEl = document.getElementById('message');
+    const statusEl = document.getElementById('status');
+    const retryBtn = document.getElementById('retry');
+
+    function updateStatus() {
+      if (!navigator.onLine) {
+        messageEl.textContent = 'No Wi-Fi or internet connection detected. Connect to your home Wi-Fi network to use Crosslister.';
+      } else {
+        messageEl.textContent = 'Make sure this device is connected to the correct home Wi-Fi network — not cellular data or a different Wi-Fi network — and try again.';
+      }
+    }
+
+    function retry() {
+      retryBtn.disabled = true;
+      retryBtn.textContent = 'Checking…';
+      statusEl.textContent = '';
+      window.location.reload();
+    }
+
+    retryBtn.addEventListener('click', retry);
+    window.addEventListener('online', () => {
+      updateStatus();
+      statusEl.textContent = 'Connection changed — retrying…';
+      setTimeout(() => window.location.reload(), 400);
+    });
+    window.addEventListener('offline', updateStatus);
+    updateStatus();
+  </script>
+</body>
+</html>

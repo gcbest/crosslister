@@ -66,6 +66,8 @@ const state = {
   storageRemovePending: false,
   sseState: 'connecting',
   eventSource: null,
+  networkUnreachable: false,
+  bootFailed: false,
   busy: false,
   photoDragging: false,
   photoReorderEnabled: false,
@@ -76,6 +78,9 @@ const state = {
 
 let nextLocalFileId = 0;
 
+const offlineView = document.getElementById('offline-view');
+const offlineMessage = document.getElementById('offline-message');
+const offlineRetry = document.getElementById('offline-retry');
 const loginView = document.getElementById('login-view');
 const loginForm = document.getElementById('login-form');
 const loginPassword = document.getElementById('login-password');
@@ -88,6 +93,9 @@ const btnMarketplaceChecks = document.getElementById('btn-marketplace-checks');
 const btnNew = document.getElementById('btn-new');
 const btnLogout = document.getElementById('btn-logout');
 const navHome = document.getElementById('nav-home');
+const networkBanner = document.getElementById('network-banner');
+const networkBannerText = document.getElementById('network-banner-text');
+const btnRetryConnection = document.getElementById('btn-retry-connection');
 const updateBanner = document.getElementById('update-banner');
 const btnRefreshApp = document.getElementById('btn-refresh-app');
 const modalBackdrop = document.getElementById('modal-backdrop');
@@ -770,11 +778,97 @@ function navigate(hash) {
 
 // ---- API & SSE ----------------------------------------------------------------------------------
 
+function isNetworkError(error) {
+  if (!navigator.onLine) return true;
+  if (!error) return false;
+  if (error.isNetworkError) return true;
+  if (error.name === 'TypeError') return true;
+  const msg = String(error.message || '');
+  return /failed to fetch|load failed|networkerror|network request failed/i.test(msg);
+}
+
+function networkHelpMessage({ short = false } = {}) {
+  if (!navigator.onLine) {
+    return short
+      ? 'No Wi-Fi or internet connection. Connect to your home Wi-Fi network.'
+      : 'No Wi-Fi or internet connection detected. Connect to your home Wi-Fi network to use Crosslister.';
+  }
+  return short
+    ? "Can't reach Crosslister. Check that you're on the correct home Wi-Fi network (not cellular or another Wi-Fi)."
+    : 'Make sure this device is connected to the correct home Wi-Fi network — not cellular data or a different Wi-Fi network — and try again.';
+}
+
+function setNetworkBanner(visible) {
+  state.networkUnreachable = Boolean(visible);
+  if (networkBannerText) {
+    networkBannerText.textContent = networkHelpMessage({ short: true });
+  }
+  networkBanner?.classList.toggle('hidden', !visible);
+}
+
+function showOfflineView() {
+  state.bootFailed = true;
+  if (offlineMessage) offlineMessage.textContent = networkHelpMessage();
+  offlineView?.classList.remove('hidden');
+  loginView?.classList.add('hidden');
+  appView?.classList.add('hidden');
+}
+
+function hideOfflineView() {
+  state.bootFailed = false;
+  offlineView?.classList.add('hidden');
+}
+
+async function retryConnection() {
+  if (btnRetryConnection) {
+    btnRetryConnection.disabled = true;
+    btnRetryConnection.textContent = 'Checking…';
+  }
+  try {
+    const auth = await api('/api/auth/status');
+    state.authRequired = auth.authRequired;
+    if (auth.authRequired && !auth.authenticated) {
+      handleUnauthorized();
+      return;
+    }
+    setNetworkBanner(false);
+    if (!state.authenticated) {
+      await startAuthenticatedSession();
+    } else {
+      const snapshot = await api('/api/state');
+      applySnapshot(snapshot);
+      connectSse({ afterRev: snapshot.stateRev });
+    }
+  } catch (error) {
+    if (isNetworkError(error)) {
+      if (state.authenticated) setNetworkBanner(true);
+      else showOfflineView();
+    } else {
+      showToast(error.message || 'Could not reach server.', 'error', 5000);
+    }
+  } finally {
+    if (btnRetryConnection) {
+      btnRetryConnection.disabled = false;
+      btnRetryConnection.textContent = 'Retry';
+    }
+  }
+}
+
 async function api(path, options = {}) {
-  const res = await fetch(path, {
-    credentials: 'same-origin',
-    ...options,
-  });
+  let res;
+  try {
+    res = await fetch(path, {
+      credentials: 'same-origin',
+      ...options,
+    });
+  } catch (cause) {
+    if (state.authenticated) setNetworkBanner(true);
+    const err = new Error(networkHelpMessage());
+    err.isNetworkError = true;
+    err.cause = cause;
+    throw err;
+  }
+  setNetworkBanner(false);
   let data = null;
   try {
     data = await res.json();
@@ -794,6 +888,8 @@ async function api(path, options = {}) {
 function handleUnauthorized() {
   if (activeCameraClose) activeCameraClose(false, true);
   closeSse();
+  hideOfflineView();
+  setNetworkBanner(false);
   state.authenticated = false;
   state.authRequired = true;
   loginView.classList.remove('hidden');
@@ -816,14 +912,17 @@ function connectSse({ afterRev } = {}) {
 
   es.addEventListener('open', () => {
     setSseDot('connected');
+    setNetworkBanner(false);
   });
 
   es.addEventListener('ready', () => {
     setSseDot('connected');
+    setNetworkBanner(false);
   });
 
   es.addEventListener('state', (event) => {
     setSseDot('connected');
+    setNetworkBanner(false);
     applySnapshot(JSON.parse(event.data));
   });
 
@@ -876,13 +975,16 @@ function connectSse({ afterRev } = {}) {
 
   es.addEventListener('error', () => {
     setSseDot('offline');
-    // Check if the session expired
+    // Check if the session expired or the server is unreachable (wrong Wi-Fi / offline)
     void fetch('/api/auth/status', { credentials: 'same-origin' })
       .then((res) => res.json())
       .then((status) => {
+        setNetworkBanner(false);
         if (status.authRequired && !status.authenticated) handleUnauthorized();
       })
-      .catch(() => {});
+      .catch(() => {
+        if (state.authenticated) setNetworkBanner(true);
+      });
   });
 }
 
@@ -5397,16 +5499,59 @@ window.addEventListener('hashchange', () => {
   render();
 });
 
+offlineRetry?.addEventListener('click', async () => {
+  offlineRetry.disabled = true;
+  offlineRetry.textContent = 'Checking…';
+  try {
+    await boot();
+  } finally {
+    offlineRetry.disabled = false;
+    offlineRetry.textContent = 'Try Again';
+  }
+});
+
+btnRetryConnection?.addEventListener('click', () => {
+  void retryConnection();
+});
+
+window.addEventListener('offline', () => {
+  if (state.bootFailed) {
+    showOfflineView();
+  } else if (state.authenticated) {
+    setSseDot('offline');
+    setNetworkBanner(true);
+  }
+});
+
+window.addEventListener('online', () => {
+  if (state.bootFailed) {
+    void boot();
+  } else if (state.authenticated) {
+    void retryConnection();
+  }
+});
+
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && state.authenticated) {
-    if (!state.eventSource || state.eventSource.readyState === EventSource.CLOSED) {
+  if (document.visibilityState === 'visible') {
+    if (state.bootFailed) {
+      void boot();
+    } else if (state.authenticated && (!state.eventSource || state.eventSource.readyState === EventSource.CLOSED)) {
       connectSse();
     }
   }
 });
 
+function registerServiceWorker() {
+  if (!('serviceWorker' in navigator) || !window.isSecureContext) return;
+  navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {
+    // Ignore registration errors (e.g. unsupported browser or private mode)
+  });
+}
+
 async function startAuthenticatedSession() {
   const snapshot = await api('/api/state');
+  hideOfflineView();
+  setNetworkBanner(false);
   state.authenticated = true;
   loginView.classList.add('hidden');
   appView.classList.remove('hidden');
@@ -5415,8 +5560,11 @@ async function startAuthenticatedSession() {
 }
 
 async function boot() {
+  registerServiceWorker();
   try {
     const auth = await api('/api/auth/status');
+    hideOfflineView();
+    setNetworkBanner(false);
     state.authRequired = auth.authRequired;
     if (auth.authRequired && !auth.authenticated) {
       handleUnauthorized();
@@ -5424,6 +5572,10 @@ async function boot() {
     }
     await startAuthenticatedSession();
   } catch (error) {
+    if (isNetworkError(error)) {
+      showOfflineView();
+      return;
+    }
     showToast(error.message || 'Could not reach server.', 'error', 6000);
   }
 }

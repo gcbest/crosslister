@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import type { Server as HttpsServer } from 'node:https';
-import { createReadStream, readFileSync } from 'node:fs';
+import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { networkInterfaces } from 'node:os';
 import type { AddressInfo } from 'node:net';
@@ -169,6 +169,8 @@ interface UiBundle {
     js: PreparedAsset;
     manifest: PreparedAsset;
     icon: PreparedAsset;
+    offlineHtml: PreparedAsset | null;
+    sw: PreparedAsset | null;
   };
 }
 
@@ -351,12 +353,16 @@ export class WebServer {
   }
 
   #loadUiBundle(): UiBundle {
+    const offlinePath = path.join(this.#publicDir, 'offline.html');
+    const swPath = path.join(this.#publicDir, 'sw.js');
     const rawAssets = {
       html: readFileSync(path.join(this.#publicDir, 'index.html'), 'utf8'),
       css: readFileSync(path.join(this.#publicDir, 'styles.css'), 'utf8'),
       js: readFileSync(path.join(this.#publicDir, 'app.js'), 'utf8'),
       manifest: readFileSync(path.join(this.#publicDir, 'manifest.webmanifest'), 'utf8'),
       icon: readFileSync(this.#iconFile, 'utf8'),
+      offlineHtml: existsSync(offlinePath) ? readFileSync(offlinePath, 'utf8') : undefined,
+      sw: existsSync(swPath) ? readFileSync(swPath, 'utf8') : undefined,
     };
     const version = computeUiVersion(rawAssets);
     return {
@@ -367,6 +373,8 @@ export class WebServer {
         js: prepareStaticAsset(rawAssets.js),
         manifest: prepareStaticAsset(rawAssets.manifest),
         icon: prepareStaticAsset(rawAssets.icon),
+        offlineHtml: rawAssets.offlineHtml !== undefined ? prepareStaticAsset(rawAssets.offlineHtml) : null,
+        sw: rawAssets.sw !== undefined ? prepareStaticAsset(rawAssets.sw) : null,
       },
     };
   }
@@ -540,6 +548,13 @@ export class WebServer {
       }
       if (pathname === '/icon.svg' || pathname === '/apple-touch-icon.svg') {
         return this.#sendStatic(req, res, method, 'image/svg+xml', this.#assets.icon, 'public, max-age=86400');
+      }
+      if (pathname === '/offline.html' && this.#assets.offlineHtml) {
+        return this.#sendStatic(req, res, method, 'text/html; charset=utf-8', this.#assets.offlineHtml, 'no-cache');
+      }
+      if (pathname === '/sw.js' && this.#assets.sw) {
+        res.setHeader('Service-Worker-Allowed', '/');
+        return this.#sendStatic(req, res, method, 'text/javascript; charset=utf-8', this.#assets.sw, 'no-cache');
       }
     }
 
@@ -1228,13 +1243,23 @@ function ifNoneMatchMatches(header: string | string[] | undefined, etag: string)
   return false;
 }
 
-function computeUiVersion(assets: { html: string; css: string; js: string; manifest: string; icon: string }): string {
+function computeUiVersion(assets: {
+  html: string;
+  css: string;
+  js: string;
+  manifest: string;
+  icon: string;
+  offlineHtml?: string;
+  sw?: string;
+}): string {
   const hash = createHash('sha256');
   hash.update('html\0').update(assets.html).update('\0');
   hash.update('css\0').update(assets.css).update('\0');
   hash.update('js\0').update(assets.js).update('\0');
   hash.update('manifest\0').update(assets.manifest).update('\0');
   hash.update('icon\0').update(assets.icon);
+  if (assets.offlineHtml !== undefined) hash.update('\0offlineHtml\0').update(assets.offlineHtml);
+  if (assets.sw !== undefined) hash.update('\0sw\0').update(assets.sw);
   return hash.digest('hex').slice(0, 12);
 }
 

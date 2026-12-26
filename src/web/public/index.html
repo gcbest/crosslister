@@ -16,6 +16,20 @@
 <body>
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
+  <!-- Offline / wrong Wi-Fi screen (shown when the server cannot be reached) -->
+  <main id="offline-view" class="login-view hidden">
+    <section class="login-card" role="alert">
+      <img src="/icon.svg" alt="Crosslister" class="login-icon" width="56" height="56">
+      <h1 id="offline-title">Can't Reach Crosslister</h1>
+      <p id="offline-message" class="muted">
+        Make sure this device is connected to the correct home Wi-Fi network — not cellular data or a different Wi-Fi network — and try again.
+      </p>
+      <div class="offline-actions">
+        <button id="offline-retry" type="button" class="btn btn-primary btn-block">Try Again</button>
+      </div>
+    </section>
+  </main>
+
   <!-- Login screen (shown only when WEB_PASSWORD is set and session is unauthenticated) -->
   <main id="login-view" class="login-view hidden">
     <section class="login-card">
@@ -51,6 +65,12 @@
           >Checks ▾</button>
           <button id="btn-new" type="button" class="btn btn-primary btn-sm">+ New</button>
           <button id="btn-logout" type="button" class="btn btn-ghost btn-sm hidden" title="Sign out">Out</button>
+        </div>
+      </div>
+      <div id="network-banner" class="network-banner hidden" role="alert" aria-live="assertive">
+        <div class="network-banner-inner">
+          <span id="network-banner-text">Can't reach Crosslister. Make sure you're on the correct home Wi-Fi network.</span>
+          <button id="btn-retry-connection" type="button" class="btn btn-secondary btn-sm">Retry</button>
         </div>
       </div>
       <div id="update-banner" class="update-banner hidden" role="status" aria-live="polite">

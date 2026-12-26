@@ -2041,3 +2041,47 @@ test('storage location API saves, serves, replaces, searches, preserves after sa
   assert.equal(clearedBody.listing.storage, undefined);
   assert.equal(h.store.get(listing.id)?.storage, undefined);
 });
+
+test('serves offline/wrong-Wi-Fi fallback page, minimal service worker, and in-app network UI', async (t) => {
+  const h = await webHarness(t);
+
+  const offlineRes = await fetch(`${h.baseUrl}/offline.html`);
+  assert.equal(offlineRes.status, 200);
+  assert.match(offlineRes.headers.get('content-type') ?? '', /text\/html/);
+  assert.equal(offlineRes.headers.get('cache-control'), 'no-cache');
+  const offlineHtml = await offlineRes.text();
+  assert.match(offlineHtml, /Can't Reach Crosslister/);
+  assert.match(offlineHtml, /Wi-Fi/i);
+  assert.match(offlineHtml, /cellular/i);
+  assert.match(offlineHtml, /id="retry"/);
+
+  const swRes = await fetch(`${h.baseUrl}/sw.js`);
+  assert.equal(swRes.status, 200);
+  assert.match(swRes.headers.get('content-type') ?? '', /text\/javascript/);
+  assert.equal(swRes.headers.get('cache-control'), 'no-cache');
+  assert.equal(swRes.headers.get('service-worker-allowed'), '/');
+  const swJs = await swRes.text();
+  assert.match(swJs, /crosslister-offline-/);
+  assert.match(swJs, /\/offline\.html/);
+  assert.match(swJs, /request\.mode === 'navigate'/);
+  assert.doesNotMatch(swJs, /cache\.add\([^)]*\/api\//);
+
+  const html = await (await fetch(`${h.baseUrl}/`)).text();
+  assert.match(html, /id="offline-view"/);
+  assert.match(html, /id="offline-retry"/);
+  assert.match(html, /id="network-banner"/);
+  assert.match(html, /id="btn-retry-connection"/);
+  assert.match(html, /Wi-Fi/i);
+
+  const css = await (await fetch(`${h.baseUrl}/styles.css`)).text();
+  assert.match(css, /\.network-banner/);
+  assert.match(css, /\.offline-actions/);
+
+  const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
+  assert.match(js, /function isNetworkError/);
+  assert.match(js, /function networkHelpMessage/);
+  assert.match(js, /function setNetworkBanner/);
+  assert.match(js, /function showOfflineView/);
+  assert.match(js, /function registerServiceWorker/);
+  assert.match(js, /navigator\.serviceWorker\.register\('\/sw\.js'/);
+});
