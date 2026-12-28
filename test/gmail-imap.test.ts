@@ -279,6 +279,16 @@ test('classifies eBay and Mercari sold emails accurately in INBOX vs dedicated l
   assert.equal(classifySaleEmail({ from: 'eBay <ebay@ebay.com>', subject: 'Ship now: Patagonia Jacket' }, 'crosslister-sold'), 'ebay');
   assert.equal(classifySaleEmail({ from: 'Mercari <no-reply@mercari.com>', subject: 'Buyer purchased Patagonia Jacket' }, 'crosslister-sold'), 'mercari');
   assert.equal(classifySaleEmail({ from: 'spam@example.com', subject: 'Hello there' }, 'crosslister-sold'), null);
+
+  // Self-sent [Crosslister] alert emails are always ignored to prevent IMAP trigger loops
+  assert.equal(
+    classifySaleEmail({ from: 'eBay <ebay@ebay.com>', subject: '[Crosslister] URGENT: eBay sale blocked — You made a sale!' }, 'INBOX'),
+    null,
+  );
+  assert.equal(
+    classifySaleEmail({ from: 'eBay <ebay@ebay.com>', subject: '  [crosslister] Sold email received' }, 'crosslister-sold'),
+    null,
+  );
 });
 
 test('a dedicated label favours recall: listing titles may contain any word', () => {

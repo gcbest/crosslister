@@ -164,3 +164,64 @@ test('WEB_TLS_* config resolves cert/key paths and validates incomplete or malfo
     /WEB_TLS_HOST/,
   );
 });
+
+test('alerts config defaults to Gmail email when Gmail is set and validates email/webhook overrides', () => {
+  assert.deepEqual(loadConfig({}).alerts, {});
+
+  const gmailEnv = { GMAIL_USER: 'seller@gmail.com', GMAIL_APP_PASSWORD: 'abcd efgh' };
+  const autoEmail = loadConfig(gmailEnv);
+  assert.deepEqual(autoEmail.alerts, {
+    email: {
+      user: 'seller@gmail.com',
+      appPassword: 'abcdefgh',
+      to: 'seller@gmail.com',
+      host: 'smtp.gmail.com',
+      port: 465,
+    },
+  });
+
+  const disabledEmail = loadConfig({ ...gmailEnv, ALERT_EMAIL_ENABLED: 'false' });
+  assert.deepEqual(disabledEmail.alerts, {});
+
+  const withWebhook = loadConfig({
+    ...gmailEnv,
+    ALERT_EMAIL_TO: 'alerts@example.com',
+    ALERT_SMTP_HOST: 'smtp.example.com',
+    ALERT_SMTP_PORT: '1465',
+    ALERT_WEBHOOK_URL: 'https://ntfy.sh/crosslister-test',
+    ALERT_WEBHOOK_TOKEN: 'secret-webhook-token',
+  });
+  assert.deepEqual(withWebhook.alerts, {
+    email: {
+      user: 'seller@gmail.com',
+      appPassword: 'abcdefgh',
+      to: 'alerts@example.com',
+      host: 'smtp.example.com',
+      port: 1465,
+    },
+    webhook: {
+      url: 'https://ntfy.sh/crosslister-test',
+      token: 'secret-webhook-token',
+    },
+  });
+
+  assert.throws(() => loadConfig({ ALERT_EMAIL_ENABLED: 'true' }), /ALERT_EMAIL_ENABLED/);
+  assert.throws(
+    () =>
+      loadConfig({
+        ...gmailEnv,
+        ALERT_EMAIL_TO: 'bad-email',
+        ALERT_SMTP_HOST: 'bad host',
+        ALERT_SMTP_PORT: '99999',
+        ALERT_WEBHOOK_URL: 'ftp://bad.example/hook',
+        ALERT_WEBHOOK_TOKEN: 'line1\nmy-secret-token',
+      }),
+    (error: Error) => {
+      for (const key of ['ALERT_EMAIL_TO', 'ALERT_SMTP_HOST', 'ALERT_SMTP_PORT', 'ALERT_WEBHOOK_URL', 'ALERT_WEBHOOK_TOKEN']) {
+        assert.match(error.message, new RegExp(key));
+      }
+      assert.doesNotMatch(error.message, /my-secret-token/);
+      return true;
+    },
+  );
+});

@@ -11,6 +11,7 @@ import {
 import type { PriceChange, ThreadCommand } from './commands.ts';
 import { cleanTitle, parseCondition, parsePrice, parseShipping } from './draft.ts';
 import { channelHelp, draftMessage, isOpen, listingStage, photoList, platformLines } from './messages.ts';
+import type { AlertNotifier } from './notifications.ts';
 import { OpencodeShutdownError } from './opencode.ts';
 import { nextPhotoIndex, removePhotoThumbnail, savePhotoBuffers, savePhotos } from './photos.ts';
 import type { PhotoOptimizeOptions, UploadedPhoto } from './photos.ts';
@@ -118,6 +119,8 @@ export interface AppDeps {
   images?: (url: string) => Promise<DownloadedImage>;
   /** Optional hook notified when a user sends a command or upload. */
   onUserMessage?: (event: UserMessageEvent) => void;
+  /** Optional out-of-band notifier (email/webhook) for urgent and blocked-sale alerts. */
+  notify?: AlertNotifier;
 }
 
 export const DEFAULT_PRUNE_CLOSED_PHOTOS_DAYS = 3;
@@ -193,7 +196,12 @@ export class App {
     this.#deps = deps;
     this.#images = deps.images ?? ((url) => fetchRemoteImage(url));
     const shared = { store: deps.store, queue: deps.queue, browser: deps.browser, post: deps.post, log: deps.log, platforms: this.#platforms };
-    this.#sales = new SalesMonitor({ ...shared, dryRun: options.dryRun, watchUntrackedSales: options.watchUntrackedSales });
+    this.#sales = new SalesMonitor({
+      ...shared,
+      dryRun: options.dryRun,
+      watchUntrackedSales: options.watchUntrackedSales,
+      notify: deps.notify,
+    });
     this.#publisher = new Publisher({ ...shared, delistOwed: (id) => this.#sales.delistOwed(id) });
   }
 
@@ -1095,14 +1103,15 @@ export class App {
     const name = PLATFORM_NAMES[email.platform];
     const subject = email.subject ? ` ("${email.subject.slice(0, 120)}")` : '';
     this.#deps.log(`gmail: ${name} sold email${subject}; checking ${name} sales`);
-    this.#run('gmail sale check', () => this.#sales.checkPlatform(email.platform));
+    const trigger = { source: 'email' as const, ...(email.subject ? { subject: email.subject } : {}) };
+    this.#run('gmail sale check', () => this.#sales.checkPlatform(email.platform, trigger));
   }
 
   /** The Gmail watcher stopped for good (bad password, missing label). Said once until it works again. */
   async gmailFailed(detail: string): Promise<void> {
     const { store, log } = this.#deps;
     log(`Gmail watch stopped: ${detail}`);
-    if (this.#stopped || !(await store.addAlert(GMAIL_ALERT))) return;
+    if (this.#stopped || !(await store.addAlert(GMAIL_ALERT, detail))) return;
     const minutes = this.#options.saleCheckIntervalMinutes;
     const fallback =
       this.#saleCheckTimes.length > 0
@@ -1110,14 +1119,27 @@ export class App {
         : minutes > 0
           ? `Sales are still checked every ${minutes} min.`
           : 'Sale checks are off, so click "Check Sales" to look for sales.';
+    const text =
+      `Gmail sale-email watch stopped: ${detail}\n` +
+      `Fix GMAIL_USER, GMAIL_APP_PASSWORD or GMAIL_MAILBOX in .env and restart. ${fallback}`;
     try {
-      await this.#deps.post(
-        `Gmail sale-email watch stopped: ${detail}\n` +
-          `Fix GMAIL_USER, GMAIL_APP_PASSWORD or GMAIL_MAILBOX in .env and restart. ${fallback}`,
-      );
+      await this.#deps.post(text);
     } catch (error) {
       await store.clearAlert(GMAIL_ALERT);
       log(`Activity post failed: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    if (this.#deps.notify) {
+      try {
+        await this.#deps.notify({
+          key: GMAIL_ALERT,
+          severity: 'warning',
+          title: 'Gmail sale-email watch stopped',
+          body: text,
+        });
+      } catch (error) {
+        log(`Alert notify failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
   }
 

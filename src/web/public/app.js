@@ -65,6 +65,7 @@ const state = {
   storageStagedFile: null, // { file, previewUrl } | null
   storageRemovePending: false,
   sseState: 'connecting',
+  alerts: [],
   eventSource: null,
   networkUnreachable: false,
   bootFailed: false,
@@ -96,6 +97,8 @@ const navHome = document.getElementById('nav-home');
 const networkBanner = document.getElementById('network-banner');
 const networkBannerText = document.getElementById('network-banner-text');
 const btnRetryConnection = document.getElementById('btn-retry-connection');
+const alertBanner = document.getElementById('alert-banner');
+const alertBannerInner = document.getElementById('alert-banner-inner');
 const updateBanner = document.getElementById('update-banner');
 const btnRefreshApp = document.getElementById('btn-refresh-app');
 const modalBackdrop = document.getElementById('modal-backdrop');
@@ -933,6 +936,7 @@ function connectSse({ afterRev } = {}) {
 
   es.addEventListener('listings', (event) => {
     const payload = JSON.parse(event.data);
+    if (Array.isArray(payload.alerts)) applyAlerts(payload.alerts);
     applyListings(payload.listings || []);
   });
 
@@ -1007,12 +1011,53 @@ function checkUiVersion(serverVersion) {
   updateBanner?.classList.toggle('hidden', !mismatch);
 }
 
+function applyAlerts(nextAlerts) {
+  state.alerts = Array.isArray(nextAlerts) ? nextAlerts : [];
+  if (!alertBanner || !alertBannerInner) return;
+  alertBannerInner.textContent = '';
+  if (state.alerts.length === 0) {
+    alertBanner.classList.add('hidden');
+    return;
+  }
+  const list = document.createElement('div');
+  list.className = 'alert-banner-list';
+  for (const alert of state.alerts) {
+    const item = document.createElement('div');
+    item.className = 'alert-banner-item';
+    const copy = document.createElement('div');
+    copy.className = 'alert-banner-copy';
+    const title = document.createElement('span');
+    title.className = 'alert-banner-title';
+    title.textContent = alert.title || 'Action required';
+    copy.appendChild(title);
+    if (alert.detail) {
+      const detail = document.createElement('span');
+      detail.className = 'alert-banner-detail';
+      detail.textContent = alert.detail;
+      copy.appendChild(detail);
+    }
+    item.appendChild(copy);
+    if (alert.kind === 'platform') {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-secondary btn-sm';
+      btn.textContent = 'Check Sales';
+      btn.addEventListener('click', () => void triggerCheckSales(btn));
+      item.appendChild(btn);
+    }
+    list.appendChild(item);
+  }
+  alertBannerInner.appendChild(list);
+  alertBanner.classList.remove('hidden');
+}
+
 function applySnapshot(snapshot) {
   checkUiVersion(snapshot.uiVersion);
   state.config = snapshot.config;
   state.queueSize = snapshot.queueSize || 0;
   state.activity = snapshot.activity || [];
   btnLogout.classList.toggle('hidden', !snapshot.config?.authEnabled);
+  applyAlerts(snapshot.alerts || []);
   applyListings(snapshot.listings || []);
 }
 

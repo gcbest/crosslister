@@ -12,6 +12,7 @@ import { checkEbaySalesViaBrowse, listEbayActiveListingsViaBrowse } from './ebay
 import { checkMercariSalesViaBrowse, listMercariActiveListingsViaBrowse } from './mercari-sales.ts';
 import { GeminiDecisionsClient } from './gemini-decisions.ts';
 import { GmailImapWatcher, ImapError } from './gmail-imap.ts';
+import { createAlertNotifier } from './notifications.ts';
 import { OpencodeCli } from './opencode.ts';
 import { formatReport, hasFailure, localChecks, runPreflight } from './preflight.ts';
 import { JobQueue } from './queue.ts';
@@ -121,6 +122,7 @@ async function main(): Promise<void> {
       : undefined;
   const browseBin = findBrowseBin();
   const browseClient = browseBin ? new BrowseClient({ bin: browseBin, log }) : undefined;
+  const notify = createAlertNotifier(config.alerts, log);
 
   const app = new App(
     {
@@ -164,6 +166,7 @@ async function main(): Promise<void> {
       }),
       images: (url) => fetchRemoteImage(url),
       onUserMessage: (event) => void activity.record({ role: 'user', ...event }),
+      notify,
     },
   );
   const web = new WebServer({
@@ -255,8 +258,12 @@ async function main(): Promise<void> {
       ? ` Photos: max ${config.photoMaxDimension}px q=${config.photoJpegQuality}.`
       : ' Photos: resize off.';
   const pruneNote = config.pruneClosedPhotosDays > 0 ? ` Prune closed photos: after ${config.pruneClosedPhotosDays}d.` : ' Prune closed photos: off.';
+  const alertChannels: string[] = [];
+  if (config.alerts.email) alertChannels.push(`email (${config.alerts.email.to})`);
+  if (config.alerts.webhook) alertChannels.push('webhook');
+  const alertsNote = alertChannels.length > 0 ? ` Alerts: ${alertChannels.join(', ')}.` : ' Alerts: Web UI only.';
   log(
-    `Platforms: ${config.platforms.join(', ')}. Publish mode: ${config.publishMode}. Sale checks: ${checks}. Status sync: ${statusSync}.${photoNote}${pruneNote}${decisionsNote}${gmailNote}${config.autoDelistDryRun ? ' Automatic delisting is a dry run.' : ''}${untrackedNote}`,
+    `Platforms: ${config.platforms.join(', ')}. Publish mode: ${config.publishMode}. Sale checks: ${checks}. Status sync: ${statusSync}.${photoNote}${pruneNote}${decisionsNote}${gmailNote}${alertsNote}${config.autoDelistDryRun ? ' Automatic delisting is a dry run.' : ''}${untrackedNote}`,
   );
 }
 

@@ -857,3 +857,56 @@ test('syncStatusNow rejects overlapping sync requests', async (t) => {
   await first;
   await h.app.idle();
 });
+
+test('urgent alerts fire on blocked checks, re-alert on every blocked sale email, and handle untracked/delist/gmail alerts', async (t) => {
+  const h = await harness(t, { watchUntrackedSales: true }, [makeListing()]);
+  await h.store.seedExternalSales('ebay', []);
+  await h.store.seedExternalSales('mercari', []);
+  h.browser.onSales = (on) =>
+    on === 'ebay' ? { status: 'needs_human', items: [], detail: 'Sign in or Register | eBay' } : { status: 'ok', items: [] };
+
+  // Scheduled check alerts once and notifies urgently
+  await h.app.tick();
+  await h.app.tick();
+  assert.equal(h.posts.said(/eBay sale check needs you in Chrome/), 1);
+  assert.equal(h.notifications.filter((n) => n.severity === 'urgent' && n.platform === 'ebay').length, 1);
+
+  // Subsequent eBay sold emails MUST re-alert even though check:ebay is already recorded
+  h.app.handleSaleEmail({ platform: 'ebay', subject: 'You made the sale for Item One' });
+  await h.app.idle();
+  h.app.handleSaleEmail({ platform: 'ebay', subject: 'You made the sale for Item Two' });
+  await h.app.idle();
+  assert.equal(h.posts.said(/Sold email received: "You made the sale for Item One"/), 1);
+  assert.equal(h.posts.said(/Sold email received: "You made the sale for Item Two"/), 1);
+  assert.equal(h.notifications.filter((n) => n.title.includes('sale blocked')).length, 2);
+
+  // Untracked Mercari sale while eBay active listings needs sign-in alerts and re-alerts on email
+  h.browser.onSales = (on) =>
+    on === 'mercari'
+      ? { status: 'ok', items: [{ title: 'Mercari Sold Item A', platformItemId: 'm99900011122', soldAt: '2026-12-26' }] }
+      : { status: 'needs_human', items: [], detail: 'Sign in or Register | eBay' };
+  h.browser.onActiveListings = () => ({ status: 'needs_human', items: [], detail: 'Sign in or Register | eBay' });
+  h.app.handleSaleEmail({ platform: 'mercari', subject: "You've made a sale: Mercari Sold Item A" });
+  await h.app.idle();
+  h.app.handleSaleEmail({ platform: 'mercari', subject: "You've made a sale: Mercari Sold Item B" });
+  await h.app.idle();
+  assert.equal(h.posts.said(/eBay active listings check needs you in Chrome/), 2);
+  assert.equal(h.notifications.filter((n) => n.title.includes('delist blocked')).length, 2);
+
+  // Delist needs_human and max-attempt error both trigger urgent notifications
+  const delistNeedsHuman = await harness(t, {}, [owing({ status: 'pending', attempts: 0 })]);
+  delistNeedsHuman.browser.onDelist = () => ({ status: 'needs_human', detail: 'Login required' });
+  await delistNeedsHuman.command('delist mercari');
+  assert.equal(delistNeedsHuman.notifications.filter((n) => n.title === 'Mercari delist needs sign-in').length, 1);
+
+  const delistMaxErr = await harness(t, {}, [owing({ status: 'error', attempts: 2, detail: 'boom' })]);
+  delistMaxErr.browser.onDelist = () => ({ status: 'error', detail: 'still boom' });
+  delistMaxErr.app.start();
+  await until(() => delistMaxErr.notifications.some((n) => n.title === 'Mercari delist failed 3 times'));
+  await delistMaxErr.app.idle();
+
+  // Gmail fatal failure stores alert detail and sends warning notification
+  await h.app.gmailFailed('Invalid credentials');
+  assert.equal(h.store.activeAlerts().find((a) => a.key === 'gmail:fatal')?.detail, 'Invalid credentials');
+  assert.equal(h.notifications.filter((n) => n.key === 'gmail:fatal' && n.severity === 'warning').length, 1);
+});

@@ -63,6 +63,7 @@ export async function runPreflight(deps: PreflightDeps = {}): Promise<CheckResul
   const secrets = [
     config?.gmail?.appPassword,
     config?.web.password,
+    config?.alerts.webhook?.token,
     config?.geminiDecisions.apiKey,
   ].filter((value): value is string => Boolean(value));
   return results.map((result) => ({ ...result, detail: redact(result.detail, secrets) }));

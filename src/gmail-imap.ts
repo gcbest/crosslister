@@ -164,6 +164,7 @@ function senderDomain(from: string): string {
  * In `INBOX`, the sender domain and sold wording are both required, and non-sale wording vetoes.
  */
 export function classifySaleEmail(headers: { from: string; subject: string }, mailbox: string): Platform | null {
+  if (/^\s*\[crosslister\]/i.test(headers.subject)) return null;
   const domain = senderDomain(headers.from);
   const subject = headers.subject;
   const sender = ALL_PLATFORMS.find((platform) => matchesEmailSender(platform, domain));

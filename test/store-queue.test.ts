@@ -123,6 +123,31 @@ test('delete removes a listing and its per-listing alerts across reload', async 
   assert.deepEqual(reloaded.all().map((l) => l.id), ['two']);
 });
 
+test('alertDetails persist across reload, update in place, and clear on clearAlert/delete', async (t) => {
+  const file = path.join(tempDir(t), 'l.json');
+  const store = new ListingStore(file);
+  await store.insert(makeListing({ id: 'one' }));
+  assert.equal(await store.addAlert('check:ebay', 'Sign in required'), true);
+  assert.equal(await store.addAlert('check:ebay', 'Sign in required'), false);
+  assert.equal(await store.addAlert('check:ebay', 'CAPTCHA challenge'), false);
+  assert.equal(await store.addAlert('double:one:ebay', 'Double sale'), true);
+
+  const reloaded = new ListingStore(file);
+  await reloaded.load();
+  const alerts = reloaded.activeAlerts();
+  assert.equal(alerts.length, 2);
+  assert.equal(alerts.find((a) => a.key === 'check:ebay')?.detail, 'CAPTCHA challenge');
+  assert.equal(alerts.find((a) => a.key === 'double:one:ebay')?.detail, 'Double sale');
+
+  await reloaded.delete('one');
+  assert.deepEqual(
+    reloaded.activeAlerts().map((a) => a.key),
+    ['check:ebay'],
+  );
+  await reloaded.clearAlert('check:ebay');
+  assert.deepEqual(reloaded.activeAlerts(), []);
+});
+
 test('externalSalesState seeds, deduplicates, caps at 500, survives reload, and is unaffected by delete', async (t) => {
   const file = path.join(tempDir(t), 'l.json');
   const store = new ListingStore(file);

@@ -9,6 +9,7 @@ import {
   resolveGeminiDecisionsApiKey,
 } from './gemini-decisions.ts';
 import type { ApiKeySource } from './gemini-decisions.ts';
+import type { AlertsConfig, EmailAlertConfig, WebhookAlertConfig } from './notifications.ts';
 import { DEFAULT_PHOTO_JPEG_QUALITY, DEFAULT_PHOTO_MAX_DIMENSION } from './photos.ts';
 import { ALL_PLATFORMS, DEFAULT_PLATFORMS, parsePlatformList } from './platforms.ts';
 import type { Platform, PublishMode } from './types.ts';
@@ -77,6 +78,7 @@ export interface Config {
   /** Days after a listing is sold/delisted/cancelled before pruning non-cover photos (0 disables). */
   pruneClosedPhotosDays: number;
   gmail?: GmailConfig;
+  alerts: AlertsConfig;
   geminiDecisions: GeminiDecisionsConfig;
 }
 
@@ -144,6 +146,63 @@ export function loadConfig(env: Env = process.env): Config {
     if (/[\r\n\s]/.test(gmailHost)) problems.push('GMAIL_IMAP_HOST looks wrong');
     gmail = { user: gmailUser, appPassword: gmailPassword, mailbox: gmailMailbox, host: gmailHost, port: gmailPort };
   }
+
+  const rawAlertEmailEnabled = get('ALERT_EMAIL_ENABLED');
+  const alertEmailEnabled = rawAlertEmailEnabled
+    ? choice('ALERT_EMAIL_ENABLED', ['true', 'false'], 'false') === 'true'
+    : Boolean(gmail);
+  let alertEmail: EmailAlertConfig | undefined;
+  if (alertEmailEnabled) {
+    if (!gmailUser || !gmailPassword) {
+      problems.push('ALERT_EMAIL_ENABLED=true requires GMAIL_USER and GMAIL_APP_PASSWORD');
+    }
+    const alertTo = get('ALERT_EMAIL_TO') || gmailUser;
+    const alertSmtpHost = get('ALERT_SMTP_HOST') || 'smtp.gmail.com';
+    const alertSmtpPort = number('ALERT_SMTP_PORT', 465, 1, 65535);
+    if (!alertTo || /[\r\n]/.test(alertTo) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(alertTo)) {
+      problems.push('ALERT_EMAIL_TO looks wrong (expected an email address)');
+    }
+    if (/[\r\n\s]/.test(alertSmtpHost)) problems.push('ALERT_SMTP_HOST looks wrong');
+    if (gmailUser && gmailPassword && alertTo && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(alertTo) && !/[\r\n\s]/.test(alertSmtpHost)) {
+      alertEmail = {
+        user: gmailUser,
+        appPassword: gmailPassword,
+        to: alertTo,
+        host: alertSmtpHost,
+        port: alertSmtpPort,
+      };
+    }
+  }
+
+  const rawAlertWebhookUrl = get('ALERT_WEBHOOK_URL');
+  const alertWebhookToken = get('ALERT_WEBHOOK_TOKEN');
+  let alertWebhook: WebhookAlertConfig | undefined;
+  if (rawAlertWebhookUrl) {
+    if (/[\r\n\s]/.test(rawAlertWebhookUrl)) {
+      problems.push('ALERT_WEBHOOK_URL looks wrong');
+    } else {
+      try {
+        const parsedWebhook = new URL(rawAlertWebhookUrl);
+        if (parsedWebhook.protocol !== 'http:' && parsedWebhook.protocol !== 'https:') {
+          problems.push('ALERT_WEBHOOK_URL must use http:// or https://');
+        } else {
+          alertWebhook = {
+            url: rawAlertWebhookUrl,
+            ...(alertWebhookToken ? { token: alertWebhookToken } : {}),
+          };
+        }
+      } catch {
+        problems.push('ALERT_WEBHOOK_URL looks wrong (expected an http:// or https:// URL)');
+      }
+    }
+  }
+  if (alertWebhookToken && /[\r\n]/.test(alertWebhookToken)) {
+    problems.push('ALERT_WEBHOOK_TOKEN must be a single line');
+  }
+  const alerts: AlertsConfig = {
+    ...(alertEmail ? { email: alertEmail } : {}),
+    ...(alertWebhook ? { webhook: alertWebhook } : {}),
+  };
 
   const rawWebPort = get('WEB_PORT');
   const port = number('WEB_PORT', 3000, 1, 65535);
@@ -229,6 +288,7 @@ export function loadConfig(env: Env = process.env): Config {
     photoJpegQuality: number('PHOTO_JPEG_QUALITY', DEFAULT_PHOTO_JPEG_QUALITY, 1, 100),
     pruneClosedPhotosDays: number('PRUNE_CLOSED_PHOTOS_DAYS', DEFAULT_PRUNE_CLOSED_PHOTOS_DAYS, 0, 3650),
     gmail,
+    alerts,
     geminiDecisions: {
       enabled: decisionsEnabled && Boolean(resolvedDecisionsKey),
       ...(resolvedDecisionsKey ? { apiKey: resolvedDecisionsKey.key, apiKeySource: resolvedDecisionsKey.source } : {}),

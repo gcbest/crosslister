@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { formatPrice, listingTitle } from './messages.ts';
 import { externalSaleKey, isSyncEligiblePlatform, matchActiveListings, matchExternalListing, matchSoldItem, saleKey } from './matching.ts';
+import type { AlertNotification, AlertNotifier, AlertSeverity } from './notifications.ts';
 import {
   ALL_PLATFORMS,
   DEFAULT_PLATFORMS,
@@ -40,6 +41,20 @@ export interface SalesDeps {
   dryRun: boolean;
   /** Also check configured marketplaces for sales of items created outside Crosslister. */
   watchUntrackedSales?: boolean;
+  /** Optional out-of-band notifier (email/webhook) for urgent and blocked-sale alerts. */
+  notify?: AlertNotifier;
+}
+
+export interface SaleEmailTrigger {
+  source: 'email';
+  subject?: string;
+}
+
+interface AlertMeta {
+  severity: AlertSeverity;
+  title: string;
+  platform?: Platform;
+  detail?: string;
 }
 
 /** Automatic retries of a delist that failed. Anything needing a human waits for the human. */
@@ -84,7 +99,7 @@ export class SalesMonitor {
   readonly #deps: SalesDeps;
   readonly #platforms: readonly Platform[];
   readonly #delisting = new Set<string>();
-  readonly #pendingPlatforms = new Set<Platform>();
+  readonly #pendingPlatforms = new Map<Platform, SaleEmailTrigger | undefined>();
   #checking = false;
   #syncing = false;
   #retrying = false;
@@ -105,13 +120,14 @@ export class SalesMonitor {
    * Checks one platform right away (for an instant sale email trigger).
    * If a check is already running, queues this platform so the trigger is never dropped.
    */
-  async checkPlatform(platform: Platform): Promise<void> {
+  async checkPlatform(platform: Platform, trigger?: SaleEmailTrigger): Promise<void> {
     if (!this.#livePlatforms().includes(platform)) return;
     if (this.#checking) {
-      this.#pendingPlatforms.add(platform);
+      const existing = this.#pendingPlatforms.get(platform);
+      this.#pendingPlatforms.set(platform, trigger ?? existing);
       return;
     }
-    await this.#runCheck(false, [platform]);
+    await this.#runCheck(false, [platform], trigger);
     await this.retryFailedDelists();
   }
 
@@ -178,10 +194,23 @@ export class SalesMonitor {
       const alertKey = `sync-check:${platform}`;
       if (result.status !== 'ok') {
         const advice = result.status === 'needs_human' ? 'needs you in Chrome (the tab is still open)' : 'failed';
-        const text = `${name} status sync ${advice}: ${result.detail ?? 'no reason given'}`;
+        const detail = result.detail ?? 'no reason given';
+        const text = `${name} status sync ${advice}: ${detail}`;
         lines.push(text);
-        if (manual) await store.addAlert(alertKey);
-        else await this.#alert(alertKey, `${text}\nDraft-to-live and price sync on ${name} are paused until this works again.`);
+        if (manual) await store.addAlert(alertKey, detail);
+        else {
+          await this.#alert(
+            alertKey,
+            `${text}\nDraft-to-live and price sync on ${name} are paused until this works again.`,
+            undefined,
+            {
+              severity: 'warning',
+              title: `${name} status sync ${result.status === 'needs_human' ? 'needs sign-in' : 'failed'}`,
+              platform,
+              detail,
+            },
+          );
+        }
         continue;
       }
       await store.clearAlert(alertKey);
@@ -305,10 +334,10 @@ export class SalesMonitor {
     return { lines };
   }
 
-  async #runCheck(manual: boolean, only?: readonly Platform[]): Promise<void> {
+  async #runCheck(manual: boolean, only?: readonly Platform[], trigger?: SaleEmailTrigger): Promise<void> {
     this.#checking = true;
     try {
-      await this.#check(manual, only);
+      await this.#check(manual, only, trigger);
       await this.#drainPending();
     } finally {
       this.#checking = false;
@@ -317,9 +346,16 @@ export class SalesMonitor {
 
   async #drainPending(): Promise<void> {
     while (this.#pendingPlatforms.size > 0) {
-      const batch = [...this.#pendingPlatforms];
+      const batch = [...this.#pendingPlatforms.entries()];
       this.#pendingPlatforms.clear();
-      await this.#check(false, batch);
+      const emailTriggers = batch.filter(([, trigger]) => trigger?.source === 'email');
+      const otherBatch = batch.filter(([, trigger]) => trigger?.source !== 'email').map(([platform]) => platform);
+      if (otherBatch.length > 0) {
+        await this.#check(false, otherBatch);
+      }
+      for (const [platform, trigger] of emailTriggers) {
+        await this.#check(false, [platform], trigger);
+      }
     }
   }
 
@@ -337,7 +373,7 @@ export class SalesMonitor {
     });
   }
 
-  async #check(manual = false, only?: readonly Platform[]): Promise<{ lines: string[] }> {
+  async #check(manual = false, only?: readonly Platform[], trigger?: SaleEmailTrigger): Promise<{ lines: string[] }> {
     const { store, queue, browser, log } = this.#deps;
     const lines: string[] = [];
     for (const platform of this.#livePlatforms(only)) {
@@ -352,11 +388,37 @@ export class SalesMonitor {
       const alertKey = `check:${platform}`;
       if (result.status !== 'ok') {
         const advice = result.status === 'needs_human' ? 'needs you in Chrome (the tab is still open)' : 'failed';
-        const text = `${name} sale check ${advice}: ${result.detail ?? 'no reason given'}`;
+        const detail = result.detail ?? 'no reason given';
+        const text = `${name} sale check ${advice}: ${detail}`;
         lines.push(text);
-        // Say it once until the check works again. A manual check reports it anyway.
-        if (manual) await store.addAlert(alertKey);
-        else await this.#alert(alertKey, `${text}\nSales on ${name} are not being watched until this works again.`);
+        if (manual) {
+          await store.addAlert(alertKey, detail);
+        } else if (trigger?.source === 'email') {
+          await store.addAlert(alertKey, detail);
+          const targets = otherPlatforms(platform, this.#platforms);
+          const targetNote = targets.length > 0 ? ` Please check/delist on ${formatPlatformList(targets)}.` : '';
+          const emailLine = trigger.subject ? `Sold email received: "${trigger.subject}"\n` : 'A sold email was received.\n';
+          const urgentBody = `${emailLine}${text}\nSales on ${name} are not being watched until this works again.${targetNote}`;
+          const urgentTitle =
+            result.status === 'needs_human'
+              ? `${name} sale blocked — sign in required`
+              : `${name} sale blocked — check failed`;
+          await this.#say(urgentBody);
+          await this.#notify({ key: alertKey, severity: 'urgent', title: urgentTitle, body: urgentBody, platform });
+        } else {
+          // Say it once until the check works again. A manual check reports it anyway.
+          const severity: AlertSeverity = result.status === 'needs_human' ? 'urgent' : 'warning';
+          const title =
+            result.status === 'needs_human'
+              ? `${name} needs sign-in — sales watch paused`
+              : `${name} sale check failed`;
+          await this.#alert(alertKey, `${text}\nSales on ${name} are not being watched until this works again.`, undefined, {
+            severity,
+            title,
+            platform,
+            detail,
+          });
+        }
         continue;
       }
       await store.clearAlert(alertKey);
@@ -370,7 +432,7 @@ export class SalesMonitor {
       let externalNote = '';
       if (this.#deps.watchUntrackedSales) {
         const seededBefore = Boolean(store.externalSalesState(platform));
-        const externalMatched = await this.#processUntrackedSales(platform, result.items, unmatched);
+        const externalMatched = await this.#processUntrackedSales(platform, result.items, unmatched, trigger);
         matched += externalMatched;
         if (!seededBefore) externalNote = ` (baselined ${result.items.length} existing sale(s))`;
       }
@@ -428,6 +490,7 @@ export class SalesMonitor {
     platform: Platform,
     allSoldItems: readonly SoldItem[],
     unmatchedItems: readonly SoldItem[],
+    trigger?: SaleEmailTrigger,
   ): Promise<number> {
     const { store, queue, browser, log, dryRun } = this.#deps;
     const otherTargets = otherPlatforms(platform, this.#platforms);
@@ -457,11 +520,33 @@ export class SalesMonitor {
       targetResults.set(target, activeRes);
       const alertKey = `active-check:${target}`;
       if (activeRes.status !== 'ok') {
+        const targetName = PLATFORM_NAMES[target];
         const advice = activeRes.status === 'needs_human' ? 'needs you in Chrome (the tab is still open)' : 'failed';
-        await this.#alert(
-          alertKey,
-          `${PLATFORM_NAMES[target]} active listings check ${advice}: ${activeRes.detail ?? 'no reason given'}\nUntracked sales cannot be checked against ${PLATFORM_NAMES[target]} until this works again.`,
-        );
+        const detail = activeRes.detail ?? 'no reason given';
+        const body = `${targetName} active listings check ${advice}: ${detail}\nUntracked sales cannot be checked against ${targetName} until this works again.`;
+        const posted = await this.#alert(alertKey, body, undefined, {
+          severity: 'urgent',
+          title: `${targetName} needs sign-in — untracked delist blocked`,
+          platform: target,
+          detail,
+        });
+        if (!posted && trigger?.source === 'email') {
+          const soldSummary =
+            fresh.length > 0
+              ? fresh.map((item) => `"${item.title}"`).join(', ')
+              : trigger.subject
+                ? `"${trigger.subject}"`
+                : `new ${PLATFORM_NAMES[platform]} sale`;
+          const repeatBody = `New ${PLATFORM_NAMES[platform]} sale could not be checked against ${targetName}: ${soldSummary}\n${body}`;
+          await this.#say(repeatBody);
+          await this.#notify({
+            key: alertKey,
+            severity: 'urgent',
+            title: `${targetName} delist blocked — new ${PLATFORM_NAMES[platform]} sale`,
+            body: repeatBody,
+            platform: target,
+          });
+        }
       } else {
         await store.clearAlert(alertKey);
       }
@@ -487,10 +572,12 @@ export class SalesMonitor {
           const list = extMatch.candidates
             .map((candidate) => `- "${candidate.title}"${candidate.url ? ` (${candidate.url})` : ''}`)
             .join('\n');
-          await this.#alert(
-            `ext-ambiguous:${key}:${target}`,
-            `Untracked sale "${item.title}" sold on ${PLATFORM_NAMES[platform]}. I did not auto-delist on ${PLATFORM_NAMES[target]} because ${extMatch.reason}:\n${list}`,
-          );
+          const text = `Untracked sale "${item.title}" sold on ${PLATFORM_NAMES[platform]}. I did not auto-delist on ${PLATFORM_NAMES[target]} because ${extMatch.reason}:\n${list}`;
+          await this.#alert(`ext-ambiguous:${key}:${target}`, text, undefined, {
+            severity: 'warning',
+            title: `Manual check needed on ${PLATFORM_NAMES[target]}`,
+            platform: target,
+          });
           continue;
         }
 
@@ -507,10 +594,26 @@ export class SalesMonitor {
             }
             if (sourceActiveResult.status !== 'ok') {
               const advice = sourceActiveResult.status === 'needs_human' ? 'needs you in Chrome (the tab is still open)' : 'failed';
-              await this.#alert(
-                'active-check:ebay',
-                `eBay active listings check ${advice}: ${sourceActiveResult.detail ?? 'no reason given'}\nUntracked eBay sales are paused until eBay active stock can be verified.`,
-              );
+              const detail = sourceActiveResult.detail ?? 'no reason given';
+              const body = `eBay active listings check ${advice}: ${detail}\nUntracked eBay sales are paused until eBay active stock can be verified.`;
+              const posted = await this.#alert('active-check:ebay', body, undefined, {
+                severity: 'urgent',
+                title: 'eBay needs sign-in — untracked delist blocked',
+                platform: 'ebay',
+                detail,
+              });
+              if (!posted && trigger?.source === 'email') {
+                const soldSummary = trigger.subject ? `"${trigger.subject}"` : `"${item.title}"`;
+                const repeatBody = `New eBay sale could not be verified for multi-quantity stock: ${soldSummary}\n${body}`;
+                await this.#say(repeatBody);
+                await this.#notify({
+                  key: 'active-check:ebay',
+                  severity: 'urgent',
+                  title: 'eBay delist blocked — new eBay sale',
+                  body: repeatBody,
+                  platform: 'ebay',
+                });
+              }
               complete = false;
               continue;
             }
@@ -762,12 +865,29 @@ export class SalesMonitor {
         if (listing.soldOn && listing.soldOn !== platform) await this.#doubleSale(listing, platform);
         else await this.#say(`Not delisted: ${name} says it already has a buyer. Marked sold on ${name}.`, listing.id);
       } else if (result.status === 'needs_human') {
-        await this.#say(
-          `${name} is NOT delisted yet and needs you in Chrome${detail}\nReply "retry" once that is sorted.`,
-          listing.id,
-        );
+        const body = `${name} is NOT delisted yet and needs you in Chrome${detail}\nReply "retry" once that is sorted.`;
+        await this.#say(body, listing.id);
+        await this.#notify({
+          key: `delist:${listing.id}:${platform}`,
+          severity: 'urgent',
+          title: `${name} delist needs sign-in`,
+          body: `"${listingTitle(listing)}"\n${body}`,
+          platform,
+          listingId: listing.id,
+        });
       } else if (result.status === 'error') {
-        await this.#say(`${name} is NOT delisted yet${detail}\nReply "retry" to try again now.`, listing.id);
+        const body = `${name} is NOT delisted yet${detail}\nReply "retry" to try again now.`;
+        await this.#say(body, listing.id);
+        if ((listing.platforms[platform]?.delist?.attempts ?? 0) >= MAX_DELIST_ATTEMPTS) {
+          await this.#notify({
+            key: `delist:${listing.id}:${platform}`,
+            severity: 'urgent',
+            title: `${name} delist failed ${MAX_DELIST_ATTEMPTS} times`,
+            body: `"${listingTitle(listing)}"\n${body}`,
+            platform,
+            listingId: listing.id,
+          });
+        }
       } else {
         const verb = result.status === 'already_gone' ? 'was already gone' : 'is delisted';
         await this.#say(`"${listingTitle(listing)}" ${verb} on ${name}.`, listing.id);
@@ -813,7 +933,11 @@ export class SalesMonitor {
       : `${sale}, but I can't tell which listing it is (${reason}), so nothing was delisted:\n${candidates
           .map((listing) => `- ${listingTitle(listing)}${listing.draft ? ` ${formatPrice(priceForPlatform(listing.draft, platform))}` : ''}`)
           .join('\n')}\nOpen the right listing and run "sold ${platform}".`;
-    await this.#alert(`ambiguous:${key}`, text, only?.id);
+    await this.#alert(`ambiguous:${key}`, text, only?.id, {
+      severity: 'warning',
+      title: `Confirm ${name} sale match`,
+      platform,
+    });
   }
 
   async #doubleSale(listing: Listing, platform: Platform): Promise<void> {
@@ -823,22 +947,45 @@ export class SalesMonitor {
       tracked.length <= 2
         ? `"${listingTitle(listing)}" looks sold on BOTH sites (also on ${PLATFORM_NAMES[platform]}). Please cancel one order.`
         : `"${listingTitle(listing)}" looks sold on MULTIPLE sites (${formatPlatformList(soldSites)}). Please cancel the extra order(s).`;
-    await this.#alert(`double:${listing.id}:${platform}`, message, listing.id);
+    await this.#alert(`double:${listing.id}:${platform}`, message, listing.id, {
+      severity: 'urgent',
+      title: `Possible double sale: ${listingTitle(listing)}`,
+      platform,
+    });
   }
 
   /**
    * Posts an alert once per key; true if it was posted now. If the post fails, it is tried again
    * next time, and the failure is only logged: one lost alert must not stop the rest of a check.
    */
-  async #alert(key: string, text: string, listingId?: string): Promise<boolean> {
-    if (!(await this.#deps.store.addAlert(key))) return false;
+  async #alert(key: string, text: string, listingId?: string, meta?: AlertMeta): Promise<boolean> {
+    if (!(await this.#deps.store.addAlert(key, meta?.detail))) return false;
     try {
       await this.#deps.post(text, listingId);
-      return true;
     } catch (error) {
       await this.#deps.store.clearAlert(key);
       this.#deps.log(`Alert post failed (will try again): ${error instanceof Error ? error.message : String(error)}`);
       return false;
+    }
+    if (meta) {
+      await this.#notify({
+        key,
+        severity: meta.severity,
+        title: meta.title,
+        body: text,
+        ...(meta.platform ? { platform: meta.platform } : {}),
+        ...(listingId ? { listingId } : {}),
+      });
+    }
+    return true;
+  }
+
+  async #notify(alert: AlertNotification): Promise<void> {
+    if (!this.#deps.notify) return;
+    try {
+      await this.#deps.notify(alert);
+    } catch (error) {
+      this.#deps.log(`Alert notify failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 

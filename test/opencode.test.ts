@@ -47,7 +47,7 @@ test('reports error events unless the run recovered', () => {
   assert.equal(collect(error + text('fine')).error, '');
 });
 
-test('runs the binary in its directory without Gmail or Web secrets', async (t) => {
+test('runs the binary in its directory without Gmail, alert, or Web secrets', async (t) => {
   const { cli, directory } = script(
     t,
     `const fs = require('fs'); fs.writeFileSync('seen.json', JSON.stringify({ args: process.argv.slice(2), env: Object.keys(process.env), cwd: process.cwd() }));
@@ -55,15 +55,18 @@ test('runs the binary in its directory without Gmail or Web secrets', async (t) 
   );
   process.env['GMAIL_APP_PASSWORD'] = 'gmail-secret';
   process.env['WEB_PASSWORD'] = 'web-secret';
+  process.env['ALERT_WEBHOOK_TOKEN'] = 'alert-secret';
   t.after(() => {
     delete process.env['GMAIL_APP_PASSWORD'];
     delete process.env['WEB_PASSWORD'];
+    delete process.env['ALERT_WEBHOOK_TOKEN'];
   });
   assert.equal((await cli.run(request)).text, 'ok');
   const seen = JSON.parse(readFileSync(path.join(directory, 'seen.json'), 'utf8'));
   assert.equal(seen.args.at(-1), '--hi "there"');
   assert.equal(seen.env.includes('GMAIL_APP_PASSWORD'), false);
   assert.equal(seen.env.includes('WEB_PASSWORD'), false);
+  assert.equal(seen.env.includes('ALERT_WEBHOOK_TOKEN'), false);
 });
 
 test('surfaces error events, exit codes, missing binaries and empty output', async (t) => {

@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { TestContext } from 'node:test';
 import { App } from '../src/app.ts';
 import type { AppOptions } from '../src/app.ts';
+import type { AlertNotification } from '../src/notifications.ts';
 import type { UploadedPhoto } from '../src/photos.ts';
 import { JobQueue } from '../src/queue.ts';
 import type { DownloadedImage } from '../src/remote-images.ts';
@@ -229,6 +230,7 @@ export class FakeImages {
 export interface Harness {
   app: App;
   posts: FakePosts;
+  notifications: AlertNotification[];
   drafts: FakeDrafts;
   browser: FakeBrowser;
   images: FakeImages;
@@ -248,18 +250,31 @@ export async function harness(t: TestContext, options: Partial<AppOptions> = {},
   const store = new ListingStore(path.join(dataDir, 'listings.json'));
   for (const listing of listings) await store.insert(listing);
   const posts = new FakePosts();
+  const notifications: AlertNotification[] = [];
   const drafts = new FakeDrafts();
   const browser = new FakeBrowser();
   const images = new FakeImages();
   const app = new App(
     { publishMode: 'draft', saleCheckIntervalMinutes: 0, dryRun: false, dataDir, ...options },
-    { post: (text, listingId) => posts.post(text, listingId), store, queue: new JobQueue(), drafts, browser, log: () => {}, images: (url) => images.download(url) },
+    {
+      post: (text, listingId) => posts.post(text, listingId),
+      store,
+      queue: new JobQueue(),
+      drafts,
+      browser,
+      log: () => {},
+      images: (url) => images.download(url),
+      notify: async (alert) => {
+        notifications.push(alert);
+      },
+    },
   );
   t.after(() => app.stop());
   const defaultId = (id?: string) => id ?? store.all()[0]?.id ?? 'one';
   return {
     app,
     posts,
+    notifications,
     drafts,
     browser,
     images,

@@ -2085,3 +2085,65 @@ test('serves offline/wrong-Wi-Fi fallback page, minimal service worker, and in-a
   assert.match(js, /function registerServiceWorker/);
   assert.match(js, /navigator\.serviceWorker\.register\('\/sw\.js'/);
 });
+
+test('exposes consolidated active alerts in /api/state, SSE listings events, and persistent alert banner UI', async (t) => {
+  const h = await webHarness(t);
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+
+  const res = await fetch(`${h.baseUrl}/api/events`, { signal: controller.signal });
+  assert.equal(res.status, 200);
+  const reader = res.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  const readEvent = async (target: string): Promise<string> => {
+    for (;;) {
+      const idx = buffer.indexOf('\n\n');
+      if (idx >= 0) {
+        const block = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 2);
+        const eventMatch = /^event:\s*(\S+)$/m.exec(block);
+        const dataMatch = /^data:\s*(.+)$/m.exec(block);
+        if (eventMatch?.[1] === target && dataMatch?.[1]) return dataMatch[1];
+        continue;
+      }
+      const chunk = await reader.read();
+      if (chunk.done) throw new Error(`SSE stream ended before ${target}`);
+      buffer += decoder.decode(chunk.value, { stream: true });
+    }
+  };
+  await readEvent('state');
+
+  await h.store.addAlert('check:ebay', 'eBay verification page (Sign in or Register | eBay)');
+  await h.store.addAlert('active-check:ebay', 'eBay verification page (Sign in or Register | eBay)');
+  await h.store.addAlert('sync-check:ebay', 'eBay verification page (Sign in or Register | eBay)');
+  await h.store.addAlert('gmail:fatal', 'Bad credentials');
+  await h.store.addAlert('double:one:ebay', 'Ignored one-off alert');
+
+  const listingEventData = await readEvent('listings');
+  const payload = JSON.parse(listingEventData) as { alerts?: { id: string; kind: string; title: string; detail?: string }[] };
+  assert.ok(Array.isArray(payload.alerts));
+
+  const stateRes = (await (await fetch(`${h.baseUrl}/api/state`)).json()) as {
+    alerts: { id: string; kind: string; platform?: string; title: string; detail?: string }[];
+  };
+  assert.equal(stateRes.alerts.length, 2);
+  const ebayAlert = stateRes.alerts.find((a) => a.id === 'platform:ebay');
+  assert.ok(ebayAlert);
+  assert.equal(ebayAlert.kind, 'platform');
+  assert.equal(ebayAlert.platform, 'ebay');
+  assert.equal(ebayAlert.title, 'eBay needs attention (sale check, active listings, status sync)');
+  assert.equal(ebayAlert.detail, 'eBay verification page (Sign in or Register | eBay)');
+  const gmailAlert = stateRes.alerts.find((a) => a.id === 'gmail:fatal');
+  assert.ok(gmailAlert);
+  assert.equal(gmailAlert.kind, 'gmail');
+  assert.equal(gmailAlert.detail, 'Bad credentials');
+
+  const html = await (await fetch(`${h.baseUrl}/`)).text();
+  assert.match(html, /id="alert-banner"/);
+  const css = await (await fetch(`${h.baseUrl}/styles.css`)).text();
+  assert.match(css, /\.alert-banner/);
+  const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
+  assert.match(js, /function applyAlerts/);
+  assert.match(js, /applyAlerts\(snapshot\.alerts/);
+});

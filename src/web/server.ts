@@ -108,6 +108,15 @@ export interface WebListing {
   updatedAt: string;
 }
 
+export interface WebAlert {
+  id: string;
+  kind: 'platform' | 'gmail';
+  platform?: Platform;
+  title: string;
+  detail?: string;
+  at: string;
+}
+
 export interface WebStateSnapshot {
   uiVersion: string;
   stateRev: number;
@@ -125,6 +134,7 @@ export interface WebStateSnapshot {
     shippingTiers: readonly string[];
   };
   listings: WebListing[];
+  alerts: WebAlert[];
   queueSize: number;
   activity: ActivityEntry[];
 }
@@ -319,7 +329,7 @@ export class WebServer {
     this.#unsubscribers.push(
       options.store.subscribe(() => {
         this.#stateRev += 1;
-        this.#broadcast('listings', { listings: this.#serializedListings() });
+        this.#broadcast('listings', { listings: this.#serializedListings(), alerts: this.#serializedAlerts() });
       }),
       options.activity.subscribe((entry) => {
         this.#stateRev += 1;
@@ -477,6 +487,59 @@ export class WebServer {
       .map((listing) => serializeListing(listing, platforms));
   }
 
+  #serializedAlerts(): WebAlert[] {
+    const grouped = new Map<Platform, { scopes: string[]; at: string; detail?: string }>();
+    let gmailAlert: WebAlert | undefined;
+    const scopeLabels: Record<string, string> = {
+      check: 'sale check',
+      'active-check': 'active listings',
+      'sync-check': 'status sync',
+    };
+    const scopeOrder = ['sale check', 'active listings', 'status sync'];
+
+    for (const alert of this.#options.store.activeAlerts()) {
+      if (alert.key === 'gmail:fatal') {
+        gmailAlert = {
+          id: 'gmail:fatal',
+          kind: 'gmail',
+          title: 'Gmail sale-email watch stopped',
+          ...(alert.detail ? { detail: alert.detail } : {}),
+          at: alert.at,
+        };
+        continue;
+      }
+      const sep = alert.key.indexOf(':');
+      if (sep <= 0) continue;
+      const prefix = alert.key.slice(0, sep);
+      const target = alert.key.slice(sep + 1);
+      const scope = scopeLabels[prefix];
+      if (!scope || !isPlatform(target)) continue;
+      const existing = grouped.get(target);
+      if (existing) {
+        if (!existing.scopes.includes(scope)) existing.scopes.push(scope);
+        if (alert.at < existing.at) existing.at = alert.at;
+        if (!existing.detail && alert.detail) existing.detail = alert.detail;
+      } else {
+        grouped.set(target, { scopes: [scope], at: alert.at, ...(alert.detail ? { detail: alert.detail } : {}) });
+      }
+    }
+
+    const out: WebAlert[] = [];
+    for (const [platform, info] of grouped) {
+      info.scopes.sort((a, b) => scopeOrder.indexOf(a) - scopeOrder.indexOf(b));
+      out.push({
+        id: `platform:${platform}`,
+        kind: 'platform',
+        platform,
+        title: `${PLATFORM_NAMES[platform]} needs attention (${info.scopes.join(', ')})`,
+        ...(info.detail ? { detail: info.detail } : {}),
+        at: info.at,
+      });
+    }
+    if (gmailAlert) out.push(gmailAlert);
+    return out;
+  }
+
   #snapshot(): WebStateSnapshot {
     const app = this.#options.app;
     return {
@@ -506,6 +569,7 @@ export class WebServer {
         shippingTiers: SHIPPING_TIERS,
       },
       listings: this.#serializedListings(),
+      alerts: this.#serializedAlerts(),
       queueSize: this.#options.queue.size,
       activity: this.#options.activity.all(),
     };

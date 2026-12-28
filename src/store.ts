@@ -32,11 +32,19 @@ function dedupeCap(keys: readonly string[], existing: readonly string[] = []): s
   return out.length > MAX_EXTERNAL_SEEN_KEYS ? out.slice(out.length - MAX_EXTERNAL_SEEN_KEYS) : out;
 }
 
+export interface ActiveAlert {
+  key: string;
+  at: string;
+  detail?: string;
+}
+
 interface StoreData {
   version: 1;
   listings: Listing[];
   /** Alert key -> time posted, so repeated checks do not repeat the same alert. */
   alerts: Record<string, string>;
+  /** Optional latest detail text per active alert key (e.g., sign-in error reason). */
+  alertDetails?: Record<string, string>;
   /** Newest Gmail IMAP UID seen in the watched mailbox. */
   gmail?: GmailCursor;
   /** Per-platform baseline and seen keys for untracked (externally created) sales. */
@@ -186,25 +194,52 @@ export class ListingStore {
       if (index === -1) return undefined;
       const [removed] = data.listings.splice(index, 1);
       for (const key of Object.keys(data.alerts)) {
-        if (key.split(':').includes(id)) delete data.alerts[key];
+        if (key.split(':').includes(id)) {
+          delete data.alerts[key];
+          if (data.alertDetails) delete data.alertDetails[key];
+        }
       }
       return structuredClone(removed);
     });
   }
 
-  /** Records an alert. False if it was already recorded. */
-  addAlert(key: string): Promise<boolean> {
+  /** Returns all currently active alerts with their timestamps and optional details. */
+  activeAlerts(): ActiveAlert[] {
+    return Object.entries(this.#data.alerts).map(([key, at]) => {
+      const detail = this.#data.alertDetails?.[key];
+      return { key, at, ...(detail !== undefined ? { detail } : {}) };
+    });
+  }
+
+  /** Records an alert. False if it was already recorded (still updates stored detail if changed). */
+  addAlert(key: string, detail?: string): Promise<boolean> {
+    if (
+      Object.hasOwn(this.#data.alerts, key) &&
+      (detail === undefined || this.#data.alertDetails?.[key] === detail)
+    ) {
+      return Promise.resolve(false);
+    }
     return this.#write((data) => {
-      if (Object.hasOwn(data.alerts, key)) return false;
+      if (Object.hasOwn(data.alerts, key)) {
+        if (detail !== undefined && data.alertDetails?.[key] !== detail) {
+          (data.alertDetails ??= {})[key] = detail;
+        }
+        return false;
+      }
       data.alerts[key] = new Date().toISOString();
+      if (detail !== undefined) (data.alertDetails ??= {})[key] = detail;
       return true;
     });
   }
 
   async clearAlert(key: string): Promise<void> {
-    if (!Object.hasOwn(this.#data.alerts, key)) return;
+    if (!Object.hasOwn(this.#data.alerts, key) && !this.#data.alertDetails?.[key]) return;
     await this.#write((data) => {
       delete data.alerts[key];
+      if (data.alertDetails) {
+        delete data.alertDetails[key];
+        if (Object.keys(data.alertDetails).length === 0) delete data.alertDetails;
+      }
     });
   }
 
