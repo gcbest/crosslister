@@ -1033,3 +1033,85 @@ test('directDelisters return directly on done, fall back to browser on fallback,
   assert.deepEqual(threw, { status: 'error', detail: 'timeout' });
   assert.equal(llmCalls, 1);
 });
+
+test('OpencodeBrowser triggers selectorHealer only when direct DOM fails and LLM fallback succeeds with items', async () => {
+  const calls: Array<{ platform: string; kind: string; count: number }> = [];
+  const healer = {
+    heal: async (req: { platform: string; kind: string; verifiedItems: readonly unknown[] }) => {
+      calls.push({ platform: req.platform, kind: req.kind, count: req.verifiedItems.length });
+      return { status: 'healed' as const, matchedCount: req.verifiedItems.length };
+    },
+  };
+
+  // 1. Direct DOM error + LLM success with items -> heals
+  const healAgent = new OpencodeBrowser(
+    {
+      run: async () => ({
+        text: json({ status: 'ok', items: [{ title: 'Patagonia Fleece', platformItemId: 'm12345678901' }] }),
+        completedTools: ['browse_navigate'],
+      }),
+    },
+    {
+      timeoutMs: 1000,
+      salesCheckers: { mercari: async () => ({ status: 'error', items: [], detail: 'Could not locate table' }) },
+      activeListingCheckers: { etsy: async () => ({ status: 'error', items: [], detail: 'Could not locate rows' }) },
+      selectorHealer: healer,
+    },
+  );
+  assert.equal((await healAgent.checkSales('mercari')).status, 'ok');
+  assert.equal((await healAgent.listActiveListings('etsy')).status, 'ok');
+  assert.deepEqual(calls, [
+    { platform: 'mercari', kind: 'sales', count: 1 },
+    { platform: 'etsy', kind: 'active', count: 1 },
+  ]);
+
+  // 2. Direct success, needs_human, disconnect, and empty LLM result -> never heals
+  calls.length = 0;
+  const skipAgent = new OpencodeBrowser(
+    {
+      run: async () => ({
+        text: json({ status: 'ok', items: [] }),
+        completedTools: ['browse_navigate'],
+      }),
+    },
+    {
+      timeoutMs: 1000,
+      salesCheckers: {
+        mercari: async () => ({ status: 'ok', items: [{ title: 'Direct', platformItemId: 'm11111111111' }] }),
+        etsy: async () => ({ status: 'needs_human', items: [], detail: 'CAPTCHA' }),
+        ebay: async () => ({ status: 'error', items: [], detail: 'Chrome is not connected' }),
+      },
+      activeListingCheckers: {
+        mercari: async () => ({ status: 'error', items: [], detail: 'DOM changed' }),
+      },
+      selectorHealer: healer,
+    },
+  );
+  await skipAgent.checkSales('mercari');
+  await skipAgent.checkSales('etsy');
+  await skipAgent.checkSales('ebay');
+  await skipAgent.listActiveListings('mercari');
+  assert.deepEqual(calls, []);
+
+  // 3. Throwing healer never breaks the returned result
+  const throwingAgent = new OpencodeBrowser(
+    {
+      run: async () => ({
+        text: json({ status: 'ok', items: [{ title: 'Safe', platformItemId: 'm22222222222' }] }),
+        completedTools: ['browse_navigate'],
+      }),
+    },
+    {
+      timeoutMs: 1000,
+      salesCheckers: { mercari: async () => ({ status: 'error', items: [], detail: 'DOM changed' }) },
+      selectorHealer: {
+        heal: async () => {
+          throw new Error('healer exploded');
+        },
+      },
+    },
+  );
+  const safeRes = await throwingAgent.checkSales('mercari');
+  assert.equal(safeRes.status, 'ok');
+  assert.equal(safeRes.items[0]?.title, 'Safe');
+});

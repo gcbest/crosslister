@@ -20,7 +20,8 @@ import { formatReport, hasFailure, localChecks, runPreflight } from './preflight
 import { JobQueue } from './queue.ts';
 import { fetchRemoteImage } from './remote-images.ts';
 import { ListingStore } from './store.ts';
-import type { Logger } from './types.ts';
+import { SelectorHealer, SelectorStore } from './selector-healer.ts';
+import type { Logger, Poster } from './types.ts';
 import { ActivityLog } from './web/activity.ts';
 import { WebServer } from './web/server.ts';
 
@@ -128,6 +129,22 @@ async function main(): Promise<void> {
     ? new EbayApiClient({ ...config.ebayApi, timeoutMs: config.compTimeoutMs, log })
     : undefined;
   const notify = createAlertNotifier(config.alerts, log);
+  const post: Poster = async (text, listingId) => {
+    activity.record({ role: 'bot', text, ...(listingId ? { listingId } : {}) });
+  };
+  const selectorStore = config.selfHealSelectors
+    ? new SelectorStore(path.join(config.dataDir, 'selectors'), log)
+    : undefined;
+  const selectorHealer = selectorStore
+    ? new SelectorHealer({
+        store: selectorStore,
+        runner,
+        models: config.draftModels,
+        timeoutMs: config.compTimeoutMs,
+        post,
+        log,
+      })
+    : undefined;
 
   const app = new App(
     {
@@ -144,9 +161,7 @@ async function main(): Promise<void> {
       pruneClosedPhotosDays: config.pruneClosedPhotosDays,
     },
     {
-      post: async (text, listingId) => {
-        activity.record({ role: 'bot', text, ...(listingId ? { listingId } : {}) });
-      },
+      post,
       store,
       queue,
       log,
@@ -159,18 +174,19 @@ async function main(): Promise<void> {
         compFinder: (item, note) => findEbaySoldCompViaBrowse(item, note, { timeoutMs: config.compTimeoutMs, log }),
         ...(ebayApi ? { apiSalesCheckers: { ebay: () => ebayApi.checkSales() } } : {}),
         salesCheckers: {
-          ebay: () => checkEbaySalesViaBrowse({ timeoutMs: config.compTimeoutMs, log }),
-          mercari: () => checkMercariSalesViaBrowse({ timeoutMs: config.compTimeoutMs, log }),
-          etsy: () => checkEtsySalesViaBrowse({ timeoutMs: config.compTimeoutMs, log }),
+          ebay: () => checkEbaySalesViaBrowse({ timeoutMs: config.compTimeoutMs, selectorStore, log }),
+          mercari: () => checkMercariSalesViaBrowse({ timeoutMs: config.compTimeoutMs, selectorStore, log }),
+          etsy: () => checkEtsySalesViaBrowse({ timeoutMs: config.compTimeoutMs, selectorStore, log }),
         },
         ...(ebayApi ? { apiActiveListingCheckers: { ebay: () => ebayApi.listActiveListings() } } : {}),
         activeListingCheckers: {
-          ebay: () => listEbayActiveListingsViaBrowse({ timeoutMs: config.compTimeoutMs, log }),
-          mercari: () => listMercariActiveListingsViaBrowse({ timeoutMs: config.compTimeoutMs, log }),
-          etsy: () => listEtsyActiveListingsViaBrowse({ timeoutMs: config.compTimeoutMs, log }),
+          ebay: () => listEbayActiveListingsViaBrowse({ timeoutMs: config.compTimeoutMs, selectorStore, log }),
+          mercari: () => listMercariActiveListingsViaBrowse({ timeoutMs: config.compTimeoutMs, selectorStore, log }),
+          etsy: () => listEtsyActiveListingsViaBrowse({ timeoutMs: config.compTimeoutMs, selectorStore, log }),
         },
         ...(ebayApi ? { directDelisters: { ebay: (listing) => ebayApi.delist(listing) } } : {}),
         directPublishers,
+        selectorHealer,
         browse: browseClient,
         log,
       }),

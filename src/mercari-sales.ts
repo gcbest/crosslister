@@ -10,6 +10,8 @@ import {
 } from './ebay-comp.ts';
 import type { BrowseCommandRunner } from './ebay-comp.ts';
 import { optionalString } from './json.ts';
+import { buildDeclarativeExtractExpression } from './selector-healer.ts';
+import type { SelectorStore } from './selector-healer.ts';
 import type { ActiveListingItem, ActiveListingsResult, Logger, SalesResult, SoldItem } from './types.ts';
 import { listingLink, normalizeItemId, platformUrl } from './urls.ts';
 
@@ -69,6 +71,7 @@ export interface BrowseMercariOptions {
   run?: BrowseCommandRunner;
   now?: () => Date;
   hydrateDelayMs?: number;
+  selectorStore?: SelectorStore;
 }
 
 /**
@@ -319,13 +322,14 @@ async function readMercariPage(
   remaining: () => number,
   deadline: number,
   hydrateDelayMs: number,
+  expression: string = EXTRACT_MERCARI_LISTINGS_EXPRESSION,
 ): Promise<{ page?: RawMercariListingsPage; gate?: string; error?: string }> {
   let page: RawMercariListingsPage | null = null;
   for (let attempt = 0; attempt < HYDRATE_POLL_ATTEMPTS; attempt += 1) {
     if (Date.now() >= deadline) return { error: 'Mercari listings check timed out' };
     const evalRes = await run(
       bin,
-      ['eval', '--json', JSON.stringify({ tab: tabId, expression: EXTRACT_MERCARI_LISTINGS_EXPRESSION })],
+      ['eval', '--json', JSON.stringify({ tab: tabId, expression })],
       remaining(),
     );
     if (evalRes.code !== 0) {
@@ -400,6 +404,11 @@ export async function checkMercariSalesViaBrowse(options: BrowseMercariOptions =
 
     const combinedRows: RawMercariListingRow[] = [];
     const currentNow = now();
+    const healedSales = options.selectorStore?.load('mercari', 'sales');
+    let usingHealed = Boolean(healedSales);
+    let activeExpr = healedSales
+      ? buildDeclarativeExtractExpression('mercari', 'sales', healedSales.selectors)
+      : EXTRACT_MERCARI_LISTINGS_EXPRESSION;
     const tabs: { baseUrl: string; stopWhenStale: boolean }[] = [
       { baseUrl: MERCARI_IN_PROGRESS_URL, stopWhenStale: false },
       { baseUrl: MERCARI_COMPLETE_URL, stopWhenStale: true },
@@ -420,7 +429,7 @@ export async function checkMercariSalesViaBrowse(options: BrowseMercariOptions =
             return { status: 'error', items: [], detail: `Mercari sales navigation failed (${formatCommandFailure(nextNav)})` };
           }
         }
-        const read = await readMercariPage(bin, run, tabId, remaining, deadline, hydrateDelayMs);
+        let read = await readMercariPage(bin, run, tabId, remaining, deadline, hydrateDelayMs, activeExpr);
         if (read.gate) {
           keepTabOpen = true;
           return { status: 'needs_human', items: [], detail: read.gate };
@@ -428,7 +437,22 @@ export async function checkMercariSalesViaBrowse(options: BrowseMercariOptions =
         if (read.error || !read.page) {
           return { status: 'error', items: [], detail: read.error ?? 'Could not read Mercari sales page' };
         }
-        const rows = Array.isArray(read.page.rows) ? read.page.rows : [];
+        let rows = Array.isArray(read.page.rows) ? read.page.rows : [];
+        if (pageNum === 1 && rows.length === 0 && !read.page.hasEmptyState && usingHealed) {
+          options.selectorStore?.remove('mercari', 'sales');
+          options.log?.('selector-heal: rolled back stale mercari:sales override; trying built-in extractor');
+          usingHealed = false;
+          activeExpr = EXTRACT_MERCARI_LISTINGS_EXPRESSION;
+          read = await readMercariPage(bin, run, tabId, remaining, deadline, hydrateDelayMs, activeExpr);
+          if (read.gate) {
+            keepTabOpen = true;
+            return { status: 'needs_human', items: [], detail: read.gate };
+          }
+          if (read.error || !read.page) {
+            return { status: 'error', items: [], detail: read.error ?? 'Could not read Mercari sales page' };
+          }
+          rows = Array.isArray(read.page.rows) ? read.page.rows : [];
+        }
         if (pageNum === 1 && rows.length === 0 && !read.page.hasEmptyState) {
           return { status: 'error', items: [], detail: 'Could not locate listings table on Mercari sales page' };
         }
@@ -510,6 +534,11 @@ export async function listMercariActiveListingsViaBrowse(options: BrowseMercariO
     }
     tabId = extractedTab;
 
+    const healedActive = options.selectorStore?.load('mercari', 'active');
+    let usingHealed = Boolean(healedActive);
+    let activeExpr = healedActive
+      ? buildDeclarativeExtractExpression('mercari', 'active', healedActive.selectors)
+      : EXTRACT_MERCARI_LISTINGS_EXPRESSION;
     const allRows: RawMercariListingRow[] = [];
     for (let pageNum = 1; pageNum <= MAX_ACTIVE_PAGES; pageNum += 1) {
       if (pageNum > 1) {
@@ -524,7 +553,7 @@ export async function listMercariActiveListingsViaBrowse(options: BrowseMercariO
           return { status: 'error', items: [], detail: `Mercari active listings page ${pageNum} failed (${formatCommandFailure(nextNav)})` };
         }
       }
-      const read = await readMercariPage(bin, run, tabId, remaining, deadline, hydrateDelayMs);
+      let read = await readMercariPage(bin, run, tabId, remaining, deadline, hydrateDelayMs, activeExpr);
       if (read.gate) {
         keepTabOpen = true;
         return { status: 'needs_human', items: [], detail: read.gate };
@@ -532,7 +561,22 @@ export async function listMercariActiveListingsViaBrowse(options: BrowseMercariO
       if (read.error || !read.page) {
         return { status: 'error', items: [], detail: read.error ?? 'Could not read Mercari active listings page' };
       }
-      const rows = Array.isArray(read.page.rows) ? read.page.rows : [];
+      let rows = Array.isArray(read.page.rows) ? read.page.rows : [];
+      if (pageNum === 1 && rows.length === 0 && !read.page.hasEmptyState && usingHealed) {
+        options.selectorStore?.remove('mercari', 'active');
+        options.log?.('selector-heal: rolled back stale mercari:active override; trying built-in extractor');
+        usingHealed = false;
+        activeExpr = EXTRACT_MERCARI_LISTINGS_EXPRESSION;
+        read = await readMercariPage(bin, run, tabId, remaining, deadline, hydrateDelayMs, activeExpr);
+        if (read.gate) {
+          keepTabOpen = true;
+          return { status: 'needs_human', items: [], detail: read.gate };
+        }
+        if (read.error || !read.page) {
+          return { status: 'error', items: [], detail: read.error ?? 'Could not read Mercari active listings page' };
+        }
+        rows = Array.isArray(read.page.rows) ? read.page.rows : [];
+      }
       if (pageNum === 1 && rows.length === 0 && !read.page.hasEmptyState) {
         return { status: 'error', items: [], detail: 'Could not locate listings table on Mercari active page' };
       }

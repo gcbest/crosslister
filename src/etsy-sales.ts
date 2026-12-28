@@ -10,6 +10,8 @@ import {
 } from './ebay-comp.ts';
 import type { BrowseCommandRunner } from './ebay-comp.ts';
 import { optionalString } from './json.ts';
+import { buildDeclarativeExtractExpression } from './selector-healer.ts';
+import type { SelectorStore } from './selector-healer.ts';
 import type { ActiveListingItem, ActiveListingsResult, Logger, SalesResult, SoldItem } from './types.ts';
 import { listingLink, normalizeItemId, platformUrl } from './urls.ts';
 
@@ -110,6 +112,7 @@ export interface BrowseEtsyOptions {
   run?: BrowseCommandRunner;
   now?: () => Date;
   hydrateDelayMs?: number;
+  selectorStore?: SelectorStore;
 }
 
 /**
@@ -858,6 +861,11 @@ export async function checkEtsySalesViaBrowse(options: BrowseEtsyOptions = {}): 
     tabId = extractedTab;
 
     const currentNow = now();
+    const healedSales = options.selectorStore?.load('etsy', 'sales');
+    let usingHealed = Boolean(healedSales);
+    let activeExpr = healedSales
+      ? buildDeclarativeExtractExpression('etsy', 'sales', healedSales.selectors)
+      : EXTRACT_ETSY_ORDERS_EXPRESSION;
     const allRows: RawEtsyOrderRow[] = [];
     const seenRowKeys = new Set<string>();
     const visitedUrls = new Set<string>();
@@ -865,11 +873,11 @@ export async function checkEtsySalesViaBrowse(options: BrowseEtsyOptions = {}): 
 
     for (let pageNum = 1; pageNum <= MAX_SALES_PAGES; pageNum += 1) {
       visitedUrls.add(currentUrl);
-      const read = await readEtsyPage<RawEtsyOrdersPage>({
+      let read = await readEtsyPage<RawEtsyOrdersPage>({
         bin,
         run,
         tabId,
-        expression: EXTRACT_ETSY_ORDERS_EXPRESSION,
+        expression: activeExpr,
         remaining,
         deadline,
         hydrateDelayMs,
@@ -885,8 +893,35 @@ export async function checkEtsySalesViaBrowse(options: BrowseEtsyOptions = {}): 
         return { status: 'error', items: [], detail: read.error ?? 'Could not read Etsy orders page' };
       }
 
-      const page = read.page;
-      const rows = Array.isArray(page.rows) ? page.rows : [];
+      let page = read.page;
+      let rows = Array.isArray(page.rows) ? page.rows : [];
+      if (pageNum === 1 && rows.length === 0 && !page.hasEmptyState && usingHealed) {
+        options.selectorStore?.remove('etsy', 'sales');
+        options.log?.('selector-heal: rolled back stale etsy:sales override; trying built-in extractor');
+        usingHealed = false;
+        activeExpr = EXTRACT_ETSY_ORDERS_EXPRESSION;
+        read = await readEtsyPage<RawEtsyOrdersPage>({
+          bin,
+          run,
+          tabId,
+          expression: activeExpr,
+          remaining,
+          deadline,
+          hydrateDelayMs,
+          hasContainer: (p) => Boolean(p.hasOrdersView),
+          timeoutDetail: 'Etsy sale check timed out',
+          label: 'orders',
+        });
+        if (read.gate) {
+          keepTabOpen = true;
+          return { status: 'needs_human', items: [], detail: read.gate };
+        }
+        if (read.error || !read.page) {
+          return { status: 'error', items: [], detail: read.error ?? 'Could not read Etsy orders page' };
+        }
+        page = read.page;
+        rows = Array.isArray(page.rows) ? page.rows : [];
+      }
       if (pageNum === 1 && rows.length === 0 && !page.hasEmptyState) {
         return { status: 'error', items: [], detail: 'Could not locate orders list on Etsy Shop Manager' };
       }
@@ -1008,6 +1043,11 @@ export async function listEtsyActiveListingsViaBrowse(options: BrowseEtsyOptions
     }
     tabId = extractedTab;
 
+    const healedActive = options.selectorStore?.load('etsy', 'active');
+    let usingHealed = Boolean(healedActive);
+    let activeExpr = healedActive
+      ? buildDeclarativeExtractExpression('etsy', 'active', healedActive.selectors)
+      : EXTRACT_ETSY_ACTIVE_EXPRESSION;
     const allRows: RawEtsyActiveRow[] = [];
     const seenKeys = new Set<string>();
     const visitedUrls = new Set<string>();
@@ -1015,11 +1055,11 @@ export async function listEtsyActiveListingsViaBrowse(options: BrowseEtsyOptions
 
     for (let pageNum = 1; pageNum <= MAX_ACTIVE_PAGES; pageNum += 1) {
       visitedUrls.add(currentUrl);
-      const read = await readEtsyPage<RawEtsyActivePage>({
+      let read = await readEtsyPage<RawEtsyActivePage>({
         bin,
         run,
         tabId,
-        expression: EXTRACT_ETSY_ACTIVE_EXPRESSION,
+        expression: activeExpr,
         remaining,
         deadline,
         hydrateDelayMs,
@@ -1035,12 +1075,42 @@ export async function listEtsyActiveListingsViaBrowse(options: BrowseEtsyOptions
         return { status: 'error', items: [], detail: read.error ?? 'Could not read Etsy active listings page' };
       }
 
-      const page = read.page;
+      let page = read.page;
       if (page.activeStateSelected === false) {
         return { status: 'error', items: [], detail: 'Etsy listings page was not filtered to Active listings' };
       }
 
-      const rows = Array.isArray(page.rows) ? page.rows : [];
+      let rows = Array.isArray(page.rows) ? page.rows : [];
+      if (pageNum === 1 && rows.length === 0 && !page.hasEmptyState && usingHealed) {
+        options.selectorStore?.remove('etsy', 'active');
+        options.log?.('selector-heal: rolled back stale etsy:active override; trying built-in extractor');
+        usingHealed = false;
+        activeExpr = EXTRACT_ETSY_ACTIVE_EXPRESSION;
+        read = await readEtsyPage<RawEtsyActivePage>({
+          bin,
+          run,
+          tabId,
+          expression: activeExpr,
+          remaining,
+          deadline,
+          hydrateDelayMs,
+          hasContainer: (p) => Boolean(p.hasListingsContainer),
+          timeoutDetail: 'Etsy active listings check timed out',
+          label: 'active listings',
+        });
+        if (read.gate) {
+          keepTabOpen = true;
+          return { status: 'needs_human', items: [], detail: read.gate };
+        }
+        if (read.error || !read.page) {
+          return { status: 'error', items: [], detail: read.error ?? 'Could not read Etsy active listings page' };
+        }
+        page = read.page;
+        if (page.activeStateSelected === false) {
+          return { status: 'error', items: [], detail: 'Etsy listings page was not filtered to Active listings' };
+        }
+        rows = Array.isArray(page.rows) ? page.rows : [];
+      }
       if (pageNum === 1 && rows.length === 0 && !page.hasEmptyState) {
         return { status: 'error', items: [], detail: 'Could not locate active listings on Etsy Shop Manager' };
       }

@@ -91,6 +91,8 @@ export interface Config {
   gmail?: GmailConfig;
   ebayApi?: EbayApiConfig;
   alerts: AlertsConfig;
+  /** Automatically propose, verify, and cache declarative CSS selector overrides when direct Browse DOM checkers fail. */
+  selfHealSelectors: boolean;
   geminiDecisions: GeminiDecisionsConfig;
 }
 
@@ -312,6 +314,7 @@ export function loadConfig(env: Env = process.env): Config {
     }
   }
 
+  const selfHealSelectors = choice('SELF_HEAL_SELECTORS', ['true', 'false'], 'true') === 'true';
   const decisionsEnabled = choice('GEMINI_DECISIONS_ENABLED', ['true', 'false'], 'true') === 'true';
   const decisionsModel = get('GEMINI_DECISIONS_MODEL') || DEFAULT_GEMINI_DECISIONS_MODEL;
   const decisionsMinConfidence = number('GEMINI_DECISIONS_MIN_CONFIDENCE', DEFAULT_DECISIONS_MIN_CONFIDENCE, 0.1, 0.99);
@@ -341,6 +344,7 @@ export function loadConfig(env: Env = process.env): Config {
     gmail,
     ebayApi,
     alerts,
+    selfHealSelectors,
     geminiDecisions: {
       enabled: decisionsEnabled && Boolean(resolvedDecisionsKey),
       ...(resolvedDecisionsKey ? { apiKey: resolvedDecisionsKey.key, apiKeySource: resolvedDecisionsKey.source } : {}),

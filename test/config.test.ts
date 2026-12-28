@@ -283,3 +283,10 @@ test('eBay API config is optional, defaults to production site 0, and validates 
     },
   );
 });
+
+test('SELF_HEAL_SELECTORS defaults to true, supports false, and rejects invalid values', () => {
+  assert.equal(loadConfig({}).selfHealSelectors, true);
+  assert.equal(loadConfig({ SELF_HEAL_SELECTORS: 'false' }).selfHealSelectors, false);
+  assert.equal(loadConfig({ SELF_HEAL_SELECTORS: 'TRUE' }).selfHealSelectors, true);
+  assert.throws(() => loadConfig({ SELF_HEAL_SELECTORS: 'maybe' }), /SELF_HEAL_SELECTORS/);
+});

@@ -10,6 +10,7 @@ import type { BrowserTabManager } from './browse-client.ts';
 import { cleanTitle, parseCondition, parsePrice, parseShipping } from './draft.ts';
 import { makeBrowseTabGroup } from './ebay-comp.ts';
 import type { DirectPublisherFn } from './decision-publisher.ts';
+import type { SelectorCheckKind, SelectorHealerLike } from './selector-healer.ts';
 import { getPlatform, MAX_IMPORTED_PHOTOS, PLATFORM_HOSTS, upgradePlatformImageUrl } from './platforms.ts';
 import {
   activeListingsPrompt,
@@ -83,6 +84,8 @@ export interface OpencodeBrowserOptions {
   directDelisters?: Partial<Record<Platform, DirectDelisterFn>>;
   /** Optional direct publishers (e.g. `browse` CLI + Gemini Decision 2); falls back cleanly to browser agent on unhandled layouts/quota. */
   directPublishers?: Partial<Record<Platform, DirectPublisherFn>>;
+  /** Optional Tier 1 self-healer triggered when a direct DOM checker fails and the LLM fallback succeeds. */
+  selectorHealer?: SelectorHealerLike;
   /** Optional browse tab manager used to close tabs left open after OpenCode browser runs. */
   browse?: BrowserTabManager;
   log?: Logger;
@@ -187,6 +190,7 @@ export class OpencodeBrowser implements BrowserAgent {
         return { status: 'error', items: [], detail: error instanceof Error ? error.message : String(error) };
       }
     }
+    let directDomFailed = false;
     const direct = this.#options.salesCheckers?.[platform];
     if (direct) {
       await this.#pace(platform);
@@ -201,6 +205,7 @@ export class OpencodeBrowser implements BrowserAgent {
       if (directResult.status === 'ok' || directResult.status === 'needs_human') return directResult;
       const detail = directResult.detail ?? 'direct sale check failed';
       if (/not connected|not installed|not paired|no browser/i.test(detail)) return directResult;
+      directDomFailed = true;
       this.#options.log?.(`sale check ${platform}: direct browse check failed (${detail}); falling back to browser agent`);
     }
     const reply = await this.#ask(
@@ -210,7 +215,11 @@ export class OpencodeBrowser implements BrowserAgent {
       platform,
     );
     if ('status' in reply) return { ...reply, items: [] };
-    return parseSales(reply.json, platform);
+    const parsed = parseSales(reply.json, platform);
+    if (directDomFailed && parsed.status === 'ok' && parsed.items.length > 0 && this.#options.selectorHealer) {
+      await this.#tryHealSelectors(platform, 'sales', parsed.items);
+    }
+    return parsed;
   }
 
   async listActiveListings(platform: Platform): Promise<ActiveListingsResult> {
@@ -222,6 +231,7 @@ export class OpencodeBrowser implements BrowserAgent {
         return { status: 'error', items: [], detail: error instanceof Error ? error.message : String(error) };
       }
     }
+    let directDomFailed = false;
     const direct = this.#options.activeListingCheckers?.[platform];
     if (direct) {
       await this.#pace(platform);
@@ -236,6 +246,7 @@ export class OpencodeBrowser implements BrowserAgent {
       if (directResult.status === 'ok' || directResult.status === 'needs_human') return directResult;
       const detail = directResult.detail ?? 'direct active listings check failed';
       if (/not connected|not installed|not paired|no browser/i.test(detail)) return directResult;
+      directDomFailed = true;
       this.#options.log?.(`active listings ${platform}: direct browse check failed (${detail}); falling back to browser agent`);
     }
     const reply = await this.#ask(
@@ -245,7 +256,11 @@ export class OpencodeBrowser implements BrowserAgent {
       platform,
     );
     if ('status' in reply) return { ...reply, items: [] };
-    return parseActiveListings(reply.json, platform);
+    const parsed = parseActiveListings(reply.json, platform);
+    if (directDomFailed && parsed.status === 'ok' && parsed.items.length > 0 && this.#options.selectorHealer) {
+      await this.#tryHealSelectors(platform, 'active', parsed.items);
+    }
+    return parsed;
   }
 
   async delist(listing: Listing, platform: Platform): Promise<DelistResult> {
@@ -299,6 +314,25 @@ export class OpencodeBrowser implements BrowserAgent {
       timeoutMs,
     );
     return 'status' in reply ? { ...reply, query } : parseSoldComp(reply.json, query);
+  }
+
+  async #tryHealSelectors(
+    platform: Platform,
+    kind: SelectorCheckKind,
+    verifiedItems: readonly (SoldItem | ActiveListingItem)[],
+  ): Promise<void> {
+    const healer = this.#options.selectorHealer;
+    if (!healer) return;
+    try {
+      const outcome = await healer.heal({ platform, kind, verifiedItems });
+      this.#options.log?.(
+        `selector-heal ${platform}:${kind}: ${outcome.status}${outcome.reason ? ` (${outcome.reason})` : ''}`,
+      );
+    } catch (error) {
+      this.#options.log?.(
+        `selector-heal ${platform}:${kind}: failed (${error instanceof Error ? error.message : String(error)})`,
+      );
+    }
   }
 
   #models(): (string | undefined)[] {

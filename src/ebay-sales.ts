@@ -10,6 +10,8 @@ import {
 } from './ebay-comp.ts';
 import type { BrowseCommandRunner } from './ebay-comp.ts';
 import { optionalString } from './json.ts';
+import { buildDeclarativeExtractExpression } from './selector-healer.ts';
+import type { SelectorStore } from './selector-healer.ts';
 import type { ActiveListingItem, ActiveListingsResult, Logger, SalesResult, SoldItem } from './types.ts';
 import { listingLink, normalizeItemId, platformUrl } from './urls.ts';
 
@@ -74,6 +76,7 @@ export interface BrowseEbaySalesOptions {
   run?: BrowseCommandRunner;
   now?: () => Date;
   hydrateDelayMs?: number;
+  selectorStore?: SelectorStore;
 }
 
 /**
@@ -301,40 +304,64 @@ export async function checkEbaySalesViaBrowse(options: BrowseEbaySalesOptions = 
     }
     tabId = extractedTab;
 
-    let page: RawEbayOrdersPage | null = null;
-    for (let attempt = 0; attempt < HYDRATE_POLL_ATTEMPTS; attempt += 1) {
-      if (Date.now() >= deadline) {
-        return { status: 'error', items: [], detail: 'eBay sale check timed out' };
+    const healedSales = options.selectorStore?.load('ebay', 'sales');
+    let usingHealed = Boolean(healedSales);
+    let activeExpr = healedSales
+      ? buildDeclarativeExtractExpression('ebay', 'sales', healedSales.selectors)
+      : EXTRACT_EBAY_ORDERS_EXPRESSION;
+    const readOrders = async (expression: string): Promise<{ page?: RawEbayOrdersPage; gate?: string; error?: string }> => {
+      let current: RawEbayOrdersPage | null = null;
+      for (let attempt = 0; attempt < HYDRATE_POLL_ATTEMPTS; attempt += 1) {
+        if (Date.now() >= deadline) return { error: 'eBay sale check timed out' };
+        const evalRes = await run(
+          bin,
+          ['eval', '--json', JSON.stringify({ tab: tabId, expression })],
+          remaining(),
+        );
+        if (evalRes.code !== 0) {
+          return { error: `Could not read eBay orders (${formatCommandFailure(evalRes)})` };
+        }
+        current = unwrapEvalOrdersPage(evalRes.stdout);
+        if (!current) return { error: 'Unreadable response while reading eBay orders' };
+        const gate = detectSecurityGate({
+          url: current.url,
+          title: current.title,
+          bodySnippet: current.bodySnippet,
+          cards: Array.isArray(current.rows) && current.rows.length > 0 ? [{ href: 'https://www.ebay.com/itm/000000000000' }] : [],
+        });
+        if (gate) return { gate };
+        const hasRows = Array.isArray(current.rows) && current.rows.length > 0;
+        if (hasRows || current.hasEmptyState) break;
+        if (attempt + 1 < HYDRATE_POLL_ATTEMPTS && hydrateDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, hydrateDelayMs));
+        }
       }
-      const evalRes = await run(
-        bin,
-        ['eval', '--json', JSON.stringify({ tab: tabId, expression: EXTRACT_EBAY_ORDERS_EXPRESSION })],
-        remaining(),
-      );
-      if (evalRes.code !== 0) {
-        return { status: 'error', items: [], detail: `Could not read eBay orders (${formatCommandFailure(evalRes)})` };
-      }
-      page = unwrapEvalOrdersPage(evalRes.stdout);
-      if (!page) {
-        return { status: 'error', items: [], detail: 'Unreadable response while reading eBay orders' };
-      }
+      return current ? { page: current } : { error: 'Could not read eBay Seller Hub orders page' };
+    };
 
-      const gate = detectSecurityGate({
-        url: page.url,
-        title: page.title,
-        bodySnippet: page.bodySnippet,
-        cards: Array.isArray(page.rows) && page.rows.length > 0 ? [{ href: 'https://www.ebay.com/itm/000000000000' }] : [],
-      });
-      if (gate) {
+    let read = await readOrders(activeExpr);
+    if (read.gate) {
+      keepTabOpen = true;
+      return { status: 'needs_human', items: [], detail: read.gate };
+    }
+    if (read.error || !read.page) {
+      return { status: 'error', items: [], detail: read.error ?? 'Could not read eBay Seller Hub orders page' };
+    }
+    let page: RawEbayOrdersPage | null = read.page;
+    if (usingHealed && (!Array.isArray(page.rows) || page.rows.length === 0) && !page.hasEmptyState) {
+      options.selectorStore?.remove('ebay', 'sales');
+      options.log?.('selector-heal: rolled back stale ebay:sales override; trying built-in extractor');
+      usingHealed = false;
+      activeExpr = EXTRACT_EBAY_ORDERS_EXPRESSION;
+      read = await readOrders(activeExpr);
+      if (read.gate) {
         keepTabOpen = true;
-        return { status: 'needs_human', items: [], detail: gate };
+        return { status: 'needs_human', items: [], detail: read.gate };
       }
-
-      const hasRows = Array.isArray(page.rows) && page.rows.length > 0;
-      if (hasRows || page.hasEmptyState) break;
-      if (attempt + 1 < HYDRATE_POLL_ATTEMPTS && hydrateDelayMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, hydrateDelayMs));
+      if (read.error || !read.page) {
+        return { status: 'error', items: [], detail: read.error ?? 'Could not read eBay Seller Hub orders page' };
       }
+      page = read.page;
     }
 
     if (!page) {
@@ -546,52 +573,73 @@ export async function listEbayActiveListingsViaBrowse(options: BrowseEbaySalesOp
     }
     tabId = extractedTab;
 
+    const healedActive = options.selectorStore?.load('ebay', 'active');
+    let usingHealed = Boolean(healedActive);
+    let activeExpr = healedActive
+      ? buildDeclarativeExtractExpression('ebay', 'active', healedActive.selectors)
+      : EXTRACT_EBAY_ACTIVE_EXPRESSION;
+    const readActivePage = async (expression: string): Promise<{ page?: RawEbayActivePage; gate?: string; error?: string }> => {
+      let current: RawEbayActivePage | null = null;
+      for (let attempt = 0; attempt < HYDRATE_POLL_ATTEMPTS; attempt += 1) {
+        if (Date.now() >= deadline) return { error: 'eBay active listings check timed out' };
+        const evalRes = await run(
+          bin,
+          ['eval', '--json', JSON.stringify({ tab: tabId, expression })],
+          remaining(),
+        );
+        if (evalRes.code !== 0) {
+          return { error: `Could not read eBay active listings (${formatCommandFailure(evalRes)})` };
+        }
+        current = unwrapEvalValue<RawEbayActivePage>(evalRes.stdout);
+        if (!current) return { error: 'Unreadable response while reading eBay active listings' };
+        const gate = detectSecurityGate({
+          url: current.url,
+          title: current.title,
+          bodySnippet: current.bodySnippet,
+          cards: Array.isArray(current.rows) && current.rows.length > 0 ? [{ href: 'https://www.ebay.com/itm/000000000000' }] : [],
+        });
+        if (gate) return { gate };
+        const hasRows = Array.isArray(current.rows) && current.rows.length > 0;
+        if (hasRows || current.hasEmptyState) break;
+        if (attempt + 1 < HYDRATE_POLL_ATTEMPTS && hydrateDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, hydrateDelayMs));
+        }
+      }
+      return current ? { page: current } : { error: 'Could not read eBay Seller Hub active listings page' };
+    };
+
     const allRows: RawEbayActiveRow[] = [];
     let currentUrl = EBAY_ACTIVE_LISTINGS_URL;
     const visited = new Set<string>();
 
     for (let pageIdx = 0; pageIdx < MAX_ACTIVE_PAGES; pageIdx += 1) {
       visited.add(currentUrl);
-      let page: RawEbayActivePage | null = null;
-      for (let attempt = 0; attempt < HYDRATE_POLL_ATTEMPTS; attempt += 1) {
-        if (Date.now() >= deadline) {
-          return { status: 'error', items: [], detail: 'eBay active listings check timed out' };
-        }
-        const evalRes = await run(
-          bin,
-          ['eval', '--json', JSON.stringify({ tab: tabId, expression: EXTRACT_EBAY_ACTIVE_EXPRESSION })],
-          remaining(),
-        );
-        if (evalRes.code !== 0) {
-          return { status: 'error', items: [], detail: `Could not read eBay active listings (${formatCommandFailure(evalRes)})` };
-        }
-        page = unwrapEvalValue<RawEbayActivePage>(evalRes.stdout);
-        if (!page) {
-          return { status: 'error', items: [], detail: 'Unreadable response while reading eBay active listings' };
-        }
-
-        const gate = detectSecurityGate({
-          url: page.url,
-          title: page.title,
-          bodySnippet: page.bodySnippet,
-          cards: Array.isArray(page.rows) && page.rows.length > 0 ? [{ href: 'https://www.ebay.com/itm/000000000000' }] : [],
-        });
-        if (gate) {
+      let read = await readActivePage(activeExpr);
+      if (read.gate) {
+        keepTabOpen = true;
+        return { status: 'needs_human', items: [], detail: read.gate };
+      }
+      if (read.error || !read.page) {
+        return { status: 'error', items: [], detail: read.error ?? 'Could not read eBay Seller Hub active listings page' };
+      }
+      let page: RawEbayActivePage | null = read.page;
+      let rows = Array.isArray(page.rows) ? page.rows : [];
+      if (pageIdx === 0 && rows.length === 0 && !page.hasEmptyState && usingHealed) {
+        options.selectorStore?.remove('ebay', 'active');
+        options.log?.('selector-heal: rolled back stale ebay:active override; trying built-in extractor');
+        usingHealed = false;
+        activeExpr = EXTRACT_EBAY_ACTIVE_EXPRESSION;
+        read = await readActivePage(activeExpr);
+        if (read.gate) {
           keepTabOpen = true;
-          return { status: 'needs_human', items: [], detail: gate };
+          return { status: 'needs_human', items: [], detail: read.gate };
         }
-
-        const hasRows = Array.isArray(page.rows) && page.rows.length > 0;
-        if (hasRows || page.hasEmptyState) break;
-        if (attempt + 1 < HYDRATE_POLL_ATTEMPTS && hydrateDelayMs > 0) {
-          await new Promise((resolve) => setTimeout(resolve, hydrateDelayMs));
+        if (read.error || !read.page) {
+          return { status: 'error', items: [], detail: read.error ?? 'Could not read eBay Seller Hub active listings page' };
         }
+        page = read.page;
+        rows = Array.isArray(page.rows) ? page.rows : [];
       }
-
-      if (!page) {
-        return { status: 'error', items: [], detail: 'Could not read eBay Seller Hub active listings page' };
-      }
-      const rows = Array.isArray(page.rows) ? page.rows : [];
       if (pageIdx === 0 && rows.length === 0 && !page.hasEmptyState) {
         return { status: 'error', items: [], detail: 'Could not locate active listings table on eBay Seller Hub' };
       }
