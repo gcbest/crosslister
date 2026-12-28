@@ -5,7 +5,7 @@ import path from 'node:path';
 import type { TLSSocket } from 'node:tls';
 
 export const SESSION_COOKIE = 'cl_session';
-const DEFAULT_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const DEFAULT_SESSION_TTL_MS = 365 * 24 * 60 * 60 * 1000; // 365 days
 const DEFAULT_MAX_FAILED_ATTEMPTS = 5;
 const DEFAULT_LOCK_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const MAX_TRACKED_IPS = 1000;
