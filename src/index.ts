@@ -10,6 +10,7 @@ import { OpencodeDraftWriter } from './draft.ts';
 import { EbayApiClient } from './ebay-api.ts';
 import { findBrowseBin, findEbaySoldCompViaBrowse } from './ebay-comp.ts';
 import { checkEbaySalesViaBrowse, listEbayActiveListingsViaBrowse } from './ebay-sales.ts';
+import { checkEtsySalesViaBrowse, listEtsyActiveListingsViaBrowse } from './etsy-sales.ts';
 import { checkMercariSalesViaBrowse, listMercariActiveListingsViaBrowse } from './mercari-sales.ts';
 import { GeminiDecisionsClient } from './gemini-decisions.ts';
 import { GmailImapWatcher, ImapError } from './gmail-imap.ts';
@@ -160,11 +161,13 @@ async function main(): Promise<void> {
         salesCheckers: {
           ebay: () => checkEbaySalesViaBrowse({ timeoutMs: config.compTimeoutMs, log }),
           mercari: () => checkMercariSalesViaBrowse({ timeoutMs: config.compTimeoutMs, log }),
+          etsy: () => checkEtsySalesViaBrowse({ timeoutMs: config.compTimeoutMs, log }),
         },
         ...(ebayApi ? { apiActiveListingCheckers: { ebay: () => ebayApi.listActiveListings() } } : {}),
         activeListingCheckers: {
           ebay: () => listEbayActiveListingsViaBrowse({ timeoutMs: config.compTimeoutMs, log }),
           mercari: () => listMercariActiveListingsViaBrowse({ timeoutMs: config.compTimeoutMs, log }),
+          etsy: () => listEtsyActiveListingsViaBrowse({ timeoutMs: config.compTimeoutMs, log }),
         },
         ...(ebayApi ? { directDelisters: { ebay: (listing) => ebayApi.delist(listing) } } : {}),
         directPublishers,
