@@ -1890,17 +1890,21 @@ test('SSE afterRev skips duplicate snapshot on matching revision and resyncs on 
   assert.match(reconnectFrame, /^event: state\ndata: /);
 });
 
-test('Web UI uses thumbnails, async decoding, afterRev SSE boot, and adjacent-only lightbox loading', async (t) => {
+test('Web UI uses thumbnails, sync decoding for Safari reliability, afterRev SSE boot, and adjacent-only lightbox loading', async (t) => {
   const h = await webHarness(t);
   const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
+  const css = await (await fetch(`${h.baseUrl}/styles.css`)).text();
 
   assert.match(js, /afterRev/);
   assert.match(js, /addEventListener\('ready'/);
   assert.match(js, /connectSse\(\{\s*afterRev:\s*snapshot\.stateRev\s*\}\)/);
   assert.match(js, /cover\.thumbUrl \|\| cover\.url/);
   assert.match(js, /photo\.thumbUrl \|\| photo\.url/);
-  assert.match(js, /decoding:\s*'async'/);
+  assert.match(js, /decoding:\s*'sync'/);
+  assert.doesNotMatch(js, /decoding:\s*'async'/);
   assert.match(js, /dataset:\s*\{\s*src:\s*item\.url\s*\}/);
+  assert.doesNotMatch(css, /\.lightbox-track\s*\{[^}]*will-change:\s*transform/);
+  assert.match(css, /\.lightbox-img\.is-loaded\s*\{[^}]*opacity:\s*1/);
 
   const fnMatch = /function shouldLoadLightboxSlide\([^)]*\)\s*\{[\s\S]*?\n\}/.exec(js);
   assert.ok(fnMatch, 'shouldLoadLightboxSlide should be defined in app.js');

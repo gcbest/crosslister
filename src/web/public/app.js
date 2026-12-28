@@ -1173,20 +1173,34 @@ function shouldLoadLightboxSlide(slideIndex, currentIndex, radius = 1) {
   return Math.abs(slideIndex - currentIndex) <= radius;
 }
 
+function attachLightboxImageLoadState(img) {
+  if (!img) return;
+  if (img.getAttribute('src') && img.complete && img.naturalWidth > 0) {
+    img.classList.add('is-loaded');
+    return;
+  }
+  const reveal = () => {
+    img.classList.add('is-loaded');
+  };
+  img.addEventListener('load', reveal, { once: true });
+  img.addEventListener('error', reveal, { once: true });
+}
+
 function renderLightboxSlides() {
   lightboxTrack.replaceChildren(
-    ...lightboxState.items.map((item, slideIndex) =>
-      el('div', { className: 'lightbox-slide' }, [
-        el('img', {
-          className: 'lightbox-img',
-          src: shouldLoadLightboxSlide(slideIndex, lightboxState.index) ? item.url : undefined,
-          dataset: { src: item.url },
-          alt: item.alt || item.caption || 'Listing photo',
-          draggable: 'false',
-          decoding: 'async',
-        }),
-      ]),
-    ),
+    ...lightboxState.items.map((item, slideIndex) => {
+      const shouldLoad = shouldLoadLightboxSlide(slideIndex, lightboxState.index);
+      const img = el('img', {
+        className: 'lightbox-img',
+        src: shouldLoad ? item.url : undefined,
+        dataset: { src: item.url },
+        alt: item.alt || item.caption || 'Listing photo',
+        draggable: 'false',
+        decoding: 'sync',
+      });
+      if (shouldLoad) attachLightboxImageLoadState(img);
+      return el('div', { className: 'lightbox-slide' }, [img]);
+    }),
   );
 }
 
@@ -1211,7 +1225,9 @@ function updateLightboxUi() {
     if (shouldLoadLightboxSlide(slideIndex, index)) {
       const img = slide.querySelector('img');
       if (img && img.dataset.src && !img.getAttribute('src')) {
+        attachLightboxImageLoadState(img);
         img.src = img.dataset.src;
+        if (img.complete && img.naturalWidth > 0) img.classList.add('is-loaded');
       }
     }
   });
@@ -2440,7 +2456,7 @@ function renderListingCard(listing) {
         width: 72,
         height: 72,
         loading: 'lazy',
-        decoding: 'async',
+        decoding: 'sync',
       })
     : el('div', { className: 'listing-thumb', text: listing.importFrom ? 'Link' : 'No photo' });
 
@@ -3075,7 +3091,7 @@ function renderCreatePhotosForm() {
           el('img', {
             src: item.previewUrl,
             alt: item.file.name,
-            decoding: 'async',
+            decoding: 'sync',
             draggable: false,
             onClick: () =>
               openLightbox(
@@ -3388,7 +3404,7 @@ function renderCreateLinkForm() {
           el('img', {
             src: item.previewUrl,
             alt: item.file.name,
-            decoding: 'async',
+            decoding: 'sync',
             draggable: false,
             onClick: () =>
               openLightbox(
@@ -4379,7 +4395,7 @@ function renderPhotosCard(listing) {
               src: photo.thumbUrl || photo.url,
               alt: photo.filename,
               loading: 'lazy',
-              decoding: 'async',
+              decoding: 'sync',
               draggable: false,
               onClick: () =>
                 openLightbox(
@@ -4878,7 +4894,7 @@ function renderStorageCard(listing) {
             alt: savedStorage?.description || 'Storage location',
             className: 'storage-photo-img',
             loading: 'lazy',
-            decoding: 'async',
+            decoding: 'sync',
             onClick: () =>
               openLightbox(
                 [{ url: activeSaved.url, caption: descInput.value.trim() || savedStorage?.description || 'Storage location', alt: 'Storage location' }],
