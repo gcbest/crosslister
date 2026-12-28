@@ -194,6 +194,41 @@ test('preflight checks Web UI password posture', async (t) => {
   assert.equal(hasFailure(secureResults), false);
   const webPass = secureResults.find((result) => result.name === 'Web UI');
   assert.equal(webPass?.status, 'pass');
-  assert.match(webPass!.detail, /password protected/);
+  assert.match(webPass?.detail ?? '', /password protected/);
   assert.doesNotMatch(formatReport(secureResults), /super-secret-web-pass/);
+});
+
+test('preflight checks eBay API when configured and redacts eBay secrets on failure', async (t) => {
+  const { deps } = setUp(t, {
+    env: {
+      EBAY_CLIENT_ID: 'app-client-id',
+      EBAY_CLIENT_SECRET: 'ebay-cert-secret',
+      EBAY_REFRESH_TOKEN: 'ebay-refresh-secret',
+      EBAY_DEV_ID: 'ebay-dev-secret',
+    },
+  });
+  const okResults = await runPreflight({ ...deps, ebay: async () => ({ expiresInSeconds: 7200 }) });
+  const okEbay = okResults.find((result) => result.name === 'eBay API');
+  assert.deepEqual(okEbay, { name: 'eBay API', status: 'pass', detail: 'production (site 0)' });
+
+  const failResults = await runPreflight({
+    ...deps,
+    ebay: async () => {
+      throw new Error('bad creds ebay-cert-secret ebay-refresh-secret ebay-dev-secret');
+    },
+  });
+  const failEbay = failResults.find((result) => result.name === 'eBay API');
+  assert.equal(failEbay?.status, 'fail');
+  assert.match(failEbay!.detail, /\[redacted\]/);
+  assert.doesNotMatch(failEbay!.detail, /ebay-cert-secret|ebay-refresh-secret|ebay-dev-secret/);
+
+  // Partial config still redacts raw EBAY_* secrets if they appear in errors
+  const partial = setUp(t, {
+    env: {
+      EBAY_CLIENT_ID: 'only-id',
+      EBAY_CLIENT_SECRET: 'raw-cert-secret',
+    },
+  });
+  const partialResults = await runPreflight(partial.deps);
+  assert.doesNotMatch(formatReport(partialResults), /raw-cert-secret/);
 });

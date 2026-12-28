@@ -910,3 +910,21 @@ test('urgent alerts fire on blocked checks, re-alert on every blocked sale email
   assert.equal(h.store.activeAlerts().find((a) => a.key === 'gmail:fatal')?.detail, 'Invalid credentials');
   assert.equal(h.notifications.filter((n) => n.key === 'gmail:fatal' && n.severity === 'warning').length, 1);
 });
+
+test('a successful platform sale check clears stale sync-check and active-check alerts for that platform', async (t) => {
+  const h = await harness(t, {}, [makeListing()]);
+  await h.store.addAlert('check:ebay', 'Sign in required');
+  await h.store.addAlert('active-check:ebay', 'Sign in required');
+  await h.store.addAlert('sync-check:ebay', 'Sign in required');
+  await h.store.addAlert('sync-check:mercari', 'Mercari sign in required');
+
+  h.browser.onSales = (on) =>
+    on === 'ebay' ? { status: 'ok', items: [] } : { status: 'needs_human', items: [], detail: 'Mercari sign in required' };
+  await h.app.tick();
+
+  const keys = h.store.activeAlerts().map((a) => a.key);
+  assert.ok(!keys.includes('check:ebay'));
+  assert.ok(!keys.includes('active-check:ebay'));
+  assert.ok(!keys.includes('sync-check:ebay'));
+  assert.ok(keys.includes('sync-check:mercari'));
+});

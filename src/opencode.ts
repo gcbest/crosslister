@@ -42,11 +42,12 @@ export function buildArgs(request: OpencodeRequest): string[] {
   return args;
 }
 
-/** Child processes never get Gmail, alert webhook, or Web UI secrets. */
+/** Child processes never get Gmail, alert webhook, eBay API, or Web UI secrets. */
 export function sanitizedEnv(): NodeJS.ProcessEnv {
   return Object.fromEntries(
     Object.entries(process.env).filter(
-      ([key]) => !key.startsWith('GMAIL_') && !key.startsWith('WEB_') && !key.startsWith('ALERT_'),
+      ([key]) =>
+        !key.startsWith('GMAIL_') && !key.startsWith('WEB_') && !key.startsWith('ALERT_') && !key.startsWith('EBAY_'),
     ),
   );
 }

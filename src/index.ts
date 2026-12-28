@@ -7,6 +7,7 @@ import { OpencodeBrowser } from './browser.ts';
 import { ConfigError, loadConfig, loadEnvFile, PROJECT_ROOT } from './config.ts';
 import { createDecisionPublishers } from './decision-publisher.ts';
 import { OpencodeDraftWriter } from './draft.ts';
+import { EbayApiClient } from './ebay-api.ts';
 import { findBrowseBin, findEbaySoldCompViaBrowse } from './ebay-comp.ts';
 import { checkEbaySalesViaBrowse, listEbayActiveListingsViaBrowse } from './ebay-sales.ts';
 import { checkMercariSalesViaBrowse, listMercariActiveListingsViaBrowse } from './mercari-sales.ts';
@@ -122,6 +123,9 @@ async function main(): Promise<void> {
       : undefined;
   const browseBin = findBrowseBin();
   const browseClient = browseBin ? new BrowseClient({ bin: browseBin, log }) : undefined;
+  const ebayApi = config.ebayApi
+    ? new EbayApiClient({ ...config.ebayApi, timeoutMs: config.compTimeoutMs, log })
+    : undefined;
   const notify = createAlertNotifier(config.alerts, log);
 
   const app = new App(
@@ -152,14 +156,17 @@ async function main(): Promise<void> {
         compTimeoutMs: config.compTimeoutMs,
         minSiteGapMs: 2500,
         compFinder: (item, note) => findEbaySoldCompViaBrowse(item, note, { timeoutMs: config.compTimeoutMs, log }),
+        ...(ebayApi ? { apiSalesCheckers: { ebay: () => ebayApi.checkSales() } } : {}),
         salesCheckers: {
           ebay: () => checkEbaySalesViaBrowse({ timeoutMs: config.compTimeoutMs, log }),
           mercari: () => checkMercariSalesViaBrowse({ timeoutMs: config.compTimeoutMs, log }),
         },
+        ...(ebayApi ? { apiActiveListingCheckers: { ebay: () => ebayApi.listActiveListings() } } : {}),
         activeListingCheckers: {
           ebay: () => listEbayActiveListingsViaBrowse({ timeoutMs: config.compTimeoutMs, log }),
           mercari: () => listMercariActiveListingsViaBrowse({ timeoutMs: config.compTimeoutMs, log }),
         },
+        ...(ebayApi ? { directDelisters: { ebay: (listing) => ebayApi.delist(listing) } } : {}),
         directPublishers,
         browse: browseClient,
         log,
@@ -262,8 +269,9 @@ async function main(): Promise<void> {
   if (config.alerts.email) alertChannels.push(`email (${config.alerts.email.to})`);
   if (config.alerts.webhook) alertChannels.push('webhook');
   const alertsNote = alertChannels.length > 0 ? ` Alerts: ${alertChannels.join(', ')}.` : ' Alerts: Web UI only.';
+  const ebayApiNote = config.ebayApi ? ` eBay API: ${config.ebayApi.environment}.` : '';
   log(
-    `Platforms: ${config.platforms.join(', ')}. Publish mode: ${config.publishMode}. Sale checks: ${checks}. Status sync: ${statusSync}.${photoNote}${pruneNote}${decisionsNote}${gmailNote}${alertsNote}${config.autoDelistDryRun ? ' Automatic delisting is a dry run.' : ''}${untrackedNote}`,
+    `Platforms: ${config.platforms.join(', ')}. Publish mode: ${config.publishMode}. Sale checks: ${checks}. Status sync: ${statusSync}.${photoNote}${pruneNote}${decisionsNote}${ebayApiNote}${gmailNote}${alertsNote}${config.autoDelistDryRun ? ' Automatic delisting is a dry run.' : ''}${untrackedNote}`,
   );
 }
 

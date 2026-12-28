@@ -225,3 +225,61 @@ test('alerts config defaults to Gmail email when Gmail is set and validates emai
     },
   );
 });
+
+test('eBay API config is optional, defaults to production site 0, and validates partial or malformed credentials', () => {
+  assert.equal(loadConfig({}).ebayApi, undefined);
+  assert.equal(loadConfig({ EBAY_ENVIRONMENT: 'bogus', EBAY_SITE_ID: 'nope' }).ebayApi, undefined);
+
+  const defaults = loadConfig({
+    EBAY_CLIENT_ID: 'app-id',
+    EBAY_CLIENT_SECRET: 'cert-secret',
+    EBAY_REFRESH_TOKEN: 'refresh-token',
+  });
+  assert.deepEqual(defaults.ebayApi, {
+    clientId: 'app-id',
+    clientSecret: 'cert-secret',
+    refreshToken: 'refresh-token',
+    environment: 'production',
+    siteId: 0,
+  });
+
+  const custom = loadConfig({
+    EBAY_CLIENT_ID: 'app-id',
+    EBAY_CLIENT_SECRET: 'cert-secret',
+    EBAY_REFRESH_TOKEN: 'refresh-token',
+    EBAY_DEV_ID: 'dev-id',
+    EBAY_ENVIRONMENT: 'SANDBOX',
+    EBAY_SITE_ID: '3',
+  });
+  assert.deepEqual(custom.ebayApi, {
+    clientId: 'app-id',
+    clientSecret: 'cert-secret',
+    refreshToken: 'refresh-token',
+    devId: 'dev-id',
+    environment: 'sandbox',
+    siteId: 3,
+  });
+
+  assert.throws(
+    () => loadConfig({ EBAY_CLIENT_ID: 'only-client-id' }),
+    /EBAY_CLIENT_SECRET[\s\S]*EBAY_REFRESH_TOKEN/,
+  );
+  assert.throws(
+    () =>
+      loadConfig({
+        EBAY_CLIENT_ID: 'bad id',
+        EBAY_CLIENT_SECRET: 'super secret cert',
+        EBAY_REFRESH_TOKEN: 'super secret refresh',
+        EBAY_DEV_ID: 'bad dev',
+        EBAY_ENVIRONMENT: 'staging',
+        EBAY_SITE_ID: '1.5',
+      }),
+    (error: Error) => {
+      for (const key of ['EBAY_CLIENT_ID', 'EBAY_CLIENT_SECRET', 'EBAY_REFRESH_TOKEN', 'EBAY_DEV_ID', 'EBAY_ENVIRONMENT', 'EBAY_SITE_ID']) {
+        assert.match(error.message, new RegExp(key));
+      }
+      assert.doesNotMatch(error.message, /super secret cert|super secret refresh/);
+      return true;
+    },
+  );
+});

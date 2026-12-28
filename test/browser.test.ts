@@ -925,3 +925,111 @@ test('OpencodeBrowser handles listTabs failures safely before and after a run', 
   assert.deepEqual(disconnected.closedGroups, []);
   assert.deepEqual(disconnected.closedTabs, []);
 });
+
+test('apiSalesCheckers and apiActiveListingCheckers bypass Chrome checkers and LLM fallback on both success and errors', async () => {
+  let browseCalls = 0;
+  let llmCalls = 0;
+  const okAgent = new OpencodeBrowser(
+    {
+      run: async () => {
+        llmCalls += 1;
+        return { text: json({ status: 'ok', items: [] }), completedTools: ['browse_navigate'] };
+      },
+    },
+    {
+      timeoutMs: 1000,
+      apiSalesCheckers: {
+        ebay: async () => ({ status: 'ok', items: [{ title: 'API Sale', platformItemId: '198000000001' }] }),
+      },
+      salesCheckers: {
+        ebay: async () => {
+          browseCalls += 1;
+          return { status: 'ok', items: [] };
+        },
+      },
+      apiActiveListingCheckers: {
+        ebay: async () => ({ status: 'ok', items: [{ title: 'API Active', platformItemId: '198000000002' }] }),
+      },
+      activeListingCheckers: {
+        ebay: async () => {
+          browseCalls += 1;
+          return { status: 'ok', items: [] };
+        },
+      },
+    },
+  );
+  assert.equal((await okAgent.checkSales('ebay')).items[0]?.title, 'API Sale');
+  assert.equal((await okAgent.listActiveListings('ebay')).items[0]?.title, 'API Active');
+  assert.equal(browseCalls, 0);
+  assert.equal(llmCalls, 0);
+
+  const errAgent = new OpencodeBrowser(
+    {
+      run: async () => {
+        llmCalls += 1;
+        return { text: json({ status: 'ok', items: [] }), completedTools: ['browse_navigate'] };
+      },
+    },
+    {
+      timeoutMs: 1000,
+      apiSalesCheckers: {
+        ebay: async () => ({ status: 'error', items: [], detail: 'API 500' }),
+      },
+      salesCheckers: {
+        ebay: async () => {
+          browseCalls += 1;
+          return { status: 'ok', items: [] };
+        },
+      },
+      apiActiveListingCheckers: {
+        ebay: async () => {
+          throw new Error('network down');
+        },
+      },
+      activeListingCheckers: {
+        ebay: async () => {
+          browseCalls += 1;
+          return { status: 'ok', items: [] };
+        },
+      },
+    },
+  );
+  assert.deepEqual(await errAgent.checkSales('ebay'), { status: 'error', items: [], detail: 'API 500' });
+  assert.deepEqual(await errAgent.listActiveListings('ebay'), { status: 'error', items: [], detail: 'network down' });
+  assert.equal(browseCalls, 0);
+  assert.equal(llmCalls, 0);
+});
+
+test('directDelisters return directly on done, fall back to browser on fallback, and do not fall back on throw', async () => {
+  let llmCalls = 0;
+  const logs: string[] = [];
+  const makeAgent = (delister: () => Promise<{ outcome: 'done'; result: { status: 'delisted' | 'error'; detail?: string } } | { outcome: 'fallback'; reason: string }>) =>
+    new OpencodeBrowser(
+      {
+        run: async () => {
+          llmCalls += 1;
+          return { text: json({ status: 'delisted' }), completedTools: ['browse_click'] };
+        },
+      },
+      {
+        timeoutMs: 1000,
+        log: (m) => logs.push(m),
+        directDelisters: { ebay: delister },
+      },
+    );
+
+  const done = await makeAgent(async () => ({ outcome: 'done', result: { status: 'delisted', detail: 'Ended via API' } })).delist(makeListing(), 'ebay');
+  assert.deepEqual(done, { status: 'delisted', detail: 'Ended via API' });
+  assert.equal(llmCalls, 0);
+
+  const fallback = await makeAgent(async () => ({ outcome: 'fallback', reason: 'draft listing' })).delist(makeListing(), 'ebay');
+  assert.equal(fallback.status, 'delisted');
+  assert.equal(llmCalls, 1);
+  assert.match(logs[0]!, /direct delister deferred \(draft listing\)/);
+
+  const threw = await makeAgent(async () => {
+    throw new Error('timeout');
+  }).delist(makeListing(), 'ebay');
+  assert.deepEqual(threw, { status: 'error', detail: 'timeout' });
+  assert.equal(llmCalls, 1);
+});

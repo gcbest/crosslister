@@ -1041,8 +1041,9 @@ function applyAlerts(nextAlerts) {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'btn btn-secondary btn-sm';
-      btn.textContent = 'Check Sales';
-      btn.addEventListener('click', () => void triggerCheckSales(btn));
+      const syncOnly = Array.isArray(alert.scopes) && alert.scopes.length === 1 && alert.scopes[0] === 'status sync';
+      btn.textContent = syncOnly ? 'Refresh Status' : 'Check Sales';
+      btn.addEventListener('click', () => void (syncOnly ? triggerStatusRefresh(btn) : triggerCheckSales(btn)));
       item.appendChild(btn);
     }
     list.appendChild(item);

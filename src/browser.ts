@@ -55,6 +55,11 @@ type Failure = { status: 'needs_human' | 'error'; detail: string };
 const DEFAULT_COMP_TIMEOUT_MS = 60_000;
 const SITE_GAP_JITTER_MS = 1500;
 
+export type DirectDelistOutcome =
+  | { outcome: 'done'; result: DelistResult }
+  | { outcome: 'fallback'; reason: string };
+export type DirectDelisterFn = (listing: Listing) => Promise<DirectDelistOutcome>;
+
 export interface OpencodeBrowserOptions {
   model?: string;
   /** Ordered escalation list of browser models; escalates only when safe (before any site mutation). */
@@ -66,10 +71,16 @@ export interface OpencodeBrowserOptions {
   minSiteGapMs?: number;
   /** Optional direct comp finder (e.g. via `browse` CLI) that avoids browser-LLM calls. */
   compFinder?: (item: Draft, note: string) => Promise<CompLookupResult>;
+  /** Optional official API sale checkers; bypass browser pacing, Chrome checkers, and LLM fallback. */
+  apiSalesCheckers?: Partial<Record<Platform, () => Promise<SalesResult>>>;
   /** Optional direct sale checkers (e.g. via `browse` CLI) that avoid browser-LLM calls; falls back to LLM on DOM errors. */
   salesCheckers?: Partial<Record<Platform, () => Promise<SalesResult>>>;
+  /** Optional official API active-listings readers; bypass browser pacing, Chrome checkers, and LLM fallback. */
+  apiActiveListingCheckers?: Partial<Record<Platform, () => Promise<ActiveListingsResult>>>;
   /** Optional direct active-listings readers (e.g. via `browse` CLI) that avoid browser-LLM calls; falls back to LLM on DOM errors. */
   activeListingCheckers?: Partial<Record<Platform, () => Promise<ActiveListingsResult>>>;
+  /** Optional official API delisters; falls back to browser agent only when returning `{ outcome: 'fallback' }`. */
+  directDelisters?: Partial<Record<Platform, DirectDelisterFn>>;
   /** Optional direct publishers (e.g. `browse` CLI + Gemini Decision 2); falls back cleanly to browser agent on unhandled layouts/quota. */
   directPublishers?: Partial<Record<Platform, DirectPublisherFn>>;
   /** Optional browse tab manager used to close tabs left open after OpenCode browser runs. */
@@ -168,6 +179,14 @@ export class OpencodeBrowser implements BrowserAgent {
   }
 
   async checkSales(platform: Platform): Promise<SalesResult> {
+    const apiChecker = this.#options.apiSalesCheckers?.[platform];
+    if (apiChecker) {
+      try {
+        return await apiChecker();
+      } catch (error) {
+        return { status: 'error', items: [], detail: error instanceof Error ? error.message : String(error) };
+      }
+    }
     const direct = this.#options.salesCheckers?.[platform];
     if (direct) {
       await this.#pace(platform);
@@ -195,6 +214,14 @@ export class OpencodeBrowser implements BrowserAgent {
   }
 
   async listActiveListings(platform: Platform): Promise<ActiveListingsResult> {
+    const apiChecker = this.#options.apiActiveListingCheckers?.[platform];
+    if (apiChecker) {
+      try {
+        return await apiChecker();
+      } catch (error) {
+        return { status: 'error', items: [], detail: error instanceof Error ? error.message : String(error) };
+      }
+    }
     const direct = this.#options.activeListingCheckers?.[platform];
     if (direct) {
       await this.#pace(platform);
@@ -222,6 +249,17 @@ export class OpencodeBrowser implements BrowserAgent {
   }
 
   async delist(listing: Listing, platform: Platform): Promise<DelistResult> {
+    const direct = this.#options.directDelisters?.[platform];
+    if (direct) {
+      let outcome: DirectDelistOutcome;
+      try {
+        outcome = await direct(listing);
+      } catch (error) {
+        return { status: 'error', detail: error instanceof Error ? error.message : String(error) };
+      }
+      if (outcome.outcome === 'done') return outcome.result;
+      this.#options.log?.(`delist ${platform}: direct delister deferred (${outcome.reason}); falling back to browser agent`);
+    }
     const reply = await this.#ask(
       (tabGroup) => delistPrompt(listing, platform, tabGroup),
       `crosslister: delist ${platform}`,

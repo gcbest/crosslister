@@ -213,7 +213,7 @@ export class SalesMonitor {
         }
         continue;
       }
-      await store.clearAlert(alertKey);
+      await this.#clearPlatformAlerts(platform);
 
       const plan = matchActiveListings(store.all(), platform, result.items);
       let promotedCount = 0;
@@ -421,7 +421,7 @@ export class SalesMonitor {
         }
         continue;
       }
-      await store.clearAlert(alertKey);
+      await this.#clearPlatformAlerts(platform);
       let matched = 0;
       const unmatched: SoldItem[] = [];
       for (const item of result.items) {
@@ -548,7 +548,7 @@ export class SalesMonitor {
           });
         }
       } else {
-        await store.clearAlert(alertKey);
+        await this.#clearPlatformAlerts(target);
       }
     }
 
@@ -617,7 +617,7 @@ export class SalesMonitor {
               complete = false;
               continue;
             }
-            await store.clearAlert('active-check:ebay');
+            await this.#clearPlatformAlerts('ebay');
             if (sourceActiveResult.items.some((active) => normalizeItemId('ebay', active.platformItemId) === soldId)) {
               await this.#alert(
                 `ext-ambiguous:${key}:${target}`,
@@ -952,6 +952,13 @@ export class SalesMonitor {
       title: `Possible double sale: ${listingTitle(listing)}`,
       platform,
     });
+  }
+
+  async #clearPlatformAlerts(platform: Platform): Promise<void> {
+    const { store } = this.#deps;
+    await store.clearAlert(`check:${platform}`);
+    await store.clearAlert(`active-check:${platform}`);
+    await store.clearAlert(`sync-check:${platform}`);
   }
 
   /**

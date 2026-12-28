@@ -26,6 +26,17 @@ export interface GeminiDecisionsConfig {
   minConfidence: number;
 }
 
+export type EbayEnvironment = 'production' | 'sandbox';
+
+export interface EbayApiConfig {
+  clientId: string;
+  clientSecret: string;
+  refreshToken: string;
+  devId?: string;
+  environment: EbayEnvironment;
+  siteId: number;
+}
+
 export interface GmailConfig {
   user: string;
   appPassword: string;
@@ -78,6 +89,7 @@ export interface Config {
   /** Days after a listing is sold/delisted/cancelled before pruning non-cover photos (0 disables). */
   pruneClosedPhotosDays: number;
   gmail?: GmailConfig;
+  ebayApi?: EbayApiConfig;
   alerts: AlertsConfig;
   geminiDecisions: GeminiDecisionsConfig;
 }
@@ -131,6 +143,45 @@ export function loadConfig(env: Env = process.env): Config {
     problems.push(`${key} must be one of: ${options.join(', ')}`);
     return fallback;
   };
+
+  const ebayClientId = get('EBAY_CLIENT_ID');
+  const ebayClientSecret = get('EBAY_CLIENT_SECRET');
+  const ebayRefreshToken = get('EBAY_REFRESH_TOKEN');
+  const ebayDevId = get('EBAY_DEV_ID');
+  let ebayApi: EbayApiConfig | undefined;
+  if (ebayClientId || ebayClientSecret || ebayRefreshToken) {
+    const ebayEnvironment = choice('EBAY_ENVIRONMENT', ['production', 'sandbox'], 'production');
+    const rawSiteId = get('EBAY_SITE_ID');
+    const ebaySiteId = number('EBAY_SITE_ID', 0, 0, 999);
+    if (rawSiteId && Number.isFinite(ebaySiteId) && !Number.isInteger(ebaySiteId)) {
+      problems.push('EBAY_SITE_ID must be a whole number from 0 to 999');
+    }
+    if (!ebayClientId) problems.push('EBAY_CLIENT_ID is required when configuring the eBay API');
+    else if (/[\r\n\s]/.test(ebayClientId)) problems.push('EBAY_CLIENT_ID looks wrong (must not contain whitespace)');
+    if (!ebayClientSecret) problems.push('EBAY_CLIENT_SECRET is required when configuring the eBay API');
+    else if (/[\r\n\s]/.test(ebayClientSecret)) problems.push('EBAY_CLIENT_SECRET looks wrong (must not contain whitespace)');
+    if (!ebayRefreshToken) problems.push('EBAY_REFRESH_TOKEN is required when configuring the eBay API');
+    else if (/[\r\n\s]/.test(ebayRefreshToken)) problems.push('EBAY_REFRESH_TOKEN looks wrong (must not contain whitespace)');
+    if (ebayDevId && /[\r\n\s]/.test(ebayDevId)) problems.push('EBAY_DEV_ID looks wrong (must not contain whitespace)');
+    if (
+      ebayClientId &&
+      !/[\r\n\s]/.test(ebayClientId) &&
+      ebayClientSecret &&
+      !/[\r\n\s]/.test(ebayClientSecret) &&
+      ebayRefreshToken &&
+      !/[\r\n\s]/.test(ebayRefreshToken) &&
+      (!ebayDevId || !/[\r\n\s]/.test(ebayDevId))
+    ) {
+      ebayApi = {
+        clientId: ebayClientId,
+        clientSecret: ebayClientSecret,
+        refreshToken: ebayRefreshToken,
+        ...(ebayDevId ? { devId: ebayDevId } : {}),
+        environment: ebayEnvironment,
+        siteId: Number.isInteger(ebaySiteId) ? ebaySiteId : 0,
+      };
+    }
+  }
 
   const gmailUser = get('GMAIL_USER');
   const gmailPassword = get('GMAIL_APP_PASSWORD').replace(/\s+/g, '');
@@ -288,6 +339,7 @@ export function loadConfig(env: Env = process.env): Config {
     photoJpegQuality: number('PHOTO_JPEG_QUALITY', DEFAULT_PHOTO_JPEG_QUALITY, 1, 100),
     pruneClosedPhotosDays: number('PRUNE_CLOSED_PHOTOS_DAYS', DEFAULT_PRUNE_CLOSED_PHOTOS_DAYS, 0, 3650),
     gmail,
+    ebayApi,
     alerts,
     geminiDecisions: {
       enabled: decisionsEnabled && Boolean(resolvedDecisionsKey),

@@ -4,8 +4,9 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { BROWSER_AGENT } from './browser.ts';
 import { defaultOpencodeBin, loadConfig, parseModelList, PROJECT_ROOT } from './config.ts';
-import type { Config, Env, GmailConfig, WebConfig } from './config.ts';
+import type { Config, EbayApiConfig, Env, GmailConfig, WebConfig } from './config.ts';
 import { DRAFT_AGENT } from './draft.ts';
+import { EbayApiClient } from './ebay-api.ts';
 import { DEFAULT_GEMINI_DECISIONS_MODEL, resolveGeminiDecisionsApiKey } from './gemini-decisions.ts';
 import { verifyGmailImap } from './gmail-imap.ts';
 import { sanitizedEnv } from './opencode.ts';
@@ -29,6 +30,7 @@ export interface PreflightDeps {
   homeDir?: string;
   run?: (bin: string, args: string[], cwd: string) => Promise<CommandResult>;
   gmail?: (config: GmailConfig) => Promise<unknown>;
+  ebay?: (config: EbayApiConfig) => Promise<unknown>;
 }
 
 const COMMAND_TIMEOUT_MS = 20_000;
@@ -58,13 +60,21 @@ export async function runPreflight(deps: PreflightDeps = {}): Promise<CheckResul
   results.push(...(await localChecks(deps)));
   if (config) {
     results.push(webCheck(config.web));
+    if (config.ebayApi) results.push(await ebayApiCheck(config.ebayApi, deps));
     if (config.gmail) results.push(await gmailCheck(config.gmail, deps));
   }
+  const rawEnv = deps.env ?? process.env;
   const secrets = [
     config?.gmail?.appPassword,
     config?.web.password,
     config?.alerts.webhook?.token,
     config?.geminiDecisions.apiKey,
+    config?.ebayApi?.clientSecret,
+    config?.ebayApi?.refreshToken,
+    config?.ebayApi?.devId,
+    rawEnv['EBAY_CLIENT_SECRET']?.trim(),
+    rawEnv['EBAY_REFRESH_TOKEN']?.trim(),
+    rawEnv['EBAY_DEV_ID']?.trim(),
   ].filter((value): value is string => Boolean(value));
   return results.map((result) => ({ ...result, detail: redact(result.detail, secrets) }));
 }
@@ -232,6 +242,20 @@ function webCheck(web: WebConfig): CheckResult {
     status: 'pass',
     detail: `${web.host}:${web.port}${tlsLabel} (${web.password ? 'password protected' : 'loopback only'})`,
   };
+}
+
+async function ebayApiCheck(ebay: EbayApiConfig, deps: PreflightDeps): Promise<CheckResult> {
+  const verify = deps.ebay ?? ((cfg: EbayApiConfig) => new EbayApiClient(cfg).verifyCredentials());
+  try {
+    await verify(ebay);
+    return { name: 'eBay API', status: 'pass', detail: `${ebay.environment} (site ${ebay.siteId})` };
+  } catch (error) {
+    return {
+      name: 'eBay API',
+      status: 'fail',
+      detail: `${messageOf(error)}. Check EBAY_CLIENT_ID, EBAY_CLIENT_SECRET, and EBAY_REFRESH_TOKEN.`,
+    };
+  }
 }
 
 async function gmailCheck(gmail: GmailConfig, deps: PreflightDeps): Promise<CheckResult> {

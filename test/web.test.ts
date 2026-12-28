@@ -2125,13 +2125,14 @@ test('exposes consolidated active alerts in /api/state, SSE listings events, and
   assert.ok(Array.isArray(payload.alerts));
 
   const stateRes = (await (await fetch(`${h.baseUrl}/api/state`)).json()) as {
-    alerts: { id: string; kind: string; platform?: string; title: string; detail?: string }[];
+    alerts: { id: string; kind: string; platform?: string; scopes?: string[]; title: string; detail?: string }[];
   };
   assert.equal(stateRes.alerts.length, 2);
   const ebayAlert = stateRes.alerts.find((a) => a.id === 'platform:ebay');
   assert.ok(ebayAlert);
   assert.equal(ebayAlert.kind, 'platform');
   assert.equal(ebayAlert.platform, 'ebay');
+  assert.deepEqual(ebayAlert.scopes, ['sale check', 'active listings', 'status sync']);
   assert.equal(ebayAlert.title, 'eBay needs attention (sale check, active listings, status sync)');
   assert.equal(ebayAlert.detail, 'eBay verification page (Sign in or Register | eBay)');
   const gmailAlert = stateRes.alerts.find((a) => a.id === 'gmail:fatal');
@@ -2146,4 +2147,5 @@ test('exposes consolidated active alerts in /api/state, SSE listings events, and
   const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
   assert.match(js, /function applyAlerts/);
   assert.match(js, /applyAlerts\(snapshot\.alerts/);
+  assert.match(js, /Refresh Status/);
 });

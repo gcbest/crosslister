@@ -112,6 +112,7 @@ export interface WebAlert {
   id: string;
   kind: 'platform' | 'gmail';
   platform?: Platform;
+  scopes?: string[];
   title: string;
   detail?: string;
   at: string;
@@ -531,6 +532,7 @@ export class WebServer {
         id: `platform:${platform}`,
         kind: 'platform',
         platform,
+        scopes: info.scopes,
         title: `${PLATFORM_NAMES[platform]} needs attention (${info.scopes.join(', ')})`,
         ...(info.detail ? { detail: info.detail } : {}),
         at: info.at,
