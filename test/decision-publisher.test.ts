@@ -1557,3 +1557,347 @@ test('publishEbayWithDecisions toggles Show HTML code and fills clean <br> HTML 
     'Pre-owned with play wear.<br><br>Tested and works.<br><br>No box included.',
   );
 });
+
+test('publishMercariWithDecisions polls for delayed thumbnails, handles late auto-category, dismisses brand dropdown, and navigates Select carrier / Save shipping', async () => {
+  let uploadPolls = 0;
+  let titleFilled = false;
+  let conditionClicked = false;
+  let brandDropdownOpen = false;
+  let noBrandChecked = false;
+  let shippingDialog: 'none' | 'weight' | 'carriers' = 'none';
+  let shippingSaved = false;
+  let saved = false;
+  const pressedKeys: string[] = [];
+
+  const runner: BrowseCommandRunner = async (_bin, args) => {
+    const cmd = args[0]!;
+    const payload = JSON.parse(args[2] ?? '{}') as Record<string, unknown>;
+    if (cmd === 'navigate') {
+      return { code: 0, stdout: JSON.stringify({ tab: 701, url: 'https://www.mercari.com/sell/', title: 'Mercari' }), stderr: '' };
+    }
+    if (cmd === 'eval') {
+      const expr = String(payload['expression'] ?? '');
+      if (expr.includes('/sell/draft/')) {
+        return { code: 0, stdout: JSON.stringify({ value: 'https://www.mercari.com/sell/draft/delayed123/' }), stderr: '' };
+      }
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          value: saved
+            ? { url: 'https://www.mercari.com/sell/draft/delayed123/', title: 'Draft', bodySnippet: 'Draft saved' }
+            : { url: 'https://www.mercari.com/sell/', title: 'Sell on Mercari', bodySnippet: 'List an item' },
+        }),
+        stderr: '',
+      };
+    }
+    if (cmd === 'upload') {
+      return { code: 0, stdout: JSON.stringify({ uploaded: 1 }), stderr: '' };
+    }
+    if (cmd === 'snapshot') {
+      if (shippingDialog === 'weight') {
+        return {
+          code: 0,
+          stdout: [
+            '- dialog "Shipping"',
+            '  - p "Package weight"',
+            '  - textbox "1" [ref=e80]',
+            '  - textbox "4" [ref=e81]',
+            '  - button "Select carrier" [ref=e82]',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      if (shippingDialog === 'carriers') {
+        return {
+          code: 0,
+          stdout: [
+            '- dialog "Shipping"',
+            '  - radio "USPS Ground Advantage — $5.99" [ref=e90 unchecked]',
+            '  - radio "UPS Ground — $8.99" [ref=e91 unchecked]',
+            '  - button "Save shipping" [ref=e92]',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      if (!titleFilled) uploadPolls += 1;
+      const lines = [
+        '- heading "List an item" [level=1]',
+        ...(uploadPolls >= 3 ? ['  - button "Cover photo thumbnail" [ref=e24]'] : []),
+        '  - textbox "Title" [ref=e2]',
+        '  - textbox "Description" [ref=e3]',
+        // Category auto-fills asynchronously only AFTER condition is clicked.
+        conditionClicked
+          ? '  - button "Toys & Collectibles > Action Figures & Accessories > Action Figures" [ref=e40]'
+          : '  - button "Select category" [ref=e4]',
+        '  - textbox "Select brand" [ref=e5]',
+        ...(brandDropdownOpen ? ['  - option "Lord Jeff" [ref=e51]'] : []),
+        `  - checkbox "No brand / Not sure" [ref=e33 ${noBrandChecked ? 'checked' : 'unchecked'}]`,
+        '  - radiogroup "Condition"',
+        `    - radio "Good" [ref=e8 ${conditionClicked ? 'checked' : 'unchecked'}]`,
+        shippingSaved
+          ? '  - textbox "SelectShipping" [ref=e14 readonly value="USPS Ground Advantage"]'
+          : '  - textbox "SelectShipping" [ref=e14 readonly value="Add title and category"]',
+        '  - textbox "(min $1/max $2000)" [ref=e22]',
+        '  - button "OFF" [ref=e29]',
+        '  - button "Save draft" [ref=e18]',
+      ];
+      return { code: 0, stdout: lines.join('\n'), stderr: '' };
+    }
+    if (cmd === 'fill') {
+      const fields = Array.isArray(payload['fields'])
+        ? (payload['fields'] as { ref: string; value: string }[])
+        : [{ ref: String(payload['ref'] ?? ''), value: String(payload['value'] ?? '') }];
+      for (const f of fields) {
+        if (f.ref === 'e2') titleFilled = true;
+        if (f.ref === 'e5') brandDropdownOpen = f.value.length > 0;
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    }
+    if (cmd === 'press') {
+      const key = String(payload['key'] ?? '');
+      pressedKeys.push(key);
+      if (key === 'Escape' || key === 'Tab') brandDropdownOpen = false;
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    }
+    if (cmd === 'click') {
+      const ref = String(payload['ref'] ?? '');
+      if (ref === 'e8') conditionClicked = true;
+      if (ref === 'e33') {
+        if (brandDropdownOpen) {
+          return { code: 1, stdout: '', stderr: 'Can\'t reach checkbox "No brand / Not sure": <li role="option">Lord Jeff</li>' };
+        }
+        noBrandChecked = true;
+      }
+      if (ref === 'e14') shippingDialog = 'weight';
+      if (ref === 'e82') shippingDialog = 'carriers';
+      if (ref === 'e92') {
+        shippingDialog = 'none';
+        shippingSaved = true;
+      }
+      if (ref === 'e18') saved = true;
+      return { code: 0, stdout: JSON.stringify({ clicked: ref }), stderr: '' };
+    }
+    return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+  };
+
+  const decisions = fakeDecisions({
+    batchDecide: async (_input, choices, nouls = []) => {
+      const outChoices: BatchDecisionResult['choices'] = {};
+      for (const spec of choices) {
+        if (spec.id === 'brand_option' || spec.id === 'suggested_brand') {
+          outChoices[spec.id] = { selected: null, selectedIndex: null, confidence: 0.9, probability: 0.9 };
+        } else {
+          outChoices[spec.id] = {
+            selected: spec.options[0] ?? null,
+            selectedIndex: spec.options[0] ? 0 : null,
+            confidence: 0.9,
+            probability: 0.9,
+          };
+        }
+      }
+      const outNouls: BatchDecisionResult['nouls'] = {};
+      for (const spec of nouls) {
+        outNouls[spec.id] = { yes: true, confidence: 0.9, probability: 0.9 };
+      }
+      return { choices: outChoices, nouls: outNouls };
+    },
+  });
+
+  const listing = freshListing({
+    draft: {
+      title: 'Vintage Action Figure Lot',
+      description: '',
+      price: 22,
+      condition: 'Good',
+      brand: 'UnknownMaker',
+      categoryHint: 'Toys > Action Figures',
+      shippingTier: 'small',
+      weight: { lbs: 0, oz: 12 },
+    },
+  });
+
+  const outcome = await publishMercariWithDecisions(listing, 'draft', ['/tmp/01.jpg'], {
+    decisions,
+    bin: '/fake/browse',
+    run: runner,
+    includeCoverPhoto: false,
+    settleDelayMs: 0,
+  });
+
+  assert.equal(outcome.outcome, 'done');
+  assert.equal(outcome.result.status, 'draft');
+  assert.ok(uploadPolls >= 3, 'polled until delayed thumbnail appeared');
+  assert.ok(noBrandChecked, 'dismissed brand dropdown before clicking No brand / Not sure');
+  assert.ok(pressedKeys.includes('Escape'), 'pressed Escape to dismiss brand dropdown');
+  assert.ok(shippingSaved, 'completed Mercari shipping modal with Select carrier + Save shipping');
+});
+
+test('publishEbayWithDecisions finds spinbutton dimensions across focused snapshots and handles large Type dropdown with scaled confidence', async () => {
+  let typeSelected = false;
+  let brandSelected = false;
+  let menuOpen: 'none' | 'type' | 'brand' = 'none';
+  let shippingModalOpen = false;
+  let saved = false;
+  const filledDims: Record<string, string> = {};
+
+  const runner: BrowseCommandRunner = async (_bin, args) => {
+    const cmd = args[0]!;
+    const payload = JSON.parse(args[2] ?? '{}') as Record<string, unknown>;
+    if (cmd === 'navigate') {
+      return { code: 0, stdout: JSON.stringify({ tab: 702, url: 'https://www.ebay.com/lstng?draftId=777&mode=AddItem', title: 'eBay' }), stderr: '' };
+    }
+    if (cmd === 'eval') {
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          value: saved
+            ? { url: 'https://www.ebay.com/sh/lst/drafts', title: 'Drafts', bodySnippet: 'Draft saved' }
+            : { url: 'https://www.ebay.com/lstng?draftId=777&mode=AddItem', title: 'Complete your listing', bodySnippet: 'Editor' },
+        }),
+        stderr: '',
+      };
+    }
+    if (cmd === 'snapshot') {
+      const find = typeof payload['find'] === 'string' ? payload['find'].toLowerCase() : '';
+      if (shippingModalOpen) {
+        return {
+          code: 0,
+          stdout: [
+            '- dialog "Shipping services"',
+            '  - radio "USPS Ground Advantage — $5.85" [ref=e91 unchecked]',
+            '  - button "Save" [ref=e95]',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      if (menuOpen === 'type') {
+        return {
+          code: 0,
+          stdout: [
+            '- option "Action Figure" [ref=e51]',
+            '- option "Action Figure Collection" [ref=e52]',
+            '- option "Figurine" [ref=e53]',
+            '- option "Playset" [ref=e54]',
+            '- option "Doll" [ref=e55]',
+            '- option "Plush" [ref=e56]',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      if (menuOpen === 'brand') {
+        return {
+          code: 0,
+          stdout: [
+            '- option "Hasbro" [ref=e61]',
+            '- option "Mattel" [ref=e62]',
+            '- option "Does not apply" [ref=e63]',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      if (find === 'length') {
+        return { code: 0, stdout: '- spinbutton "Package length (in.)" [ref=e71]', stderr: '' };
+      }
+      if (find === 'width') {
+        return { code: 0, stdout: '- spinbutton "Package width (in.)" [ref=e72]', stderr: '' };
+      }
+      if (find === 'height') {
+        return { code: 0, stdout: '- spinbutton "Package height (in.)" [ref=e73]', stderr: '' };
+      }
+      return {
+        code: 0,
+        stdout: [
+          '- textbox "Item title" [ref=e10]',
+          '- group "Required"',
+          '  - button "Type" [ref=e11]',
+          `  - button "${typeSelected ? 'Action Figure' : 'Select'}" [ref=e12 expanded=false]`,
+          '  - button "Brand" [ref=e13]',
+          `  - button "${brandSelected ? 'Does not apply' : 'Select'}" [ref=e14 expanded=false]`,
+          '- button "Format: Buy It Now" [ref=e20]',
+          '- textbox "Item price" [ref=e21]',
+          '- heading "Shipping" [level=2]',
+          '  - spinbutton "Weight in pounds" [ref=e70]',
+          '  - spinbutton "Weight in ounces" [ref=e70b]',
+          '  - button "Primary shipping service" [ref=e80]',
+          '- button "Save for later" [ref=e99]',
+        ].join('\n'),
+        stderr: '',
+      };
+    }
+    if (cmd === 'click') {
+      const ref = String(payload['ref'] ?? '');
+      if (ref === 'e12') menuOpen = 'type';
+      if (ref === 'e51') {
+        typeSelected = true;
+        menuOpen = 'none';
+      }
+      if (ref === 'e14') menuOpen = 'brand';
+      if (ref === 'e63') {
+        brandSelected = true;
+        menuOpen = 'none';
+      }
+      if (ref === 'e80') shippingModalOpen = true;
+      if (ref === 'e95') shippingModalOpen = false;
+      if (ref === 'e99') saved = true;
+      return { code: 0, stdout: JSON.stringify({ clicked: ref }), stderr: '' };
+    }
+    if (cmd === 'fill') {
+      const fields = Array.isArray(payload['fields'])
+        ? (payload['fields'] as { ref: string; value: string }[])
+        : [{ ref: String(payload['ref'] ?? ''), value: String(payload['value'] ?? '') }];
+      for (const f of fields) {
+        if (f.ref === 'e71' || f.ref === 'e72' || f.ref === 'e73') filledDims[f.ref] = f.value;
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    }
+    return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+  };
+
+  const decisions = fakeDecisions({
+    batchDecide: async (_input, choices) => {
+      const outChoices: BatchDecisionResult['choices'] = {};
+      for (const spec of choices) {
+        if (spec.options.length >= 6) {
+          // Simulate split probability mass (0.52) across 6+ overlapping Type options.
+          outChoices[spec.id] = {
+            selected: spec.options[0] ?? null,
+            selectedIndex: 0,
+            confidence: 0.52,
+            probability: 0.52,
+          };
+        } else {
+          // Simulate low confidence on Brand -> should pick neutral "Does not apply".
+          outChoices[spec.id] = { selected: null, selectedIndex: null, confidence: 0.8, probability: 0.8 };
+        }
+      }
+      return { choices: outChoices, nouls: {} };
+    },
+  });
+
+  const listing = freshListing({
+    draft: {
+      title: 'Collectible Action Figure',
+      description: '',
+      price: 25,
+      condition: 'Good',
+      categoryHint: 'Toys > Action Figures',
+      shippingTier: 'small',
+      weight: { lbs: 0, oz: 10 },
+      dimensions: { length: 8, width: 6, height: 4 },
+    },
+  });
+
+  const outcome = await publishEbayWithDecisions(listing, 'draft', ['/tmp/01.jpg'], {
+    decisions,
+    bin: '/fake/browse',
+    run: runner,
+    includeCoverPhoto: false,
+    settleDelayMs: 0,
+  });
+
+  assert.equal(outcome.outcome, 'done');
+  assert.equal(outcome.result.status, 'draft');
+  assert.ok(typeSelected, 'selected Type with 0.52 confidence across 6+ options');
+  assert.ok(brandSelected, 'fell back to neutral Does not apply option');
+  assert.deepEqual(filledDims, { e71: '8', e72: '6', e73: '4' });
+});

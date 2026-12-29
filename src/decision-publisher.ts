@@ -249,7 +249,7 @@ export async function publishMercariWithDecisions(
       snap = parseSnapshot(await browse.snapshot(tab));
     }
 
-    // 1. Upload all photos in one shot.
+    // 1. Upload all photos in one shot and poll for thumbnails (multi-photo uploads can take >2.4s).
     if (stagedPhotos.length > 0) {
       try {
         await browse.upload(tab, { selector: 'input[type=file]', files: stagedPhotos, timeout: 30_000 });
@@ -259,7 +259,24 @@ export async function publishMercariWithDecisions(
       }
       await sleep(settleMs * 2);
       snap = parseSnapshot(await browse.snapshot(tab));
-      const hasThumb = Boolean(findNode(snap, 'button', /thumbnail/i, { requireRef: false }));
+      let hasThumb = hasMercariPhotoThumbnail(snap);
+      if (!hasThumb) {
+        const pollWaitMs = settleMs > 0 ? Math.max(settleMs, 1500) : 0;
+        for (let poll = 0; poll < 5 && !hasThumb; poll += 1) {
+          await sleep(pollWaitMs);
+          snap = parseSnapshot(await browse.snapshot(tab));
+          hasThumb = hasMercariPhotoThumbnail(snap);
+        }
+      }
+      if (!hasThumb) {
+        const domHasThumb = await browse
+          .eval<boolean>(
+            tab,
+            `(() => Boolean(document.querySelector('[data-testid*="Thumbnail"] img, [data-testid*="Photo"] img, img[src*="mercari.com"], img[src*="mercdn.net"]')))()`,
+          )
+          .catch(() => false);
+        hasThumb = Boolean(domHasThumb);
+      }
       if (!hasThumb) {
         return { outcome: 'fallback', reason: 'Mercari photo thumbnails did not appear after upload' };
       }
@@ -348,20 +365,75 @@ export async function publishMercariWithDecisions(
 
     // 5. Handle Category before Brand when missing or rejected by Gemini Decision 2.
     let categoryChanged = false;
-    if (!categoryButton || (batch.nouls['category_ok'] && !batch.nouls['category_ok'].yes)) {
-      const catTrigger = categoryButton ?? findNode(snap, ['button', 'combobox'], /category/i);
+    let needsCategoryPick = !categoryButton || Boolean(batch.nouls['category_ok'] && !batch.nouls['category_ok'].yes);
+    let activeCategoryButton = categoryButton;
+
+    // Mercari often auto-selects a category asynchronously while step 3-4 ran; re-check before clicking a stale ref.
+    if (!activeCategoryButton) {
+      snap = parseSnapshot(await browse.snapshot(tab));
+      const lateCategoryButton = findNode(snap, 'button', />/);
+      if (lateCategoryButton) {
+        activeCategoryButton = lateCategoryButton;
+        const lateCheck = await options.decisions.batchDecide(itemInput, [], [
+          {
+            id: 'category_ok',
+            instructions: `Mercari auto-selected the category "${lateCategoryButton.name}". Does this reasonably match the item and categoryHint "${draft.categoryHint}"?`,
+          },
+        ]);
+        needsCategoryPick = Boolean(lateCheck.nouls['category_ok'] && !lateCheck.nouls['category_ok'].yes);
+      }
+    }
+
+    if (needsCategoryPick) {
+      let catTrigger = activeCategoryButton ?? findNode(snap, ['button', 'combobox'], /category/i);
       if (!catTrigger?.ref) {
         return { outcome: 'fallback', reason: 'Mercari category selector not found' };
       }
-      await browse.click(tab, { ref: catTrigger.ref });
-      await sleep(settleMs);
-      const pickedCategory = await walkMercariCategoryPicker(browse, tab, options.decisions, itemInput, draft, minConfidence, settleMs);
-      if (!pickedCategory) {
-        return { outcome: 'fallback', reason: 'Could not confidently select Mercari category' };
+      try {
+        await browse.click(tab, { ref: catTrigger.ref });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (!/stale/i.test(msg)) throw error;
+        snap = parseSnapshot(await browse.snapshot(tab));
+        const refreshedAuto = findNode(snap, 'button', />/);
+        if (refreshedAuto && !activeCategoryButton) {
+          const lateCheck = await options.decisions.batchDecide(itemInput, [], [
+            {
+              id: 'category_ok',
+              instructions: `Mercari auto-selected the category "${refreshedAuto.name}". Does this reasonably match the item and categoryHint "${draft.categoryHint}"?`,
+            },
+          ]);
+          if (!lateCheck.nouls['category_ok'] || lateCheck.nouls['category_ok'].yes) {
+            needsCategoryPick = false;
+          }
+        }
+        if (needsCategoryPick) {
+          catTrigger = refreshedAuto ?? findNode(snap, ['button', 'combobox'], /category/i);
+          if (!catTrigger?.ref) {
+            return { outcome: 'fallback', reason: 'Mercari category selector not found' };
+          }
+          await browse.click(tab, { ref: catTrigger.ref });
+        }
       }
-      categoryChanged = true;
-      await sleep(Math.min(settleMs, 800));
-      snap = parseSnapshot(await browse.snapshot(tab));
+      if (needsCategoryPick) {
+        await sleep(settleMs);
+        const pickedCategory = await walkMercariCategoryPicker(
+          browse,
+          tab,
+          options.decisions,
+          itemInput,
+          draft,
+          minConfidence,
+          settleMs,
+          options.log,
+        );
+        if (!pickedCategory) {
+          return { outcome: 'fallback', reason: 'Could not confidently select Mercari category' };
+        }
+        categoryChanged = true;
+        await sleep(Math.min(settleMs, 800));
+        snap = parseSnapshot(await browse.snapshot(tab));
+      }
     }
 
     // 6. Handle Brand (re-evaluated against refreshed suggestions if category changed).
@@ -631,7 +703,13 @@ async function searchMercariBrandAutocomplete(
       return;
     }
   }
-  const noBrand = findNode(brandSnap, 'checkbox', /no brand/i);
+  // Dismiss the brand autocomplete dropdown before clicking "No brand / Not sure" so options don't intercept clicks.
+  await browse.press(tab, { key: 'Escape' }).catch(() => undefined);
+  await browse.fill(tab, { ref: brandInput.ref, value: '' }).catch(() => undefined);
+  await browse.press(tab, { ref: brandInput.ref, key: 'Tab' }).catch(() => undefined);
+  await sleep(Math.min(settleMs, 400));
+  const dismissedSnap = parseSnapshot(await browse.snapshot(tab));
+  const noBrand = findNode(dismissedSnap, 'checkbox', /no brand/i);
   if (noBrand?.ref && !noBrand.checked) await browse.click(tab, { ref: noBrand.ref });
 }
 
@@ -656,6 +734,21 @@ const CATEGORY_SEARCH_STOP_WORDS = new Set([
   'for',
 ]);
 
+function hasMercariPhotoThumbnail(snap: readonly SnapshotNode[]): boolean {
+  return Boolean(
+    findNode(snap, 'button', /thumbnail|remove.*photo|delete.*photo|edit.*photo/i, { requireRef: false }) ??
+      findNode(snap, 'img', /photo|thumbnail|preview|uploaded/i, { requireRef: false }),
+  );
+}
+
+/**
+ * When selecting from many sibling options (e.g. 10+ categories or eBay "Type" values), probability mass
+ * splits across close synonyms. Allow a slightly lower top-1 floor when the model did not pick `noneOption`.
+ */
+function effectiveMinConfidence(minConfidence: number, optionCount: number): number {
+  return optionCount >= 6 ? Math.min(minConfidence, 0.45) : minConfidence;
+}
+
 function mercariCategorySearchTerms(draft: Draft): string[] {
   const parts = draft.categoryHint
     .split(/[>\/|]/)
@@ -670,6 +763,13 @@ function mercariCategorySearchTerms(draft: Draft): string[] {
       if (word.length >= 4 && !CATEGORY_SEARCH_STOP_WORDS.has(word.toLowerCase())) {
         candidates.push(word);
       }
+    }
+  }
+  // Fall back to significant words from the title when categoryHint yields few terms.
+  const titleWords = draft.title.match(/[\p{L}\p{N}]+/gu) ?? [];
+  for (const word of titleWords) {
+    if (word.length >= 4 && !CATEGORY_SEARCH_STOP_WORDS.has(word.toLowerCase())) {
+      candidates.push(word);
     }
   }
   const seen = new Set<string>();
@@ -692,6 +792,7 @@ async function walkMercariCategoryPicker(
   draft: Draft,
   minConfidence: number,
   settleMs: number,
+  log?: Logger,
 ): Promise<boolean> {
   let snap = parseSnapshot(await browse.snapshot(tab));
   let dialogNodes = findSectionNodes(snap, 'dialog', /.*/);
@@ -722,7 +823,8 @@ async function walkMercariCategoryPicker(
         },
       ]);
       const pick = res.choices['category_search'];
-      if (pick && pick.selectedIndex !== null && pick.confidence >= minConfidence) {
+      const threshold = effectiveMinConfidence(minConfidence, results.length);
+      if (pick && pick.selectedIndex !== null && pick.confidence >= threshold) {
         await browse.click(tab, { ref: results[pick.selectedIndex]!.ref! });
         await sleep(Math.min(settleMs, 800));
         const after = parseSnapshot(await browse.snapshot(tab));
@@ -785,7 +887,8 @@ async function walkMercariCategoryPicker(
       },
     ]);
     const pick = res.choices['category_step'];
-    if (!pick || pick.selectedIndex === null || pick.confidence < minConfidence) {
+    const threshold = effectiveMinConfidence(minConfidence, options.length);
+    if (!pick || pick.selectedIndex === null || pick.confidence < threshold) {
       if (backBtn?.ref && !backtracked && lastBranch) {
         visitedDeadEnds.add(lastBranch);
         lastBranch = null;
@@ -794,6 +897,19 @@ async function walkMercariCategoryPicker(
         await sleep(Math.min(settleMs, 800));
         continue;
       }
+      // If we are already inside a parent category and an "Other" subcategory exists, pick it rather than failing.
+      const otherOption = backBtn?.ref ? options.find((n) => /^other\b/i.test(n.name.trim())) : undefined;
+      if (otherOption?.ref) {
+        log?.(`mercari category: low confidence at depth ${depth}; selecting "${otherOption.name}"`);
+        await browse.click(tab, { ref: otherOption.ref });
+        await sleep(Math.min(settleMs, 800));
+        const after = parseSnapshot(await browse.snapshot(tab));
+        if (!findNode(after, 'dialog', /.*/, { requireRef: false })) return true;
+        continue;
+      }
+      log?.(
+        `mercari category: rejected at depth ${depth} (selected=${pick?.selectedIndex ?? 'none'}, conf=${pick?.confidence.toFixed(2) ?? '0'}, options=${options.length})`,
+      );
       return false;
     }
     const chosen = options[pick.selectedIndex]!;
@@ -847,9 +963,27 @@ async function configureMercariShipping(
   let weightFilled = false;
   let dimsFilled = false;
 
-  // Walk up to 3 shipping modal steps (e.g. weight -> dimensions -> carriers).
-  for (let step = 0; step < 3; step += 1) {
-    const weightBoxes = findAllNodes(scope, 'textbox').filter((n) => /^(0|lb|lbs|oz|weight|pound|ounce)/i.test(n.name));
+  // Walk up to 4 shipping modal steps (e.g. payer/method -> weight -> dimensions -> carriers).
+  for (let step = 0; step < 4; step += 1) {
+    // Select buyer-paid Mercari prepaid label if the modal asks who pays or how to ship.
+    const buyerPaysRadio = findNode(scope, ['radio', 'button'], /buyer\s+pays/i);
+    if (buyerPaysRadio?.ref && buyerPaysRadio.role === 'radio' && !buyerPaysRadio.checked) {
+      await browse.click(tab, { ref: buyerPaysRadio.ref });
+      await sleep(Math.min(settleMs, 500));
+      snap = parseSnapshot(await browse.snapshot(tab));
+      dialogNodes = findSectionNodes(snap, 'dialog', /.*/);
+      scope = dialogNodes.length > 0 ? dialogNodes : snap;
+    }
+    const prepaidRadio = findNode(scope, 'radio', /^(?:mercariShipping|mercari\s+prepaid)/i);
+    if (prepaidRadio?.ref && !prepaidRadio.checked) {
+      await browse.click(tab, { ref: prepaidRadio.ref });
+      await sleep(Math.min(settleMs, 500));
+      snap = parseSnapshot(await browse.snapshot(tab));
+      dialogNodes = findSectionNodes(snap, 'dialog', /.*/);
+      scope = dialogNodes.length > 0 ? dialogNodes : snap;
+    }
+
+    const weightBoxes = findMercariWeightBoxes(scope);
     const hasWeightPair = weightBoxes.length >= 2 && !weightFilled;
     if (hasWeightPair) {
       const w = draft.weight ? weightForCarrierInputs(draft.weight) : defaultWeightForTier(draft.shippingTier);
@@ -936,7 +1070,11 @@ async function configureMercariShipping(
     const carriersNow = collectMercariCarrierRadios(scope);
     if (carriersNow.length > 0) break;
 
-    const nextBtn = findNode(scope, 'button', /^(?:next|continue|calculate)$/i);
+    const nextBtn = findNode(
+      scope,
+      'button',
+      /^(?:next|continue|calculate|select carrier|choose carrier|view (?:shipping )?options|choose shipping|next step)$/i,
+    );
     if (!nextBtn?.ref) break;
     await browse.click(tab, { ref: nextBtn.ref });
     await sleep(settleMs);
@@ -946,8 +1084,14 @@ async function configureMercariShipping(
   }
 
   const carrierRadios = collectMercariCarrierRadios(scope);
-  if (draft.weight && !weightFilled && carrierRadios.length === 0) return false;
-  if (draft.dimensions && !dimsFilled && carrierRadios.length === 0) return false;
+  if (draft.weight && !weightFilled && carrierRadios.length === 0) {
+    log?.('mercari shipping: weight inputs and carrier options were not found in modal');
+    return false;
+  }
+  if (draft.dimensions && !dimsFilled && carrierRadios.length === 0) {
+    log?.('mercari shipping: dimension inputs and carrier options were not found in modal');
+    return false;
+  }
 
   if (carrierRadios.length > 0) {
     const cheapest = pickCheapestShippingOption(
@@ -980,17 +1124,38 @@ async function configureMercariShipping(
     }
   }
 
-  let saveBtn = findNode(scope, 'button', /^save$/i);
+  let saveBtn = findNode(scope, 'button', /^(?:save|save shipping|confirm|done|apply)$/i);
   if (!saveBtn?.ref) {
     snap = parseSnapshot(await browse.snapshot(tab));
     dialogNodes = findSectionNodes(snap, 'dialog', /.*/);
     scope = dialogNodes.length > 0 ? dialogNodes : snap;
-    saveBtn = findNode(scope, 'button', /^save$/i);
+    saveBtn = findNode(scope, 'button', /^(?:save|save shipping|confirm|done|apply)$/i);
   }
-  if (!saveBtn?.ref) return false;
+  if (!saveBtn?.ref) {
+    const buttons = findAllNodes(scope, 'button')
+      .map((b) => b.name)
+      .filter(Boolean)
+      .slice(0, 6);
+    log?.(
+      `mercari shipping: save button not found (weightFilled=${weightFilled}, dimsFilled=${dimsFilled}, carriers=${carrierRadios.length}, buttons=${JSON.stringify(buttons)})`,
+    );
+    return false;
+  }
   await browse.click(tab, { ref: saveBtn.ref });
   await sleep(settleMs);
   return true;
+}
+
+function findMercariWeightBoxes(scope: readonly SnapshotNode[]): SnapshotNode[] {
+  const inputs = findAllNodes(scope, ['textbox', 'spinbutton']).filter((n) => Boolean(n.ref) && !n.disabled);
+  const direct = inputs.filter((n) => /\b(lb|lbs|oz|weight|pound|ounce)\b|^0$/i.test(n.name));
+  if (direct.length >= 2) return direct;
+  const scopeText = scope.map((n) => n.name).join(' ');
+  if (/\b(weight|lb|lbs|pound|oz|ounce)\b/i.test(scopeText)) {
+    const numeric = inputs.filter((n) => !n.name || /^\d+(?:\.\d+)?$/.test(n.name.trim()));
+    if (numeric.length >= 2) return numeric;
+  }
+  return direct;
 }
 
 function scopeTextAround(scope: readonly SnapshotNode[], target: SnapshotNode): string {
@@ -1040,17 +1205,17 @@ function findPackageDimensionBoxes(
   scope: readonly SnapshotNode[],
   excludeRefs: ReadonlySet<string | undefined> = new Set(),
 ): DimensionBoxes | null {
-  const textboxes = findAllNodes(scope, 'textbox').filter(
-    (n) => Boolean(n.ref) && !excludeRefs.has(n.ref) && !ITEM_SPECIFIC_DIM_EXCLUDE.test(n.name),
+  const inputs = findAllNodes(scope, ['textbox', 'spinbutton']).filter(
+    (n) => Boolean(n.ref) && !n.disabled && !excludeRefs.has(n.ref) && !ITEM_SPECIFIC_DIM_EXCLUDE.test(n.name),
   );
-  const length = textboxes.find((n) => /\blength\b|^l$/i.test(n.name));
-  const width = textboxes.find((n) => /\bwidth\b|^w$/i.test(n.name));
-  const height = textboxes.find((n) => /\bheight\b|^h$/i.test(n.name));
+  const length = inputs.find((n) => /\blength\b|^l$/i.test(n.name));
+  const width = inputs.find((n) => /\bwidth\b|^w$/i.test(n.name));
+  const height = inputs.find((n) => /\bheight\b|^h$/i.test(n.name));
   if (length && width && height) return { length, width, height };
 
   const scopeText = scope.map((n) => n.name).join(' ');
   if (/\b(dimension|length|width|height|inches)\b/i.test(scopeText)) {
-    const numeric = textboxes.filter((n) => !n.name || /^(0|\d+|in|inches)$/i.test(n.name.trim()));
+    const numeric = inputs.filter((n) => !n.name || /^(0|\d+(?:\.\d+)?|in\.?|inches)$/i.test(n.name.trim()));
     if (numeric.length === 3) {
       return { length: numeric[0]!, width: numeric[1]!, height: numeric[2]! };
     }
@@ -1262,6 +1427,7 @@ export async function publishEbayWithDecisions(
       draft,
       minConfidence,
       settleMs,
+      options.log,
     );
     if (!specificsOk.ok) {
       return { outcome: 'fallback', reason: specificsOk.reason, draftUrl };
@@ -1521,6 +1687,7 @@ async function fillEbayRequiredSpecifics(
   draft: Draft,
   minConfidence: number,
   settleMs: number,
+  log?: Logger,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   const attempted = new Set<string>();
   let currentSnap = initialSnap;
@@ -1585,12 +1752,30 @@ async function fillEbayRequiredSpecifics(
         },
       ]);
       const pick = choiceRes.choices['specific'];
-      if (pick && pick.selectedIndex !== null && pick.confidence >= minConfidence) {
+      const threshold = effectiveMinConfidence(minConfidence, menuOptions.length);
+      if (pick && pick.selectedIndex !== null && pick.confidence >= threshold) {
         await browse.click(tab, { ref: menuOptions[pick.selectedIndex]!.ref! });
         await sleep(Math.min(settleMs, 500));
         currentSnap = parseSnapshot(await browse.snapshot(tab));
         continue;
       }
+      // Fall back to an explicit neutral option (e.g. "Does not apply", "Other", "Not specified") if present.
+      const neutralOption =
+        menuOptions.find((n) => /^does not apply$/i.test(n.name.trim())) ??
+        (/^brand$/i.test(field.label) ? menuOptions.find((n) => /^unbranded$/i.test(n.name.trim())) : undefined) ??
+        menuOptions.find((n) => /^(?:other|not specified|n\/a)$/i.test(n.name.trim()));
+      if (neutralOption?.ref) {
+        log?.(
+          `ebay specifics: "${field.label}" low confidence (${pick?.confidence.toFixed(2) ?? '0'} across ${menuOptions.length} options); selecting neutral "${neutralOption.name}"`,
+        );
+        await browse.click(tab, { ref: neutralOption.ref });
+        await sleep(Math.min(settleMs, 500));
+        currentSnap = parseSnapshot(await browse.snapshot(tab));
+        continue;
+      }
+      log?.(
+        `ebay specifics: "${field.label}" unresolved (selected=${pick?.selectedIndex ?? 'none'}, conf=${pick?.confidence.toFixed(2) ?? '0'}, options=${menuOptions.length})`,
+      );
       await browse.press(tab, { key: 'Escape' }).catch(() => undefined);
       return { ok: false, reason: `Required eBay field "${field.label}" could not be answered confidently` };
     }
@@ -1695,10 +1880,21 @@ async function findEbayDimensionBoxes(
   const fromSnap = findPackageDimensionBoxes(initialScope);
   if (fromSnap) return fromSnap;
 
-  for (const query of ['length', 'dimensions']) {
-    const focused = parseSnapshot(await browse.snapshot(tab, { find: query, context: 6, maxItems: 80 }));
+  let length: SnapshotNode | undefined;
+  let width: SnapshotNode | undefined;
+  let height: SnapshotNode | undefined;
+
+  for (const query of ['Package dimensions', 'Enter length', 'length', 'dimensions', 'Width', 'Height']) {
+    const focused = parseSnapshot(await browse.snapshot(tab, { find: query, context: 15, maxItems: 120 }));
     const found = findPackageDimensionBoxes(focused);
     if (found) return found;
+    const inputs = findAllNodes(focused, ['textbox', 'spinbutton']).filter(
+      (n) => Boolean(n.ref) && !n.disabled && !ITEM_SPECIFIC_DIM_EXCLUDE.test(n.name),
+    );
+    length = length ?? inputs.find((n) => /\blength\b|^l$/i.test(n.name));
+    width = width ?? inputs.find((n) => /\bwidth\b|^w$/i.test(n.name));
+    height = height ?? inputs.find((n) => /\bheight\b|^h$/i.test(n.name));
+    if (length && width && height) return { length, width, height };
   }
   return null;
 }
@@ -1717,13 +1913,13 @@ async function configureEbayShipping(
   const hasExactShipping = hasExactWeight || hasExactDimensions;
 
   // Weight
-  let lbsBox = findNode(snap, 'textbox', /weight in pounds|\bpounds\b/i);
-  let ozBox = findNode(snap, 'textbox', /weight in ounces|\bounces\b/i);
+  let lbsBox = findNode(snap, ['textbox', 'spinbutton'], /weight in pounds|\bpounds\b|\blbs?\b/i);
+  let ozBox = findNode(snap, ['textbox', 'spinbutton'], /weight in ounces|\bounces\b|\boz\b/i);
   if (!lbsBox) {
-    for (const query of ['Enter weight in', 'Package weight']) {
-      const weightSnap = parseSnapshot(await browse.snapshot(tab, { find: query, context: 4, maxItems: 80 }));
-      lbsBox = findNode(weightSnap, 'textbox', /weight in pounds|\bpounds\b/i);
-      ozBox = ozBox ?? findNode(weightSnap, 'textbox', /weight in ounces|\bounces\b/i);
+    for (const query of ['Enter weight in', 'Package weight', 'pounds']) {
+      const weightSnap = parseSnapshot(await browse.snapshot(tab, { find: query, context: 8, maxItems: 100 }));
+      lbsBox = findNode(weightSnap, ['textbox', 'spinbutton'], /weight in pounds|\bpounds\b|\blbs?\b/i);
+      ozBox = ozBox ?? findNode(weightSnap, ['textbox', 'spinbutton'], /weight in ounces|\bounces\b|\boz\b/i);
       if (lbsBox) break;
     }
   }
@@ -1750,14 +1946,16 @@ async function configureEbayShipping(
   if (hasExactDimensions) {
     let dimBoxes = await findEbayDimensionBoxes(browse, tab, snap);
     if (!dimBoxes) {
-      const expandBtn = await findNodeOrSearch(
-        browse,
-        tab,
-        snap,
-        'button',
-        /package\s+(?:details|dimensions|size)|add\s+dimensions|enter\s+dimensions/i,
-        'dimensions',
-      );
+      const expandPattern =
+        /package\s+(?:details|dimensions|size|weight)|weight\s+and\s+dimensions|add\s+dimensions|enter\s+dimensions|edit\s+package|custom\s+(?:size|dimensions)|dimensions/i;
+      let expandBtn = findNode(snap, ['button', 'link', 'checkbox', 'switch'], expandPattern);
+      if (!expandBtn) {
+        for (const query of ['Package details', 'dimensions', 'Package weight']) {
+          const focused = parseSnapshot(await browse.snapshot(tab, { find: query, context: 8, maxItems: 100 }));
+          expandBtn = findNode(focused, ['button', 'link', 'checkbox', 'switch'], expandPattern);
+          if (expandBtn) break;
+        }
+      }
       if (expandBtn?.ref) {
         await browse.click(tab, { ref: expandBtn.ref });
         await sleep(settleMs);
@@ -1766,6 +1964,16 @@ async function configureEbayShipping(
       }
     }
     if (!dimBoxes) {
+      const shippingSection = findSectionNodes(snap, ['heading', 'group'], /^shipping$/i);
+      const controls = findAllNodes(shippingSection.length > 0 ? shippingSection : snap, [
+        'textbox',
+        'spinbutton',
+        'button',
+      ])
+        .map((n) => `${n.role}:${n.name}`)
+        .filter(Boolean)
+        .slice(0, 10);
+      log?.(`ebay shipping: dimension inputs not found (controls=${JSON.stringify(controls)})`);
       return { ok: false, reason: 'eBay package dimension inputs not found' };
     }
     const d = dimensionsForCarrierInputs(draft.dimensions!);
