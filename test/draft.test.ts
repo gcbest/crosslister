@@ -7,6 +7,7 @@ import {
   OpencodeDraftWriter,
   parseCondition,
   parseShipping,
+  revisePrompt,
   validateDraft,
   validateDraftWithSelection,
 } from '../src/draft.ts';
@@ -87,6 +88,9 @@ test('validation coerces close values', () => {
   assert.equal(validateDraft({ ...DRAFT, description: '', flaws: undefined }).description, '');
   assert.match(createPrompt(''), /"shippingTier": "small \| medium \| heavy"/);
   assert.match(createPrompt(''), /"description":/);
+  assert.match(createPrompt(''), /refrain from listing or inventorying the items/i);
+  assert.match(createFromCandidatesPrompt('', ['ebay'], [SOLD_COMP]), /refrain from listing or inventorying the items/i);
+  assert.match(revisePrompt(DRAFT, 'update price'), /do not list items shown in the photos/i);
   assert.doesNotMatch(createPrompt(''), /"flaws":/);
 });
 
