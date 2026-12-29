@@ -2046,7 +2046,7 @@ test('storage location API saves, serves, replaces, searches, preserves after sa
   assert.equal(h.store.get(listing.id)?.storage, undefined);
 });
 
-test('serves offline/wrong-Wi-Fi fallback page, minimal service worker, and in-app network UI', async (t) => {
+test('serves offline fallback page, minimal service worker, and in-app network UI', async (t) => {
   const h = await webHarness(t);
 
   const offlineRes = await fetch(`${h.baseUrl}/offline.html`);
@@ -2055,8 +2055,8 @@ test('serves offline/wrong-Wi-Fi fallback page, minimal service worker, and in-a
   assert.equal(offlineRes.headers.get('cache-control'), 'no-cache');
   const offlineHtml = await offlineRes.text();
   assert.match(offlineHtml, /Can't Reach Crosslister/);
-  assert.match(offlineHtml, /Wi-Fi/i);
-  assert.match(offlineHtml, /cellular/i);
+  assert.match(offlineHtml, /internet connection/i);
+  assert.doesNotMatch(offlineHtml, /Wi-Fi|cellular/i);
   assert.match(offlineHtml, /id="retry"/);
 
   const swRes = await fetch(`${h.baseUrl}/sw.js`);
@@ -2069,13 +2069,14 @@ test('serves offline/wrong-Wi-Fi fallback page, minimal service worker, and in-a
   assert.match(swJs, /\/offline\.html/);
   assert.match(swJs, /request\.mode === 'navigate'/);
   assert.doesNotMatch(swJs, /cache\.add\([^)]*\/api\//);
+  assert.doesNotMatch(swJs, /Wi-Fi|cellular/i);
 
   const html = await (await fetch(`${h.baseUrl}/`)).text();
   assert.match(html, /id="offline-view"/);
   assert.match(html, /id="offline-retry"/);
   assert.match(html, /id="network-banner"/);
   assert.match(html, /id="btn-retry-connection"/);
-  assert.match(html, /Wi-Fi/i);
+  assert.doesNotMatch(html, /Wi-Fi|cellular/i);
 
   const css = await (await fetch(`${h.baseUrl}/styles.css`)).text();
   assert.match(css, /\.network-banner/);
@@ -2088,6 +2089,7 @@ test('serves offline/wrong-Wi-Fi fallback page, minimal service worker, and in-a
   assert.match(js, /function showOfflineView/);
   assert.match(js, /function registerServiceWorker/);
   assert.match(js, /navigator\.serviceWorker\.register\('\/sw\.js'/);
+  assert.doesNotMatch(js, /home Wi-Fi|cellular/i);
 });
 
 test('exposes consolidated active alerts in /api/state, SSE listings events, and persistent alert banner UI', async (t) => {

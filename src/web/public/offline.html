@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0891b2">
-  <title>Crosslister — Connect to Wi-Fi</title>
+  <title>Crosslister — Offline</title>
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <style>
     :root {
@@ -98,7 +98,7 @@
       <img src="/icon.svg" alt="Crosslister" width="56" height="56">
       <h1 id="title">Can't Reach Crosslister</h1>
       <p id="message">
-        Make sure this device is connected to the correct home Wi-Fi network — not cellular data or a different Wi-Fi network — and try again.
+        Check your internet connection and try again.
       </p>
       <p class="hint" id="status"></p>
       <button id="retry" type="button">Try Again</button>
@@ -111,9 +111,9 @@
 
     function updateStatus() {
       if (!navigator.onLine) {
-        messageEl.textContent = 'No Wi-Fi or internet connection detected. Connect to your home Wi-Fi network to use Crosslister.';
+        messageEl.textContent = 'No internet connection detected. Reconnect and try again.';
       } else {
-        messageEl.textContent = 'Make sure this device is connected to the correct home Wi-Fi network — not cellular data or a different Wi-Fi network — and try again.';
+        messageEl.textContent = 'Could not reach Crosslister. Check your internet connection or try again in a moment.';
       }
     }
 

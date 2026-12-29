@@ -793,12 +793,12 @@ function isNetworkError(error) {
 function networkHelpMessage({ short = false } = {}) {
   if (!navigator.onLine) {
     return short
-      ? 'No Wi-Fi or internet connection. Connect to your home Wi-Fi network.'
-      : 'No Wi-Fi or internet connection detected. Connect to your home Wi-Fi network to use Crosslister.';
+      ? 'No internet connection. Reconnect to continue.'
+      : 'No internet connection detected. Reconnect and try again.';
   }
   return short
-    ? "Can't reach Crosslister. Check that you're on the correct home Wi-Fi network (not cellular or another Wi-Fi)."
-    : 'Make sure this device is connected to the correct home Wi-Fi network — not cellular data or a different Wi-Fi network — and try again.';
+    ? "Can't reach Crosslister. Check your connection and try again."
+    : 'Could not reach Crosslister. Check your internet connection or try again in a moment.';
 }
 
 function setNetworkBanner(visible) {
@@ -979,7 +979,7 @@ function connectSse({ afterRev } = {}) {
 
   es.addEventListener('error', () => {
     setSseDot('offline');
-    // Check if the session expired or the server is unreachable (wrong Wi-Fi / offline)
+    // Check if the session expired or the server is unreachable
     void fetch('/api/auth/status', { credentials: 'same-origin' })
       .then((res) => res.json())
       .then((status) => {
