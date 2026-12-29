@@ -9,7 +9,7 @@ import {
   parseThreadCommand,
 } from './commands.ts';
 import type { PriceChange, ThreadCommand } from './commands.ts';
-import { cleanTitle, parseCondition, parsePrice, parseShipping } from './draft.ts';
+import { cleanTitle, normalizeDescriptionText, parseCondition, parsePrice, parseShipping } from './draft.ts';
 import { channelHelp, draftMessage, isOpen, listingStage, photoList, platformLines } from './messages.ts';
 import type { AlertNotifier } from './notifications.ts';
 import { OpencodeShutdownError } from './opencode.ts';
@@ -823,7 +823,7 @@ export class App {
         else next.title = title;
       }
       if (patch.description !== undefined) {
-        next.description = String(patch.description ?? '').trim();
+        next.description = normalizeDescriptionText(String(patch.description ?? ''));
       }
       if (patch.price !== undefined) {
         const price = parsePrice(patch.price);

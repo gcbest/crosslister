@@ -1468,3 +1468,92 @@ test('BrowseClient preserves tab metadata, logs non-zero close errors, and selec
   );
   assert.deepEqual(selected, [2, 3, 5, 8]);
 });
+
+test('publishEbayWithDecisions toggles Show HTML code and fills clean <br> HTML without <div> or &nbsp;', async () => {
+  let htmlMode = false;
+  let saved = false;
+  const clicked: string[] = [];
+  const filled: { ref?: string; value?: string }[] = [];
+
+  const editorSnapshot = () =>
+    [
+      '- heading "Complete your listing" [level=1]',
+      '  - heading "Photos & Video" [level=2]',
+      '    - button "Add" [ref=e10]',
+      '  - heading "Title" [level=2]',
+      '    - textbox "Item title" [ref=e11]',
+      '  - heading "Description" [level=2]',
+      `    - checkbox "Show HTML code" [ref=e20 ${htmlMode ? 'checked' : 'unchecked'}]`,
+      ...(htmlMode
+        ? ['    - textbox "Description" [ref=e22]']
+        : ['    - iframe "Description" [ref=e21]', '      - textbox "Description" [ref=e21a]']),
+      '  - heading "Pricing" [level=2]',
+      '    - button "Format Buy It Now" [ref=e30 expanded=false]',
+      '    - textbox "Item price" [ref=e31]',
+      '  - heading "List it for free." [level=2]',
+      '    - button "Save for later" [ref=e40]',
+    ].join('\n');
+
+  const runner: BrowseCommandRunner = async (_bin, args) => {
+    const cmd = args[0]!;
+    const payload = JSON.parse(args[2] ?? '{}') as Record<string, unknown>;
+    if (cmd === 'navigate') {
+      return { code: 0, stdout: JSON.stringify({ tab: 601, url: 'https://www.ebay.com/lstng?draftId=999&mode=AddItem', title: 'eBay' }), stderr: '' };
+    }
+    if (cmd === 'eval') {
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          value: saved
+            ? { url: 'https://www.ebay.com/sh/lst/drafts', title: 'Drafts', bodySnippet: 'Draft saved' }
+            : { url: 'https://www.ebay.com/lstng?draftId=999&mode=AddItem', title: 'Complete your listing', bodySnippet: 'Editor' },
+        }),
+        stderr: '',
+      };
+    }
+    if (cmd === 'snapshot') {
+      if (saved) return { code: 0, stdout: '- heading "Drafts" [level=1]', stderr: '' };
+      return { code: 0, stdout: editorSnapshot(), stderr: '' };
+    }
+    if (cmd === 'click') {
+      const ref = String(payload['ref'] ?? '');
+      clicked.push(ref);
+      if (ref === 'e20') htmlMode = !htmlMode;
+      if (ref === 'e40') saved = true;
+      return { code: 0, stdout: JSON.stringify({ clicked: ref }), stderr: '' };
+    }
+    if (cmd === 'fill') {
+      filled.push({ ref: payload['ref'] as string | undefined, value: payload['value'] as string | undefined });
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    }
+    return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+  };
+
+  const listing = freshListing({
+    draft: {
+      title: 'Fisher-Price Little People Set',
+      description: 'Pre-owned with play wear. \n\nTested  and\u00a0works. \n\nNo box included.',
+      price: 25,
+      condition: 'Good',
+      categoryHint: 'Toys > Little People',
+      shippingTier: 'medium',
+    },
+  });
+
+  const outcome = await publishEbayWithDecisions(listing, 'draft', ['/tmp/01.jpg'], {
+    decisions: fakeDecisions(),
+    bin: '/fake/browse',
+    run: runner,
+    includeCoverPhoto: false,
+    settleDelayMs: 0,
+  });
+
+  assert.equal(outcome.outcome, 'done');
+  assert.equal(outcome.result.status, 'draft');
+  assert.ok(clicked.includes('e20'), 'clicked Show HTML code checkbox');
+  assert.equal(filled.find((f) => f.ref === 'e21a'), undefined, 'did not fill rich-text iframe');
+  assert.equal(
+    filled.find((f) => f.ref === 'e22')?.value,
+    'Pre-owned with play wear.<br><br>Tested and works.<br><br>No box included.',
+  );
+});

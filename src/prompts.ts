@@ -1,3 +1,4 @@
+import { normalizeDescriptionText } from './draft.ts';
 import { listingSku } from './matching.ts';
 import { getPlatform } from './platforms.ts';
 import { dimensionsForCarrierInputs, formatDimensions, formatWeight, weightForCarrierInputs } from './shipping.ts';
@@ -48,7 +49,7 @@ function rules(platform: Platform, tabGroup?: string): string {
 function draftFor(listing: Listing, platform: Platform): Omit<Draft, 'description'> & { description?: string } {
   if (!listing.draft) throw new Error('Listing has no draft');
   const { platformPrices, description, ...rest } = listing.draft;
-  const trimmed = description.trim();
+  const trimmed = normalizeDescriptionText(description);
   return { ...rest, ...(trimmed ? { description: trimmed } : {}), price: priceForPlatform(listing.draft, platform) };
 }
 
@@ -74,8 +75,9 @@ export function publishPrompt(
       ? `Publish it live, then confirm on the page that it is live. Status is "published".`
       : `Save it as a draft. Do NOT publish it. Confirm on the page that the draft was saved. Status is "draft". If drafts cannot be saved, return "error" rather than publishing.`;
   const hasDescription = Boolean(draft.description);
+  const descFormatNote = hasDescription && spec.prompts.descriptionFormatNote ? ` ${spec.prompts.descriptionFormatNote}` : '';
   const step2 = hasDescription
-    ? 'Fill in the title exactly, then the description. Mention the flaws in the description if there are any.'
+    ? `Fill in the title exactly, then the description. Mention the flaws in the description if there are any.${descFormatNote}`
     : mode === 'draft'
       ? 'Fill in the title exactly. Skip the description field (leave it blank). Only if the site refuses to save a draft without a description, enter the flaws (if any) or the title.'
       : 'Fill in the title exactly. No description was drafted; if the site requires a description to publish, enter the flaws (if any) or the title.';
@@ -186,6 +188,7 @@ export function updatePrompt(
       ? ' Upload the additional photos listed above (pass all paths together as a JSON array in one browse_upload call when supported). If any photo cannot be uploaded, do NOT return "updated"; return "error" and explain why the upload failed.'
       : '';
   const descUpdate = draft.description ? 'description (mention flaws if any), ' : '';
+  const descFormatNote = draft.description && spec.prompts.descriptionFormatNote ? ` ${spec.prompts.descriptionFormatNote}` : '';
   const saveRule = isDraft
     ? 'Save the updated draft. Do NOT publish it live.'
     : 'Save/update the live listing and confirm on the page that the changes were saved.';
@@ -203,7 +206,7 @@ Steps:
 3. If it already has a buyer or an order in progress, change nothing and return "sold".
 4. If it is already ended, deactivated or deleted, return "already_gone".
 5. Open the edit / revise form for this listing.
-6. Update title, ${descUpdate}price (${draft.price} USD), condition, brand, category (if changeable), and shipping (${draft.weight || draft.dimensions ? shippingInstruction(draft, platform) : `shipping tier "${draft.shippingTier}"`}) to match the updated item details above.${photoStep}
+6. Update title, ${descUpdate}price (${draft.price} USD), condition, brand, category (if changeable), and shipping (${draft.weight || draft.dimensions ? shippingInstruction(draft, platform) : `shipping tier "${draft.shippingTier}"`}) to match the updated item details above.${descFormatNote}${photoStep}
 7. ${saveRule}
 Touch no other listing.
 

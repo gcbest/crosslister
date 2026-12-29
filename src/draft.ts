@@ -53,9 +53,30 @@ export function parseShipping(value: unknown): ShippingTier | null {
   return null;
 }
 
+export function normalizeDescriptionText(description: string): string {
+  return description
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u00a0\u2007\u202f]/g, ' ')
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export function formatEbayDescriptionHtml(description: string): string {
+  const normalized = normalizeDescriptionText(description);
+  if (!normalized) return '';
+  return normalized
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/\n/g, '<br>');
+}
+
 function mergeFlawsIntoDescription(description: string, flaws: string | null | undefined): string {
-  const desc = description.trim();
-  const flaw = flaws?.trim() ?? '';
+  const desc = normalizeDescriptionText(description);
+  const flaw = normalizeDescriptionText(flaws ?? '');
   if (desc && flaw && !desc.toLowerCase().includes(flaw.toLowerCase())) {
     return `${desc}\n\n${flaw}`;
   }

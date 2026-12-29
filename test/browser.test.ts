@@ -1115,3 +1115,23 @@ test('OpencodeBrowser triggers selectorHealer only when direct DOM fails and LLM
   assert.equal(safeRes.status, 'ok');
   assert.equal(safeRes.items[0]?.title, 'Safe');
 });
+
+test('eBay publishPrompt and updatePrompt normalize description whitespace and instruct Show HTML code without <div> or &nbsp;', () => {
+  const listing = makeListing({
+    draft: {
+      ...DRAFT,
+      description: 'Line one. \n\nLine  two\u00a0here. ',
+    },
+  });
+  const ebayPub = publishPrompt(listing, 'ebay', 'draft', ['/p/1.jpg']);
+  assert.match(ebayPub, /Show HTML code/);
+  assert.match(ebayPub, /never use <div> tags or &nbsp;/);
+  assert.match(ebayPub, /"description": "Line one\.\\n\\nLine two here\."/);
+
+  const ebayUpd = updatePrompt(listing, 'ebay', []);
+  assert.match(ebayUpd, /Show HTML code/);
+  assert.match(ebayUpd, /never use <div> tags or &nbsp;/);
+
+  const mercariPub = publishPrompt(listing, 'mercari', 'draft', ['/p/1.jpg']);
+  assert.doesNotMatch(mercariPub, /Show HTML code/);
+});

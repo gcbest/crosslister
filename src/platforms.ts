@@ -57,6 +57,8 @@ export interface PlatformSpec {
     readonly publishStartNote?: string;
     /** Optional extra platform-specific guidance during publish. */
     readonly publishExtraNote?: string;
+    /** Optional guidance on formatting/entering the description during publish/update. */
+    readonly descriptionFormatNote?: string;
     /** Optional note on reading the description during import. */
     readonly importDescriptionNote?: string;
   };
@@ -145,6 +147,8 @@ export const PLATFORM_REGISTRY = {
       importItemIdHint: 'the item number (digits only)',
       itemIdExample: '123456789012',
       publishStartNote: ' without copying a catalog product that does not match exactly',
+      descriptionFormatNote:
+        'For the eBay Description, toggle "Show HTML code" ON and enter clean HTML using <br> for line breaks (e.g. <br><br> between paragraphs) — never use <div> tags or &nbsp; non-breaking spaces, and do not paste multi-line plain text into the rich-text editor.',
       importDescriptionNote: ' (eBay shows it in an "Item description from the seller" frame; open it if needed)',
     },
     email: {

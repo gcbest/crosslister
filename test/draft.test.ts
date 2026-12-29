@@ -4,6 +4,8 @@ import {
   cleanTitle,
   createFromCandidatesPrompt,
   createPrompt,
+  formatEbayDescriptionHtml,
+  normalizeDescriptionText,
   OpencodeDraftWriter,
   parseCondition,
   parseShipping,
@@ -205,4 +207,21 @@ test('createFromCandidates lets the vision model pick the best matching verified
   const picked = await writer.createFromCandidates(['/p/1.jpg'], '', candidates, ['ebay', 'mercari']);
   assert.equal(picked.draft.price, 42);
   assert.deepEqual(picked.comp, secondComp);
+});
+
+test('normalizeDescriptionText and formatEbayDescriptionHtml prevent <div> and &nbsp; artifacts', () => {
+  const messy =
+    'Pre-owned with play wear (see photos). \r\n\r\n\r\n  Tested  and\u00a0works. Batteries not included. \n\nArts & Crafts <set> > 3 pcs.  ';
+  assert.equal(
+    normalizeDescriptionText(messy),
+    'Pre-owned with play wear (see photos).\n\nTested and works. Batteries not included.\n\nArts & Crafts <set> > 3 pcs.',
+  );
+  const html = formatEbayDescriptionHtml(messy);
+  assert.equal(
+    html,
+    'Pre-owned with play wear (see photos).<br><br>Tested and works. Batteries not included.<br><br>Arts &amp; Crafts &lt;set&gt; &gt; 3 pcs.',
+  );
+  assert.doesNotMatch(html, /<div|&nbsp;/i);
+  assert.equal(formatEbayDescriptionHtml('Single  line\u00a0only. '), 'Single line only.');
+  assert.equal(formatEbayDescriptionHtml('  \n\u00a0  '), '');
 });

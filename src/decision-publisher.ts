@@ -1,5 +1,6 @@
 import { BrowseCliError, BrowseClient, findAllNodes, findNode, findSectionNodes, parseSnapshot } from './browse-client.ts';
 import type { SnapshotNode } from './browse-client.ts';
+import { formatEbayDescriptionHtml, normalizeDescriptionText } from './draft.ts';
 import { detectSecurityGate, makeBrowseTabGroup } from './ebay-comp.ts';
 import type { BrowseCommandRunner } from './ebay-comp.ts';
 import {
@@ -1279,7 +1280,7 @@ export async function publishEbayWithDecisions(
         filledConditionDesc = true;
       }
     }
-    const rawDesc = draft.description.trim();
+    const rawDesc = normalizeDescriptionText(draft.description);
     const descToFill = rawDesc
       ? filledConditionDesc
         ? rawDesc
@@ -1288,10 +1289,7 @@ export async function publishEbayWithDecisions(
         ? flawsText || draft.title
         : '';
     if (descToFill) {
-      const descBox = await findNodeOrSearch(browse, tab, snap, 'textbox', /^description$/i, 'Description');
-      if (descBox?.ref) {
-        await browse.fill(tab, { ref: descBox.ref, value: descToFill }).catch(() => undefined);
-      }
+      await fillEbayDescription(browse, tab, snap, descToFill, settleMs);
     }
 
     // Step 7: Verify Buy It Now format and fill Item price.
@@ -1631,12 +1629,60 @@ function categorySearchTerms(draft: Draft): string[] {
 }
 
 function composeDescription(draft: Draft): string {
-  const desc = draft.description.trim();
-  const flaws = draft.flaws?.trim() ?? '';
+  const desc = normalizeDescriptionText(draft.description);
+  const flaws = normalizeDescriptionText(draft.flaws ?? '');
   if (desc && flaws && !desc.toLowerCase().includes(flaws.toLowerCase())) {
     return `${desc}\n\nFlaws: ${flaws}`;
   }
   return desc || (flaws ? `Flaws: ${flaws}` : '');
+}
+
+async function fillEbayDescription(
+  browse: BrowseClient,
+  tab: number | string,
+  snap: readonly SnapshotNode[],
+  description: string,
+  settleMs: number,
+): Promise<void> {
+  const normalized = normalizeDescriptionText(description);
+  if (!normalized) return;
+
+  // Prefer eBay's "Show HTML code" textarea with clean `<br>` line breaks so eBay's
+  // contenteditable rich-text editor never wraps lines in `<div>` or injects `&nbsp;`.
+  let htmlToggle = findNode(snap, ['checkbox', 'switch'], /show html/i);
+  let descSnap: readonly SnapshotNode[] = snap;
+  if (!htmlToggle) {
+    const focused = parseSnapshot(
+      await browse.snapshot(tab, { find: 'Show HTML', context: 4, maxItems: 100 }).catch(() => ''),
+    );
+    htmlToggle = findNode(focused, ['checkbox', 'switch'], /show html/i);
+    if (htmlToggle) descSnap = focused;
+  }
+
+  if (htmlToggle?.ref) {
+    if (!htmlToggle.checked) {
+      await browse.click(tab, { ref: htmlToggle.ref }).catch(() => undefined);
+      await sleep(Math.min(settleMs, 400));
+      descSnap = parseSnapshot(
+        await browse.snapshot(tab, { find: 'Description', context: 4, maxItems: 100 }).catch(() => ''),
+      );
+    }
+    const htmlBox =
+      findNode(descSnap, 'textbox', /^description$/i) ??
+      findNode(descSnap, 'textbox', /html|description/i) ??
+      findNode(findSectionNodes(descSnap, ['heading', 'group'], /^description$/i), 'textbox', /.*/) ??
+      (await findNodeOrSearch(browse, tab, snap, 'textbox', /^description$/i, 'Description'));
+    if (htmlBox?.ref) {
+      await browse.fill(tab, { ref: htmlBox.ref, value: formatEbayDescriptionHtml(normalized) }).catch(() => undefined);
+      return;
+    }
+  }
+
+  // Fallback when "Show HTML code" is unavailable: fill normalized plain text (no trailing/double spaces or \u00a0).
+  const descBox = await findNodeOrSearch(browse, tab, snap, 'textbox', /^description$/i, 'Description');
+  if (descBox?.ref) {
+    await browse.fill(tab, { ref: descBox.ref, value: normalized }).catch(() => undefined);
+  }
 }
 
 async function findEbayDimensionBoxes(
