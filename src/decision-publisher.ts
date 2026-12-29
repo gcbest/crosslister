@@ -983,6 +983,7 @@ async function configureMercariShipping(
       scope = dialogNodes.length > 0 ? dialogNodes : snap;
     }
 
+    let filledThisStep = false;
     const weightBoxes = findMercariWeightBoxes(scope);
     const hasWeightPair = weightBoxes.length >= 2 && !weightFilled;
     if (hasWeightPair) {
@@ -994,6 +995,7 @@ async function configureMercariShipping(
         ],
       });
       weightFilled = true;
+      filledThisStep = true;
     }
 
     const weightRefs = new Set(weightBoxes.map((n) => n.ref).filter(Boolean));
@@ -1051,6 +1053,7 @@ async function configureMercariShipping(
           ],
         });
         dimsFilled = true;
+        filledThisStep = true;
       }
     }
 
@@ -1059,12 +1062,22 @@ async function configureMercariShipping(
       const noRadio = findNode(scope, 'radio', /^no$/i);
       if (yesRadio) {
         const contextText = scopeTextAround(scope, yesRadio);
-        if (/free\s+shipping/i.test(contextText) && noRadio?.ref) {
+        if (/shoebox/i.test(contextText) && noRadio?.ref) {
+          const target = draft.dimensions && !fitsInStandardShoebox(draft.dimensions) ? noRadio : yesRadio;
+          if (target.ref && !target.checked) await browse.click(tab, { ref: target.ref });
+        } else if (/free\s+shipping/i.test(contextText) && noRadio?.ref) {
           if (!noRadio.checked) await browse.click(tab, { ref: noRadio.ref });
         } else if (yesRadio.ref && !yesRadio.checked) {
           await browse.click(tab, { ref: yesRadio.ref });
         }
       }
+    }
+
+    if (filledThisStep) {
+      await sleep(Math.min(settleMs, 400));
+      snap = parseSnapshot(await browse.snapshot(tab));
+      dialogNodes = findSectionNodes(snap, 'dialog', /.*/);
+      scope = dialogNodes.length > 0 ? dialogNodes : snap;
     }
 
     const carriersNow = collectMercariCarrierRadios(scope);
@@ -1210,11 +1223,11 @@ function findPackageDimensionBoxes(
   );
   const length = inputs.find((n) => /\blength\b|^l$/i.test(n.name));
   const width = inputs.find((n) => /\bwidth\b|^w$/i.test(n.name));
-  const height = inputs.find((n) => /\bheight\b|^h$/i.test(n.name));
+  const height = inputs.find((n) => /\b(?:height|depth)\b|^[hd]$/i.test(n.name));
   if (length && width && height) return { length, width, height };
 
   const scopeText = scope.map((n) => n.name).join(' ');
-  if (/\b(dimension|length|width|height|inches)\b/i.test(scopeText)) {
+  if (/\b(dimension|length|width|height|depth|inches)\b/i.test(scopeText)) {
     const numeric = inputs.filter((n) => !n.name || /^(0|\d+(?:\.\d+)?|in\.?|inches)$/i.test(n.name.trim()));
     if (numeric.length === 3) {
       return { length: numeric[0]!, width: numeric[1]!, height: numeric[2]! };
@@ -1884,7 +1897,7 @@ async function findEbayDimensionBoxes(
   let width: SnapshotNode | undefined;
   let height: SnapshotNode | undefined;
 
-  for (const query of ['Package dimensions', 'Enter length', 'length', 'dimensions', 'Width', 'Height']) {
+  for (const query of ['Package dimensions', 'Enter length', 'length', 'dimensions', 'Width', 'Height', 'Depth']) {
     const focused = parseSnapshot(await browse.snapshot(tab, { find: query, context: 15, maxItems: 120 }));
     const found = findPackageDimensionBoxes(focused);
     if (found) return found;
@@ -1893,7 +1906,7 @@ async function findEbayDimensionBoxes(
     );
     length = length ?? inputs.find((n) => /\blength\b|^l$/i.test(n.name));
     width = width ?? inputs.find((n) => /\bwidth\b|^w$/i.test(n.name));
-    height = height ?? inputs.find((n) => /\bheight\b|^h$/i.test(n.name));
+    height = height ?? inputs.find((n) => /\b(?:height|depth)\b|^[hd]$/i.test(n.name));
     if (length && width && height) return { length, width, height };
   }
   return null;

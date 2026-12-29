@@ -1901,3 +1901,228 @@ test('publishEbayWithDecisions finds spinbutton dimensions across focused snapsh
   assert.ok(brandSelected, 'fell back to neutral Does not apply option');
   assert.deepEqual(filledDims, { e71: '8', e72: '6', e73: '4' });
 });
+
+test('publishEbayWithDecisions recognizes eBay package depth input as height', async () => {
+  let shippingModalOpen = false;
+  let saved = false;
+  const filledDims: Record<string, string> = {};
+
+  const runner: BrowseCommandRunner = async (_bin, args) => {
+    const cmd = args[0]!;
+    const payload = JSON.parse(args[2] ?? '{}') as Record<string, unknown>;
+    if (cmd === 'navigate') {
+      return { code: 0, stdout: JSON.stringify({ tab: 703, url: 'https://www.ebay.com/lstng?draftId=888&mode=AddItem', title: 'eBay' }), stderr: '' };
+    }
+    if (cmd === 'eval') {
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          value: saved
+            ? { url: 'https://www.ebay.com/sh/lst/drafts', title: 'Drafts', bodySnippet: 'Draft saved' }
+            : { url: 'https://www.ebay.com/lstng?draftId=888&mode=AddItem', title: 'Complete your listing', bodySnippet: 'Editor' },
+        }),
+        stderr: '',
+      };
+    }
+    if (cmd === 'snapshot') {
+      if (shippingModalOpen) {
+        return {
+          code: 0,
+          stdout: [
+            '- dialog "Shipping services"',
+            '  - radio "UPS Ground Saver — $6.04" [ref=e91 unchecked]',
+            '  - button "Save" [ref=e95]',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      return {
+        code: 0,
+        stdout: [
+          '- textbox "Item title" [ref=e10]',
+          '- button "Format: Buy It Now" [ref=e20]',
+          '- textbox "Item price" [ref=e21]',
+          '- heading "Shipping" [level=2]',
+          '  - textbox "Enter weight in pounds" [ref=e70]',
+          '  - textbox "Enter weight in ounces" [ref=e70b]',
+          '  - textbox "Enter package length in inches" [ref=e71]',
+          '  - textbox "Enter package width in inches" [ref=e72]',
+          '  - textbox "Enter package depth in inches" [ref=e73]',
+          '  - button "Primary shipping service" [ref=e80]',
+          '- button "Save for later" [ref=e99]',
+        ].join('\n'),
+        stderr: '',
+      };
+    }
+    if (cmd === 'click') {
+      const ref = String(payload['ref'] ?? '');
+      if (ref === 'e80') shippingModalOpen = true;
+      if (ref === 'e95') shippingModalOpen = false;
+      if (ref === 'e99') saved = true;
+      return { code: 0, stdout: JSON.stringify({ clicked: ref }), stderr: '' };
+    }
+    if (cmd === 'fill') {
+      const fields = Array.isArray(payload['fields'])
+        ? (payload['fields'] as { ref: string; value: string }[])
+        : [{ ref: String(payload['ref'] ?? ''), value: String(payload['value'] ?? '') }];
+      for (const f of fields) {
+        if (f.ref === 'e71' || f.ref === 'e72' || f.ref === 'e73') filledDims[f.ref] = f.value;
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    }
+    return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+  };
+
+  const listing = freshListing({
+    draft: {
+      title: 'Cascade Yarns LUNA Cotton Yarn Lot of 3',
+      description: '',
+      price: 20,
+      condition: 'New',
+      categoryHint: 'Crafts > Yarn',
+      shippingTier: 'medium',
+      weight: { lbs: 1, oz: 0 },
+      dimensions: { length: 15, width: 12, height: 9 },
+    },
+  });
+
+  const outcome = await publishEbayWithDecisions(listing, 'draft', ['/tmp/01.jpg'], {
+    decisions: fakeDecisions(),
+    bin: '/fake/browse',
+    run: runner,
+    includeCoverPhoto: false,
+    settleDelayMs: 0,
+  });
+
+  assert.equal(outcome.outcome, 'done');
+  assert.equal(outcome.result.status, 'draft');
+  assert.deepEqual(filledDims, { e71: '15', e72: '12', e73: '9' });
+});
+
+test('publishMercariWithDecisions re-snapshots after filling inline dimensions so disabled Next enables', async () => {
+  let dialog: 'none' | 'form' | 'carriers' = 'none';
+  let shoeboxNo = false;
+  let weightEntered = false;
+  let dimsEntered = false;
+  let carrierPicked = false;
+  let saved = false;
+  const clicked: string[] = [];
+
+  const runner: BrowseCommandRunner = async (_bin, args) => {
+    const cmd = args[0]!;
+    const payload = JSON.parse(args[2] ?? '{}') as Record<string, unknown>;
+    if (cmd === 'navigate') {
+      return { code: 0, stdout: JSON.stringify({ tab: 802, url: 'https://www.mercari.com/sell/', title: 'Mercari' }), stderr: '' };
+    }
+    if (cmd === 'eval') {
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          value: saved
+            ? { url: 'https://www.mercari.com/mypage/listings/draft/', title: 'Drafts', bodySnippet: 'Plush' }
+            : { url: 'https://www.mercari.com/sell/', title: 'List an item', bodySnippet: 'Product info' },
+        }),
+        stderr: '',
+      };
+    }
+    if (cmd === 'snapshot') {
+      if (saved) return { code: 0, stdout: '- heading "Drafts" [level=1]', stderr: '' };
+      const lines = [
+        '- button "Cover photo thumbnail" [ref=e20]',
+        '- textbox "Title" [ref=e2]',
+        '- button "Toys & Collectibles > Stuffed Animals" [ref=e31]',
+        '- checkbox "No brand / Not sure" [ref=e33 unchecked]',
+        '- radiogroup "Condition"',
+        '  - radio "Fair Used." [ref=e9 unchecked]',
+        '- textbox "SelectShipping" [ref=e14 readonly value="UPS Ground Saver"]',
+        '- textbox "(min $1/max $2000)" [ref=e22]',
+        '- button "Save draft" [ref=e18]',
+      ];
+      if (dialog === 'form') {
+        const nextDisabled = !(weightEntered && shoeboxNo && dimsEntered);
+        lines.push('- dialog "Shipping"');
+        lines.push('  - heading "How heavy will the package be?" [level=3]');
+        lines.push('    - textbox "0" [ref=e54]');
+        lines.push('    - p "lb"');
+        lines.push('    - textbox "0" [ref=e55]');
+        lines.push('    - p "oz"');
+        lines.push('  - heading "Will your item fit in a shoebox?" [level=3]');
+        lines.push('    - p "A standard shoebox measures 14” x 10” x 5”."');
+        lines.push('    - radio "Yes" [ref=e57 unchecked]');
+        lines.push(`    - radio "No" [ref=e58 ${shoeboxNo ? 'checked' : 'unchecked'}]`);
+        if (shoeboxNo) {
+          lines.push('  - heading "How big will the package be?" [level=3]');
+          lines.push('    - heading "Length" [level=6]');
+          lines.push('      - textbox "0" [ref=e61]');
+          lines.push('    - heading "Width" [level=6]');
+          lines.push('      - textbox "0" [ref=e62]');
+          lines.push('    - heading "Height" [level=6]');
+          lines.push('      - textbox "0" [ref=e63]');
+          lines.push(`    - button "Next" [ref=e59${nextDisabled ? ' disabled' : ''}]`);
+          lines.push('    - button "Skip dimension input" [ref=e64]');
+        } else {
+          lines.push('    - button "Next" [ref=e59 disabled]');
+        }
+      } else if (dialog === 'carriers') {
+        lines.push('- dialog "Shipping"');
+        lines.push(`  - radio [ref=e68 ${carrierPicked ? 'checked' : 'unchecked'}]`);
+        lines.push('  - p "USPS Ground Advantage"');
+        lines.push('  - heading "$7.99 $8.99 | 1 - 7 days" [level=5]');
+        lines.push('  - radio [ref=e69 unchecked]');
+        lines.push('  - p "UPS Ground Saver"');
+        lines.push('  - heading "$8.09 $9.79 | 2 - 8 days" [level=5]');
+        lines.push(`  - button "Save" [ref=e75${carrierPicked ? '' : ' disabled'}]`);
+      }
+      return { code: 0, stdout: lines.join('\n'), stderr: '' };
+    }
+    if (cmd === 'fill') {
+      const fields = Array.isArray(payload['fields'])
+        ? (payload['fields'] as { ref?: string; value?: string }[])
+        : [{ ref: String(payload['ref'] ?? ''), value: String(payload['value'] ?? '') }];
+      if (fields.some((f) => f.ref === 'e54')) weightEntered = true;
+      if (fields.some((f) => f.ref === 'e61') && fields.some((f) => f.ref === 'e62') && fields.some((f) => f.ref === 'e63')) {
+        dimsEntered = true;
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    }
+    if (cmd === 'click') {
+      const ref = String(payload['ref'] ?? '');
+      clicked.push(ref);
+      if (ref === 'e14') dialog = 'form';
+      else if (ref === 'e58') shoeboxNo = true;
+      else if (ref === 'e59') dialog = 'carriers';
+      else if (ref === 'e68') carrierPicked = true;
+      else if (ref === 'e75') dialog = 'none';
+      else if (ref === 'e18') saved = true;
+      return { code: 0, stdout: JSON.stringify({ clicked: ref }), stderr: '' };
+    }
+    return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+  };
+
+  const item = freshListing({
+    draft: {
+      ...DRAFT,
+      title: 'Vintage 1990s Hasbro Puppy Surprise Plush',
+      condition: 'Fair',
+      categoryHint: 'Toys & Collectibles > Stuffed Animals',
+      shippingTier: 'medium',
+      weight: { lbs: 1, oz: 0 },
+      dimensions: { length: 15, width: 12, height: 9 },
+    },
+  });
+
+  const outcome = await publishMercariWithDecisions(item, 'draft', ['/tmp/01.jpg'], {
+    decisions: fakeDecisions(),
+    bin: '/fake/browse',
+    run: runner,
+    includeCoverPhoto: false,
+    settleDelayMs: 0,
+  });
+
+  assert.equal(outcome.outcome, 'done');
+  assert.equal(outcome.result.status, 'draft');
+  assert.ok(clicked.includes('e58'), 'clicked No on shoebox question');
+  assert.ok(clicked.includes('e59'), 'clicked Next after dimensions enabled it');
+  assert.ok(clicked.includes('e68'), 'picked cheapest carrier USPS Ground Advantage');
+  assert.ok(clicked.includes('e75'), 'clicked Save after carrier enabled it');
+});
