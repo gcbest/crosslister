@@ -9,6 +9,7 @@ import {
   resolveGeminiDecisionsApiKey,
 } from './gemini-decisions.ts';
 import type { ApiKeySource } from './gemini-decisions.ts';
+import { resolveGeminiDraftModels } from './gemini-draft.ts';
 import type { AlertsConfig, EmailAlertConfig, WebhookAlertConfig } from './notifications.ts';
 import { DEFAULT_PHOTO_JPEG_QUALITY, DEFAULT_PHOTO_MAX_DIMENSION } from './photos.ts';
 import { ALL_PLATFORMS, DEFAULT_PLATFORMS, parsePlatformList } from './platforms.ts';
@@ -24,6 +25,13 @@ export interface GeminiDecisionsConfig {
   apiKeySource?: ApiKeySource;
   model: string;
   minConfidence: number;
+}
+
+export interface GeminiDraftConfig {
+  enabled: boolean;
+  apiKey?: string;
+  apiKeySource?: ApiKeySource;
+  models: string[];
 }
 
 export type EbayEnvironment = 'production' | 'sandbox';
@@ -94,6 +102,7 @@ export interface Config {
   /** Automatically propose, verify, and cache declarative CSS selector overrides when direct Browse DOM checkers fail. */
   selfHealSelectors: boolean;
   geminiDecisions: GeminiDecisionsConfig;
+  geminiDraft: GeminiDraftConfig;
 }
 
 export function parseEnvFile(text: string): Record<string, string> {
@@ -318,7 +327,11 @@ export function loadConfig(env: Env = process.env): Config {
   const decisionsEnabled = choice('GEMINI_DECISIONS_ENABLED', ['true', 'false'], 'true') === 'true';
   const decisionsModel = get('GEMINI_DECISIONS_MODEL') || DEFAULT_GEMINI_DECISIONS_MODEL;
   const decisionsMinConfidence = number('GEMINI_DECISIONS_MIN_CONFIDENCE', DEFAULT_DECISIONS_MIN_CONFIDENCE, 0.1, 0.99);
-  const resolvedDecisionsKey = decisionsEnabled ? resolveGeminiDecisionsApiKey(env) : undefined;
+  const geminiDraftEnabled = choice('GEMINI_DRAFT_ENABLED', ['true', 'false'], 'true') === 'true';
+  const geminiDraftModels = resolveGeminiDraftModels(parseModelList(get('GEMINI_DRAFT_MODEL')), draftModels);
+  const resolvedGeminiKey = decisionsEnabled || geminiDraftEnabled ? resolveGeminiDecisionsApiKey(env) : undefined;
+  const resolvedDecisionsKey = decisionsEnabled ? resolvedGeminiKey : undefined;
+  const resolvedDraftKey = geminiDraftEnabled ? resolvedGeminiKey : undefined;
 
   const config: Config = {
     web,
@@ -350,6 +363,11 @@ export function loadConfig(env: Env = process.env): Config {
       ...(resolvedDecisionsKey ? { apiKey: resolvedDecisionsKey.key, apiKeySource: resolvedDecisionsKey.source } : {}),
       model: decisionsModel,
       minConfidence: decisionsMinConfidence,
+    },
+    geminiDraft: {
+      enabled: geminiDraftEnabled && Boolean(resolvedDraftKey),
+      ...(resolvedDraftKey ? { apiKey: resolvedDraftKey.key, apiKeySource: resolvedDraftKey.source } : {}),
+      models: geminiDraftModels,
     },
   };
   if (problems.length > 0) throw new ConfigError(`Invalid configuration:\n- ${problems.join('\n- ')}`);

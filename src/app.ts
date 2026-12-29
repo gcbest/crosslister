@@ -1232,7 +1232,9 @@ export class App {
       const photos = listing.photos;
       if (photos.length === 0) throw new Error('No photos available to draft.');
       const targets = listingPlatforms(listing, this.#platforms);
-      const initialDraft = await drafts.create(photos, listing.note, undefined, targets);
+      // Pass 1 only needs title/brand to query eBay sold comps; send at most 2 cover photos to save tokens/latency.
+      const initialPhotos = photos.slice(0, 2);
+      const initialDraft = await drafts.create(initialPhotos, listing.note, undefined, targets);
       if (store.get(listing.id)?.status !== 'drafting') return; // closed meanwhile
 
       const compResult = await this.#findSoldComp(listing.id, initialDraft, listing.note);
@@ -1241,6 +1243,7 @@ export class App {
       let draft = initialDraft;
       let comp: SoldComp | undefined;
       let compNote: string | undefined;
+      let sawAllPhotos = initialPhotos.length >= (store.get(listing.id)?.photos.length ?? photos.length);
 
       if (compResult.status === 'found' && (compResult.comp || (compResult.candidates && compResult.candidates.length > 0))) {
         try {
@@ -1249,12 +1252,14 @@ export class App {
             const picked = await drafts.createFromCandidates(latestPhotos, listing.note, compResult.candidates, targets);
             draft = picked.draft;
             comp = picked.comp;
+            sawAllPhotos = true;
             if (!comp) {
               compNote = 'No close recently sold eBay comp matched the photos; drafted from your photos and note.';
             }
           } else if (compResult.comp) {
             draft = await drafts.create(latestPhotos, listing.note, compResult.comp, targets);
             comp = compResult.comp;
+            sawAllPhotos = true;
           }
         } catch (error) {
           if (error instanceof OpencodeShutdownError) throw error;
@@ -1272,6 +1277,19 @@ export class App {
         const detail = compResult.detail ?? 'lookup failed';
         log(`comp ${listing.id}: ${detail}`);
         compNote = `Could not look up an eBay sold comp (${detail}); drafted from your photos and note.`;
+      }
+
+      // If Pass 2 didn't run and Pass 1 only saw a subset of photos, inspect all photos so flaws aren't missed.
+      if (!sawAllPhotos && store.get(listing.id)?.status === 'drafting') {
+        const latestPhotos = store.get(listing.id)?.photos ?? photos;
+        if (latestPhotos.length > initialPhotos.length) {
+          try {
+            draft = await drafts.create(latestPhotos, listing.note, undefined, targets);
+          } catch (error) {
+            if (error instanceof OpencodeShutdownError) throw error;
+            log(`draft ${listing.id}: full-photo fallback failed (${error instanceof Error ? error.message : String(error)}); keeping initial draft`);
+          }
+        }
       }
 
       if (!store.get(listing.id)) return;

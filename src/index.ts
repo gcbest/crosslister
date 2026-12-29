@@ -13,6 +13,7 @@ import { checkEbaySalesViaBrowse, listEbayActiveListingsViaBrowse } from './ebay
 import { checkEtsySalesViaBrowse, listEtsyActiveListingsViaBrowse } from './etsy-sales.ts';
 import { checkMercariSalesViaBrowse, listMercariActiveListingsViaBrowse } from './mercari-sales.ts';
 import { GeminiDecisionsClient } from './gemini-decisions.ts';
+import { GeminiDraftWriter } from './gemini-draft.ts';
 import { GmailImapWatcher, ImapError } from './gmail-imap.ts';
 import { createAlertNotifier } from './notifications.ts';
 import { OpencodeCli } from './opencode.ts';
@@ -146,6 +147,24 @@ async function main(): Promise<void> {
       })
     : undefined;
 
+  const opencodeDrafts = new OpencodeDraftWriter(runner, {
+    models: config.draftModels,
+    timeoutMs: config.draftTimeoutMs,
+    platforms: config.platforms,
+    log,
+  });
+  const drafts =
+    config.geminiDraft.enabled && config.geminiDraft.apiKey
+      ? new GeminiDraftWriter({
+          apiKey: config.geminiDraft.apiKey,
+          models: config.geminiDraft.models,
+          timeoutMs: config.draftTimeoutMs,
+          platforms: config.platforms,
+          fallback: opencodeDrafts,
+          log,
+        })
+      : opencodeDrafts;
+
   const app = new App(
     {
       platforms: config.platforms,
@@ -165,7 +184,7 @@ async function main(): Promise<void> {
       store,
       queue,
       log,
-      drafts: new OpencodeDraftWriter(runner, { models: config.draftModels, timeoutMs: config.draftTimeoutMs, platforms: config.platforms, log }),
+      drafts,
       browser: new OpencodeBrowser(runner, {
         models: config.browserModels,
         timeoutMs: config.browserTimeoutMs,
@@ -274,6 +293,9 @@ async function main(): Promise<void> {
   const decisionsNote = config.geminiDecisions.enabled
     ? ` Direct publish: ${config.geminiDecisions.model} (key: ${config.geminiDecisions.apiKeySource}).`
     : '';
+  const directDraftNote = config.geminiDraft.enabled
+    ? ` Direct draft: ${config.geminiDraft.models.join(', ')} (key: ${config.geminiDraft.apiKeySource}).`
+    : '';
   const untrackedNote = config.watchUntrackedSales
     ? config.autoDelistDryRun
       ? ' Untracked sales: dry run.'
@@ -290,7 +312,7 @@ async function main(): Promise<void> {
   const alertsNote = alertChannels.length > 0 ? ` Alerts: ${alertChannels.join(', ')}.` : ' Alerts: Web UI only.';
   const ebayApiNote = config.ebayApi ? ` eBay API: ${config.ebayApi.environment}.` : '';
   log(
-    `Platforms: ${config.platforms.join(', ')}. Publish mode: ${config.publishMode}. Sale checks: ${checks}. Status sync: ${statusSync}.${photoNote}${pruneNote}${decisionsNote}${ebayApiNote}${gmailNote}${alertsNote}${config.autoDelistDryRun ? ' Automatic delisting is a dry run.' : ''}${untrackedNote}`,
+    `Platforms: ${config.platforms.join(', ')}. Publish mode: ${config.publishMode}. Sale checks: ${checks}. Status sync: ${statusSync}.${photoNote}${pruneNote}${directDraftNote}${decisionsNote}${ebayApiNote}${gmailNote}${alertsNote}${config.autoDelistDryRun ? ' Automatic delisting is a dry run.' : ''}${untrackedNote}`,
   );
 }
 
