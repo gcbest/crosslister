@@ -33,7 +33,8 @@ const state = {
   listings: [],
   queueSize: 0,
   activity: [],
-  homeTab: 'open', // 'open' | 'all'
+  homeTab: 'open', // 'open' | 'sold'
+  showDelistedCancelled: false,
   searchQuery: '',
   createTab: 'photos', // 'photos' | 'link'
   createFiles: [], // { file, previewUrl }
@@ -2234,9 +2235,32 @@ function render() {
   }
 }
 
+function getHomeListingGroups() {
+  const open = [];
+  const sold = [];
+  const otherClosed = [];
+  const closed = [];
+  for (const listing of state.listings) {
+    if (listing.open) {
+      open.push(listing);
+    } else {
+      closed.push(listing);
+      if (listing.status === 'sold') sold.push(listing);
+      else otherClosed.push(listing);
+    }
+  }
+  return { open, sold, otherClosed, closed };
+}
+
 function populateHomeListRegion(container, searchInput, clearBtn) {
-  const openListings = state.listings.filter((l) => l.open);
-  const baseItems = state.homeTab === 'open' ? openListings : state.listings;
+  const { open: openListings, sold: soldListings, otherClosed: otherClosedListings, closed: closedListings } =
+    getHomeListingGroups();
+  const baseItems =
+    state.homeTab === 'open'
+      ? openListings
+      : state.showDelistedCancelled
+        ? closedListings
+        : soldListings;
   const trimmedQuery = state.searchQuery.trim();
   const items = trimmedQuery ? baseItems.filter((l) => matchesListingSearch(l, trimmedQuery)) : baseItems;
 
@@ -2249,39 +2273,118 @@ function populateHomeListRegion(container, searchInput, clearBtn) {
   };
 
   if (trimmedQuery) {
-    const allMatches = state.homeTab === 'open' ? state.listings.filter((l) => matchesListingSearch(l, trimmedQuery)) : items;
-    const scopeLabel = state.homeTab === 'open' ? 'open listing' : 'listing';
+    const scopeLabel =
+      state.homeTab === 'open'
+        ? 'open listing'
+        : state.showDelistedCancelled
+          ? 'closed listing'
+          : 'sold listing';
     const plural = baseItems.length === 1 ? '' : 's';
 
+    const openMatches =
+      state.homeTab === 'open' ? items : openListings.filter((l) => matchesListingSearch(l, trimmedQuery));
+    const soldMatches = soldListings.filter((l) => matchesListingSearch(l, trimmedQuery));
+    const otherClosedMatches = otherClosedListings.filter((l) => matchesListingSearch(l, trimmedQuery));
+    const totalClosedMatches = soldMatches.length + otherClosedMatches.length;
+
     if (items.length === 0) {
-      const actions = [
-        state.homeTab === 'open' && allMatches.length > 0
-          ? el('button', {
+      const actions = [];
+      if (state.homeTab === 'open' && totalClosedMatches > 0) {
+        const label =
+          soldMatches.length > 0
+            ? `Show ${totalClosedMatches} match${totalClosedMatches === 1 ? '' : 'es'} in Sold`
+            : `Show ${otherClosedMatches.length} delisted/cancelled match${otherClosedMatches.length === 1 ? '' : 'es'}`;
+        actions.push(
+          el('button', {
+            type: 'button',
+            className: 'btn btn-primary btn-sm',
+            text: label,
+            onClick: () => {
+              state.homeTab = 'sold';
+              if (otherClosedMatches.length > 0) state.showDelistedCancelled = true;
+              renderHomeView();
+            },
+          }),
+        );
+      } else if (state.homeTab === 'sold') {
+        if (!state.showDelistedCancelled && otherClosedMatches.length > 0) {
+          actions.push(
+            el('button', {
               type: 'button',
               className: 'btn btn-primary btn-sm',
-              text: `Show ${allMatches.length} match${allMatches.length === 1 ? '' : 'es'} in All`,
+              text: `Include ${otherClosedMatches.length} delisted/cancelled match${otherClosedMatches.length === 1 ? '' : 'es'}`,
               onClick: () => {
-                state.homeTab = 'all';
+                state.showDelistedCancelled = true;
                 renderHomeView();
               },
-            })
-          : null,
+            }),
+          );
+        }
+        if (openMatches.length > 0) {
+          actions.push(
+            el('button', {
+              type: 'button',
+              className: actions.length === 0 ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm',
+              text: `Show ${openMatches.length} match${openMatches.length === 1 ? '' : 'es'} in Open`,
+              onClick: () => {
+                state.homeTab = 'open';
+                renderHomeView();
+              },
+            }),
+          );
+        }
+      }
+      actions.push(
         el('button', {
           type: 'button',
           className: 'btn btn-secondary btn-sm',
           text: 'Clear search',
           onClick: clearSearch,
         }),
-      ];
+      );
       container.replaceChildren(
         el('div', { className: 'card empty-state stack' }, [
           el('p', {
-            text: `No ${state.homeTab === 'open' ? 'open ' : ''}listings match "${trimmedQuery}".`,
+            text: `No ${scopeLabel}s match "${trimmedQuery}".`,
           }),
-          el('div', { className: 'row', style: 'justify-content:center' }, actions),
+          el('div', { className: 'row', style: 'justify-content:center;flex-wrap:wrap' }, actions),
         ]),
       );
       return;
+    }
+
+    let extraAction = null;
+    if (state.homeTab === 'open' && totalClosedMatches > 0) {
+      extraAction = el('button', {
+        type: 'button',
+        className: 'btn btn-ghost btn-xs search-meta-action',
+        text: `+ ${totalClosedMatches} in Sold`,
+        onClick: () => {
+          state.homeTab = 'sold';
+          if (otherClosedMatches.length > 0) state.showDelistedCancelled = true;
+          renderHomeView();
+        },
+      });
+    } else if (state.homeTab === 'sold' && !state.showDelistedCancelled && otherClosedMatches.length > 0) {
+      extraAction = el('button', {
+        type: 'button',
+        className: 'btn btn-ghost btn-xs search-meta-action',
+        text: `+ ${otherClosedMatches.length} delisted/cancelled`,
+        onClick: () => {
+          state.showDelistedCancelled = true;
+          renderHomeView();
+        },
+      });
+    } else if (state.homeTab === 'sold' && openMatches.length > 0) {
+      extraAction = el('button', {
+        type: 'button',
+        className: 'btn btn-ghost btn-xs search-meta-action',
+        text: `+ ${openMatches.length} in Open`,
+        onClick: () => {
+          state.homeTab = 'open';
+          renderHomeView();
+        },
+      });
     }
 
     const meta = el('div', { className: 'search-meta' }, [
@@ -2289,17 +2392,7 @@ function populateHomeListRegion(container, searchInput, clearBtn) {
         className: 'muted',
         text: `Showing ${items.length} of ${baseItems.length} ${scopeLabel}${plural} for "${trimmedQuery}"`,
       }),
-      state.homeTab === 'open' && allMatches.length > items.length
-        ? el('button', {
-            type: 'button',
-            className: 'btn btn-ghost btn-xs search-meta-action',
-            text: `Show all ${allMatches.length} in All`,
-            onClick: () => {
-              state.homeTab = 'all';
-              renderHomeView();
-            },
-          })
-        : null,
+      extraAction,
     ]);
 
     const list = el('div', { className: 'stack-sm' });
@@ -2309,22 +2402,44 @@ function populateHomeListRegion(container, searchInput, clearBtn) {
   }
 
   if (items.length === 0) {
-    container.replaceChildren(
-      el('div', { className: 'card empty-state stack' }, [
-        el('p', {
-          text:
-            state.homeTab === 'open'
-              ? 'No open listings right now. Snap photos or paste an existing listing link to start.'
-              : 'No listings yet.',
-        }),
+    if (state.homeTab === 'open') {
+      container.replaceChildren(
+        el('div', { className: 'card empty-state stack' }, [
+          el('p', {
+            text: 'No open listings right now. Snap photos or paste an existing listing link to start.',
+          }),
+          el('button', {
+            type: 'button',
+            className: 'btn btn-primary',
+            text: '+ New Listing',
+            onClick: () => navigate('#/new'),
+          }),
+        ]),
+      );
+      return;
+    }
+
+    const emptyNodes = [
+      el('p', {
+        text: state.showDelistedCancelled
+          ? 'No sold, delisted, or cancelled listings yet.'
+          : 'No sold listings yet.',
+      }),
+    ];
+    if (!state.showDelistedCancelled && otherClosedListings.length > 0) {
+      emptyNodes.push(
         el('button', {
           type: 'button',
-          className: 'btn btn-primary',
-          text: '+ New Listing',
-          onClick: () => navigate('#/new'),
+          className: 'btn btn-secondary btn-sm',
+          text: `Show ${otherClosedListings.length} delisted / cancelled`,
+          onClick: () => {
+            state.showDelistedCancelled = true;
+            renderHomeView();
+          },
         }),
-      ]),
-    );
+      );
+    }
+    container.replaceChildren(el('div', { className: 'card empty-state stack' }, emptyNodes));
     return;
   }
 
@@ -2339,10 +2454,10 @@ function renderHomeView() {
   const prevSelectionStart = wasSearchFocused ? prevActive.selectionStart : null;
   const prevSelectionEnd = wasSearchFocused ? prevActive.selectionEnd : null;
 
-  const openListings = state.listings.filter((l) => l.open);
+  const { open: openListings, sold: soldListings, otherClosed: otherClosedListings } = getHomeListingGroups();
   const summary = el('div', { className: 'summary-bar' }, [
     el('span', { className: 'pill pill-accent', text: `${openListings.length} Open` }),
-    el('span', { className: 'pill', text: `${state.listings.length} Total` }),
+    el('span', { className: 'pill pill-ok', text: `${soldListings.length} Sold` }),
     el('span', {
       id: 'queue-pill',
       className: `pill pill-warn pulsing${state.queueSize === 0 ? ' hidden' : ''}`,
@@ -2365,16 +2480,34 @@ function renderHomeView() {
     }),
     el('button', {
       type: 'button',
-      className: `seg-btn${state.homeTab === 'all' ? ' active' : ''}`,
-      text: `All (${state.listings.length})`,
+      className: `seg-btn${state.homeTab === 'sold' ? ' active' : ''}`,
+      text: `Sold (${soldListings.length})`,
       onClick: () => {
-        state.homeTab = 'all';
+        state.homeTab = 'sold';
         renderHomeView();
       },
     }),
   ]);
 
   const nodes = [summary, tabs];
+  if (state.homeTab === 'sold') {
+    const toggleCheckbox = el('input', {
+      type: 'checkbox',
+      className: 'site-checkbox',
+      checked: state.showDelistedCancelled,
+      onChange: () => {
+        state.showDelistedCancelled = toggleCheckbox.checked;
+        renderHomeView();
+      },
+    });
+    const filterBar = el('div', { className: 'sold-filter-bar' }, [
+      el('label', { className: 'check-label sold-filter-label' }, [
+        toggleCheckbox,
+        el('span', { text: `Include delisted & cancelled (${otherClosedListings.length})` }),
+      ]),
+    ]);
+    nodes.push(filterBar);
+  }
   let searchInput = null;
 
   {

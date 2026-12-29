@@ -452,6 +452,24 @@ textarea {
   color: #ffffff;
 }
 
+.sold-filter-bar {
+  display: flex;
+  align-items: center;
+  padding: 2px 4px;
+}
+
+.sold-filter-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted);
+  gap: 8px;
+}
+
+.sold-filter-label .site-checkbox {
+  width: 18px;
+  height: 18px;
+}
+
 /* Search bar */
 .search-bar {
   position: relative;
