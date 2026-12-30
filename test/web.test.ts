@@ -739,6 +739,38 @@ test('Web UI ships a swipeable full-size photo lightbox gallery', async (t) => {
   // Narrow stages use the 36px minimum distance threshold.
   assert.equal(resolveLightboxSwipe(-36, 1000, 100, 1, 3), 2);
   assert.equal(resolveLightboxSwipe(-35, 1000, 100, 1, 3), 1);
+
+  // Zoom controls, gestures, and pan clamping.
+  assert.match(html, /id="lightbox-zoom-out"/);
+  assert.match(html, /id="lightbox-zoom-reset"/);
+  assert.match(html, /id="lightbox-zoom-in"/);
+  assert.match(css, /\.lightbox-stage\.is-zoomed\s*\{[^}]*touch-action:\s*none/);
+  assert.match(js, /lightboxStage\.addEventListener\(\s*'wheel'/);
+  assert.match(js, /lightboxStage\.addEventListener\('dblclick'/);
+
+  const zoomFnMatch = /function clampLightboxZoomPan\([^)]*\)\s*\{[\s\S]*?\n\}/.exec(js);
+  assert.ok(zoomFnMatch, 'clampLightboxZoomPan should be defined in app.js');
+  const rawClampLightboxZoomPan = runInNewContext(
+    `const LIGHTBOX_ZOOM_MIN = 1; const LIGHTBOX_ZOOM_MAX = 4; (${zoomFnMatch[0]})`,
+  ) as (
+    scale: number,
+    tx: number,
+    ty: number,
+    imgWidth: number,
+    imgHeight: number,
+    stageWidth: number,
+    stageHeight: number,
+  ) => { scale: number; x: number; y: number };
+  const clampLightboxZoomPan = (...args: Parameters<typeof rawClampLightboxZoomPan>) => ({
+    ...rawClampLightboxZoomPan(...args),
+  });
+
+  assert.deepEqual(clampLightboxZoomPan(1, 50, -40, 400, 300, 400, 600), { scale: 1, x: 0, y: 0 });
+  assert.deepEqual(clampLightboxZoomPan(0.5, 10, 10, 400, 300, 400, 600), { scale: 1, x: 0, y: 0 });
+  assert.deepEqual(clampLightboxZoomPan(10, 0, 0, 400, 300, 400, 600), { scale: 4, x: 0, y: 0 });
+  assert.deepEqual(clampLightboxZoomPan(2, 500, -500, 400, 300, 400, 600), { scale: 2, x: 200, y: 0 });
+  assert.deepEqual(clampLightboxZoomPan(2.5, -100, 200, 400, 300, 400, 600), { scale: 2.5, x: -100, y: 75 });
+  assert.deepEqual(clampLightboxZoomPan(Number.NaN, 10, 10, 400, 300, 400, 600), { scale: 1, x: 0, y: 0 });
 });
 
 test('Web UI ships multi-shot camera overlay and accepts multi-photo camera uploads', async (t) => {

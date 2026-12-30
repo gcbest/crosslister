@@ -117,6 +117,9 @@ const lightboxCaption = document.getElementById('lightbox-caption');
 const lightboxClose = document.getElementById('lightbox-close');
 const lightboxPrev = document.getElementById('lightbox-prev');
 const lightboxNext = document.getElementById('lightbox-next');
+const lightboxZoomOut = document.getElementById('lightbox-zoom-out');
+const lightboxZoomReset = document.getElementById('lightbox-zoom-reset');
+const lightboxZoomIn = document.getElementById('lightbox-zoom-in');
 const cameraOverlay = document.getElementById('camera-overlay');
 const toastContainer = document.getElementById('toast-container');
 
@@ -1164,6 +1167,32 @@ function resolveLightboxSwipe(dx, elapsedMs, stageWidth, currentIndex, total) {
 
 const LIGHTBOX_DRAG_SLOP_PX = 8;
 const LIGHTBOX_EDGE_DAMPING = 0.25;
+const LIGHTBOX_ZOOM_MIN = 1;
+const LIGHTBOX_ZOOM_MAX = 4;
+const LIGHTBOX_ZOOM_STEP = 0.5;
+const LIGHTBOX_DOUBLE_TAP_SCALE = 2.5;
+const LIGHTBOX_DOUBLE_TAP_MS = 300;
+const LIGHTBOX_DOUBLE_TAP_DIST_PX = 28;
+
+/**
+ * Clamp zoom scale and pan offsets so the scaled image stays bounded within the stage.
+ * Pure so it can be unit-tested.
+ */
+function clampLightboxZoomPan(scale, tx, ty, imgWidth, imgHeight, stageWidth, stageHeight) {
+  const safeScale = Number.isFinite(scale) ? Math.min(LIGHTBOX_ZOOM_MAX, Math.max(LIGHTBOX_ZOOM_MIN, scale)) : 1;
+  if (safeScale <= 1.001) {
+    return { scale: 1, x: 0, y: 0 };
+  }
+  const scaledW = (Number.isFinite(imgWidth) ? imgWidth : 0) * safeScale;
+  const scaledH = (Number.isFinite(imgHeight) ? imgHeight : 0) * safeScale;
+  const viewW = Number.isFinite(stageWidth) ? stageWidth : 0;
+  const viewH = Number.isFinite(stageHeight) ? stageHeight : 0;
+  const maxX = Math.max(0, (scaledW - viewW) / 2);
+  const maxY = Math.max(0, (scaledH - viewH) / 2);
+  const x = Number.isFinite(tx) ? Math.min(maxX, Math.max(-maxX, tx)) || 0 : 0;
+  const y = Number.isFinite(ty) ? Math.min(maxY, Math.max(-maxY, ty)) || 0 : 0;
+  return { scale: safeScale, x, y };
+}
 
 const lightboxState = {
   items: [],
@@ -1172,10 +1201,133 @@ const lightboxState = {
   suppressBackdropClick: false,
   suppressTimer: null,
   drag: null,
+  pinch: null,
+  lastTap: null,
+  lastTouchZoomAt: 0,
+  zoom: { scale: 1, x: 0, y: 0 },
   pointerCleanup: null,
   keydownAttached: false,
   returnFocus: null,
 };
+
+function getActiveLightboxImage() {
+  const slide = lightboxTrack.children[lightboxState.index];
+  return slide ? slide.querySelector('img') : null;
+}
+
+function getLightboxImageCenter(img) {
+  if (!img) {
+    const stageRect = lightboxStage.getBoundingClientRect();
+    return { cx: stageRect.left + stageRect.width / 2, cy: stageRect.top + stageRect.height / 2 };
+  }
+  const rect = img.getBoundingClientRect();
+  return {
+    cx: rect.left + rect.width / 2 - lightboxState.zoom.x,
+    cy: rect.top + rect.height / 2 - lightboxState.zoom.y,
+  };
+}
+
+function updateLightboxZoomUi() {
+  const { scale } = lightboxState.zoom;
+  const isZoomed = scale > 1.001;
+  lightboxStage.classList.toggle('is-zoomed', isZoomed);
+  if (lightboxZoomReset) {
+    lightboxZoomReset.textContent = `${Math.round(scale * 100)}%`;
+    lightboxZoomReset.disabled = !isZoomed;
+    lightboxZoomReset.setAttribute(
+      'aria-label',
+      isZoomed ? `Reset zoom (${Math.round(scale * 100)}%)` : 'Zoom level 100%',
+    );
+  }
+  if (lightboxZoomOut) lightboxZoomOut.disabled = scale <= LIGHTBOX_ZOOM_MIN + 0.001;
+  if (lightboxZoomIn) lightboxZoomIn.disabled = scale >= LIGHTBOX_ZOOM_MAX - 0.001;
+}
+
+function applyLightboxZoom(scale, tx, ty, { interactive = false } = {}) {
+  const img = getActiveLightboxImage();
+  const clamped = clampLightboxZoomPan(
+    scale,
+    tx,
+    ty,
+    img?.offsetWidth || 0,
+    img?.offsetHeight || 0,
+    lightboxStage.clientWidth,
+    lightboxStage.clientHeight,
+  );
+  lightboxState.zoom = clamped;
+  lightboxStage.classList.toggle('is-zoom-interacting', interactive);
+  if (img) {
+    img.style.transform =
+      clamped.scale <= 1.001
+        ? ''
+        : `translate3d(${clamped.x.toFixed(2)}px, ${clamped.y.toFixed(2)}px, 0) scale(${clamped.scale.toFixed(4)})`;
+  }
+  updateLightboxZoomUi();
+}
+
+function resetLightboxZoom({ immediate = false } = {}) {
+  if (immediate) lightboxStage.classList.add('is-zoom-interacting');
+  lightboxState.zoom = { scale: 1, x: 0, y: 0 };
+  lightboxState.pinch = null;
+  lightboxState.lastTap = null;
+  lightboxStage.classList.remove('is-panning');
+  Array.from(lightboxTrack.querySelectorAll('img')).forEach((img) => {
+    img.style.transform = '';
+  });
+  updateLightboxZoomUi();
+  if (immediate) {
+    void lightboxStage.offsetWidth;
+    lightboxStage.classList.remove('is-zoom-interacting');
+  }
+}
+
+function setLightboxZoomAtPoint(nextScale, clientX, clientY, { interactive = false } = {}) {
+  const img = getActiveLightboxImage();
+  const { scale, x, y } = lightboxState.zoom;
+  const clampedScale = Math.min(LIGHTBOX_ZOOM_MAX, Math.max(LIGHTBOX_ZOOM_MIN, nextScale));
+  if (clampedScale <= 1.001) {
+    applyLightboxZoom(1, 0, 0, { interactive });
+    return;
+  }
+  const hasPoint = Number.isFinite(clientX) && Number.isFinite(clientY);
+  let ox = 0;
+  let oy = 0;
+  if (hasPoint) {
+    const { cx, cy } = getLightboxImageCenter(img);
+    ox = clientX - cx;
+    oy = clientY - cy;
+  }
+  const u = (ox - x) / scale;
+  const v = (oy - y) / scale;
+  applyLightboxZoom(clampedScale, ox - u * clampedScale, oy - v * clampedScale, { interactive });
+}
+
+function stepLightboxZoom(delta) {
+  if (!lightboxState.open) return;
+  const target = lightboxState.zoom.scale + delta;
+  setLightboxZoomAtPoint(Math.round(target * 100) / 100, undefined, undefined, { interactive: false });
+}
+
+function toggleLightboxZoomAtPoint(clientX, clientY) {
+  if (!lightboxState.open) return;
+  if (lightboxState.zoom.scale > 1.05) {
+    applyLightboxZoom(1, 0, 0, { interactive: false });
+  } else {
+    setLightboxZoomAtPoint(LIGHTBOX_DOUBLE_TAP_SCALE, clientX, clientY, { interactive: false });
+  }
+}
+
+function getTouchPairMetrics(touches) {
+  const a = touches[0];
+  const b = touches[1];
+  const dx = b.clientX - a.clientX;
+  const dy = b.clientY - a.clientY;
+  return {
+    distance: Math.hypot(dx, dy),
+    midX: (a.clientX + b.clientX) / 2,
+    midY: (a.clientY + b.clientY) / 2,
+  };
+}
 
 function setLightboxTrackOffset(offsetPx = 0) {
   const base = -lightboxState.index * 100;
@@ -1251,7 +1403,9 @@ function updateLightboxUi() {
 function goToLightboxIndex(nextIndex) {
   if (!lightboxState.open || !lightboxState.items.length) return;
   const target = Number.isFinite(nextIndex) ? Math.trunc(nextIndex) : lightboxState.index;
-  lightboxState.index = Math.min(lightboxState.items.length - 1, Math.max(0, target));
+  const clampedTarget = Math.min(lightboxState.items.length - 1, Math.max(0, target));
+  if (clampedTarget !== lightboxState.index) resetLightboxZoom({ immediate: true });
+  lightboxState.index = clampedTarget;
   updateLightboxUi();
 }
 
@@ -1289,24 +1443,41 @@ function isLightboxControlTarget(target) {
 
 function beginLightboxDrag(kind, x, y, pointerId = null) {
   clearLightboxClickSuppression();
+  const mode = lightboxState.zoom.scale > 1.001 ? 'pan' : 'swipe';
   lightboxState.drag = {
     kind,
+    mode,
     pointerId,
     startX: x,
     startY: y,
+    startZoomX: lightboxState.zoom.x,
+    startZoomY: lightboxState.zoom.y,
     startTime: performance.now(),
     dx: 0,
     dy: 0,
     axis: null,
+    moved: false,
   };
+  if (mode === 'pan') lightboxStage.classList.add('is-panning');
 }
 
-// Returns true once the gesture is locked horizontal (caller should preventDefault).
+// Returns true when the gesture is actively panning or locked horizontal (caller should preventDefault).
 function moveLightboxDrag(x, y) {
   const drag = lightboxState.drag;
   if (!drag) return false;
   drag.dx = x - drag.startX;
   drag.dy = y - drag.startY;
+  if (Math.abs(drag.dx) > LIGHTBOX_DRAG_SLOP_PX || Math.abs(drag.dy) > LIGHTBOX_DRAG_SLOP_PX) {
+    drag.moved = true;
+  }
+
+  if (drag.mode === 'pan') {
+    applyLightboxZoom(lightboxState.zoom.scale, drag.startZoomX + drag.dx, drag.startZoomY + drag.dy, {
+      interactive: true,
+    });
+    return true;
+  }
+
   if (!drag.axis) {
     if (Math.abs(drag.dx) <= LIGHTBOX_DRAG_SLOP_PX && Math.abs(drag.dy) <= LIGHTBOX_DRAG_SLOP_PX) return false;
     drag.axis = Math.abs(drag.dx) > Math.abs(drag.dy) ? 'x' : 'y';
@@ -1327,7 +1498,13 @@ function endLightboxDrag(cancelled = false) {
   const drag = lightboxState.drag;
   lightboxState.drag = null;
   lightboxTrack.classList.remove('is-dragging');
+  lightboxStage.classList.remove('is-panning');
+  lightboxStage.classList.remove('is-zoom-interacting');
   if (!drag) return;
+  if (drag.mode === 'pan') {
+    if (drag.moved) armLightboxClickSuppression();
+    return;
+  }
   if (drag.axis === 'x') armLightboxClickSuppression();
   if (!lightboxState.open) return;
   let nextIndex = lightboxState.index;
@@ -1356,6 +1533,15 @@ function onLightboxKeydown(event) {
   } else if (event.key === 'ArrowRight') {
     event.preventDefault();
     stepLightbox(1);
+  } else if (event.key === '+' || event.key === '=') {
+    event.preventDefault();
+    stepLightboxZoom(LIGHTBOX_ZOOM_STEP);
+  } else if (event.key === '-' || event.key === '_') {
+    event.preventDefault();
+    stepLightboxZoom(-LIGHTBOX_ZOOM_STEP);
+  } else if (event.key === '0') {
+    event.preventDefault();
+    applyLightboxZoom(1, 0, 0, { interactive: false });
   }
 }
 
@@ -1405,6 +1591,7 @@ function openLightbox(itemsOrUrl, startIndexOrCaption = 0) {
   lightboxState.index = Math.min(items.length - 1, Math.max(0, startIndex));
   lightboxState.open = true;
   renderLightboxSlides();
+  resetLightboxZoom({ immediate: true });
 
   // Jump straight to the starting slide without animating across the gallery: disable the
   // transition, position the track, un-hide, flush layout, then re-enable transitions.
@@ -1432,6 +1619,7 @@ function closeLightbox() {
   detachLightboxPointerListeners();
   lightboxState.drag = null;
   clearLightboxClickSuppression();
+  resetLightboxZoom({ immediate: true });
   if (lightboxState.keydownAttached) {
     document.removeEventListener('keydown', onLightboxKeydown);
     lightboxState.keydownAttached = false;
@@ -1463,6 +1651,9 @@ function closeLightbox() {
 lightboxClose.addEventListener('click', closeLightbox);
 lightboxPrev.addEventListener('click', () => stepLightbox(-1));
 lightboxNext.addEventListener('click', () => stepLightbox(1));
+lightboxZoomOut?.addEventListener('click', () => stepLightboxZoom(-LIGHTBOX_ZOOM_STEP));
+lightboxZoomReset?.addEventListener('click', () => applyLightboxZoom(1, 0, 0, { interactive: false }));
+lightboxZoomIn?.addEventListener('click', () => stepLightboxZoom(LIGHTBOX_ZOOM_STEP));
 
 // A new gesture anywhere in the lightbox starts fresh, so a stale suppression never eats a real tap.
 lightbox.addEventListener('pointerdown', () => {
@@ -1485,14 +1676,31 @@ lightbox.addEventListener('click', (event) => {
   if (isBackdrop) closeLightbox();
 });
 
-// Touch swipe. touchmove is non-passive so we can stop the browser from scrolling once the gesture
-// is locked horizontal; vertical gestures and multi-finger pinch-zoom are left to the browser.
+// Touch swipe, pinch-to-zoom, pan when zoomed, and double-tap zoom.
 lightboxStage.addEventListener(
   'touchstart',
   (event) => {
     if (!lightboxState.open) return;
+    if (event.touches.length === 2) {
+      if (lightboxState.drag?.kind === 'touch') endLightboxDrag(true);
+      const { distance, midX, midY } = getTouchPairMetrics(event.touches);
+      const img = getActiveLightboxImage();
+      const { cx, cy } = getLightboxImageCenter(img);
+      const { scale, x, y } = lightboxState.zoom;
+      const ox = midX - cx;
+      const oy = midY - cy;
+      lightboxState.pinch = {
+        startDistance: Math.max(1, distance),
+        startScale: scale,
+        anchorU: (ox - x) / scale,
+        anchorV: (oy - y) / scale,
+      };
+      lightboxState.lastTap = null;
+      return;
+    }
     if (event.touches.length !== 1) {
       if (lightboxState.drag?.kind === 'touch') endLightboxDrag(true);
+      lightboxState.pinch = null;
       return;
     }
     if (isLightboxControlTarget(event.target)) return;
@@ -1505,8 +1713,26 @@ lightboxStage.addEventListener(
 lightboxStage.addEventListener(
   'touchmove',
   (event) => {
+    if (!lightboxState.open) return;
+    if (event.touches.length === 2 && lightboxState.pinch) {
+      if (event.cancelable) event.preventDefault();
+      const { distance, midX, midY } = getTouchPairMetrics(event.touches);
+      const pinch = lightboxState.pinch;
+      const nextScale = Math.min(
+        LIGHTBOX_ZOOM_MAX,
+        Math.max(LIGHTBOX_ZOOM_MIN, pinch.startScale * (distance / pinch.startDistance)),
+      );
+      const img = getActiveLightboxImage();
+      const { cx, cy } = getLightboxImageCenter(img);
+      const ox = midX - cx;
+      const oy = midY - cy;
+      applyLightboxZoom(nextScale, ox - pinch.anchorU * nextScale, oy - pinch.anchorV * nextScale, {
+        interactive: true,
+      });
+      return;
+    }
     const drag = lightboxState.drag;
-    if (!lightboxState.open || !drag || drag.kind !== 'touch') return;
+    if (!drag || drag.kind !== 'touch') return;
     if (event.touches.length > 1) {
       endLightboxDrag(true);
       return;
@@ -1519,16 +1745,71 @@ lightboxStage.addEventListener(
 );
 
 lightboxStage.addEventListener('touchend', (event) => {
-  if (lightboxState.drag?.kind !== 'touch') return;
+  if (lightboxState.pinch && event.touches.length < 2) {
+    lightboxState.pinch = null;
+    lightboxStage.classList.remove('is-zoom-interacting');
+    armLightboxClickSuppression();
+    if (event.touches.length === 1 && lightboxState.zoom.scale > 1.001) {
+      const remaining = event.touches[0];
+      beginLightboxDrag('touch', remaining.clientX, remaining.clientY);
+    }
+    return;
+  }
+  const drag = lightboxState.drag;
+  if (drag?.kind !== 'touch') return;
   if (event.touches.length > 0) return;
   const touch = event.changedTouches?.[0];
   if (touch) moveLightboxDrag(touch.clientX, touch.clientY);
+  const wasTap = !drag.moved && touch && event.target?.closest?.('.lightbox-img');
   endLightboxDrag(false);
+  if (wasTap) {
+    const now = performance.now();
+    const prev = lightboxState.lastTap;
+    if (
+      prev &&
+      now - prev.time <= LIGHTBOX_DOUBLE_TAP_MS &&
+      Math.hypot(touch.clientX - prev.x, touch.clientY - prev.y) <= LIGHTBOX_DOUBLE_TAP_DIST_PX
+    ) {
+      lightboxState.lastTap = null;
+      lightboxState.lastTouchZoomAt = now;
+      armLightboxClickSuppression();
+      toggleLightboxZoomAtPoint(touch.clientX, touch.clientY);
+    } else {
+      lightboxState.lastTap = { time: now, x: touch.clientX, y: touch.clientY };
+    }
+  }
 });
 
 lightboxStage.addEventListener('touchcancel', () => {
+  lightboxState.pinch = null;
+  lightboxStage.classList.remove('is-zoom-interacting');
   if (lightboxState.drag?.kind !== 'touch') return;
   endLightboxDrag(true);
+});
+
+// Mouse wheel / trackpad pinch zoom around the cursor.
+lightboxStage.addEventListener(
+  'wheel',
+  (event) => {
+    if (!lightboxState.open) return;
+    if (isLightboxControlTarget(event.target)) return;
+    event.preventDefault();
+    const intensity = event.ctrlKey ? 0.01 : 0.002;
+    const factor = Math.exp(-event.deltaY * intensity);
+    const nextScale = lightboxState.zoom.scale * factor;
+    setLightboxZoomAtPoint(nextScale, event.clientX, event.clientY, { interactive: true });
+  },
+  { passive: false },
+);
+
+// Double-click toggles zoom around the clicked point.
+lightboxStage.addEventListener('dblclick', (event) => {
+  if (!lightboxState.open) return;
+  if (isLightboxControlTarget(event.target)) return;
+  if (!event.target?.closest?.('.lightbox-img')) return;
+  if (performance.now() - lightboxState.lastTouchZoomAt < 500) return;
+  event.preventDefault();
+  toggleLightboxZoomAtPoint(event.clientX, event.clientY);
 });
 
 // Mouse / pen drag. Window listeners are attached per gesture and always removed on release,
