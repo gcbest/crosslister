@@ -120,10 +120,13 @@ const lightboxNext = document.getElementById('lightbox-next');
 const lightboxZoomOut = document.getElementById('lightbox-zoom-out');
 const lightboxZoomReset = document.getElementById('lightbox-zoom-reset');
 const lightboxZoomIn = document.getElementById('lightbox-zoom-in');
+const lightboxCrop = document.getElementById('lightbox-crop');
 const cameraOverlay = document.getElementById('camera-overlay');
+const cropOverlay = document.getElementById('crop-overlay');
 const toastContainer = document.getElementById('toast-container');
 
 let activeCameraClose = null;
+let activeCropClose = null;
 
 // ---- Utilities ----------------------------------------------------------------------------------
 
@@ -1387,6 +1390,9 @@ function updateLightboxUi() {
   lightboxPrev.disabled = index === 0;
   lightboxNext.disabled = index === total - 1;
   lightboxCaption.textContent = current.caption || '';
+  if (lightboxCrop) {
+    lightboxCrop.classList.toggle('hidden', typeof current.onCrop !== 'function');
+  }
   Array.from(lightboxTrack.children).forEach((slide, slideIndex) => {
     slide.setAttribute('aria-hidden', slideIndex === index ? 'false' : 'true');
     if (shouldLoadLightboxSlide(slideIndex, index)) {
@@ -1522,7 +1528,7 @@ function endLightboxDrag(cancelled = false) {
 }
 
 function onLightboxKeydown(event) {
-  if (!lightboxState.open || event.defaultPrevented) return;
+  if (!lightboxState.open || event.defaultPrevented || activeCropClose) return;
   if (event.metaKey || event.ctrlKey || event.altKey) return;
   if (event.key === 'Escape') {
     event.preventDefault();
@@ -1553,6 +1559,7 @@ function normalizeLightboxItems(itemsOrUrl, startIndexOrCaption) {
         url: String(item.url),
         caption: item.caption ? String(item.caption) : '',
         alt: item.alt ? String(item.alt) : '',
+        ...(typeof item.onCrop === 'function' ? { onCrop: item.onCrop } : {}),
       }));
     const requested = Number(startIndexOrCaption);
     return { items, startIndex: Number.isFinite(requested) ? Math.trunc(requested) : 0 };
@@ -1631,6 +1638,7 @@ function closeLightbox() {
   lightboxTrack.replaceChildren();
   lightboxCounter.textContent = '';
   lightboxCaption.textContent = '';
+  if (lightboxCrop) lightboxCrop.classList.add('hidden');
 
   const wasOpen = lightboxState.open;
   const returnFocus = lightboxState.returnFocus;
@@ -1654,6 +1662,13 @@ lightboxNext.addEventListener('click', () => stepLightbox(1));
 lightboxZoomOut?.addEventListener('click', () => stepLightboxZoom(-LIGHTBOX_ZOOM_STEP));
 lightboxZoomReset?.addEventListener('click', () => applyLightboxZoom(1, 0, 0, { interactive: false }));
 lightboxZoomIn?.addEventListener('click', () => stepLightboxZoom(LIGHTBOX_ZOOM_STEP));
+lightboxCrop?.addEventListener('click', () => {
+  if (!lightboxState.open) return;
+  const current = lightboxState.items[lightboxState.index];
+  if (typeof current?.onCrop === 'function') {
+    current.onCrop(lightboxState.index);
+  }
+});
 
 // A new gesture anywhere in the lightbox starts fresh, so a stale suppression never eats a real tap.
 lightbox.addEventListener('pointerdown', () => {
@@ -1850,6 +1865,521 @@ lightboxStage.addEventListener('pointerdown', (event) => {
     window.removeEventListener('pointercancel', onCancel);
   };
 });
+
+// ---- Photo Cropper ------------------------------------------------------------------------------
+
+const CROP_ASPECT_PRESETS = [
+  { label: 'Free', ratio: null },
+  { label: '1:1', ratio: 1 },
+  { label: '4:3', ratio: 4 / 3 },
+  { label: '3:4', ratio: 3 / 4 },
+  { label: '4:5', ratio: 4 / 5 },
+  { label: '16:9', ratio: 16 / 9 },
+];
+
+function isCroppablePhotoName(name) {
+  if (!name || typeof name !== 'string') return false;
+  return !/\.gif$/i.test(name.trim());
+}
+
+function clamp01(value) {
+  return Math.min(1, Math.max(0, value));
+}
+
+function updateLightboxSlideImage(index, nextUrl, nextCaption) {
+  if (!lightboxState.open || index < 0 || index >= lightboxState.items.length) return;
+  const item = lightboxState.items[index];
+  item.url = nextUrl;
+  if (typeof nextCaption === 'string') item.caption = nextCaption;
+  const slide = lightboxTrack.children[index];
+  const img = slide?.querySelector('img');
+  if (img) {
+    img.dataset.src = nextUrl;
+    img.classList.remove('is-loaded');
+    attachLightboxImageLoadState(img);
+    img.src = nextUrl;
+    if (img.complete && img.naturalWidth > 0) img.classList.add('is-loaded');
+  }
+  if (index === lightboxState.index && typeof nextCaption === 'string') {
+    lightboxCaption.textContent = nextCaption;
+  }
+}
+
+function fitAspectBox(normW, normH, aspectRatio, naturalWidth, naturalHeight) {
+  const natRatio = naturalWidth / naturalHeight;
+  const targetNormRatio = aspectRatio / natRatio;
+  let w = normW;
+  let h = w / targetNormRatio;
+  if (h > normH) {
+    h = normH;
+    w = h * targetNormRatio;
+  }
+  if (w > 1) {
+    w = 1;
+    h = w / targetNormRatio;
+  }
+  if (h > 1) {
+    h = 1;
+    w = h * targetNormRatio;
+  }
+  return { w: clamp01(w), h: clamp01(h) };
+}
+
+function openPhotoCropper({ src, filename, mimeType, title = 'Crop Photo', onSave }) {
+  if (!cropOverlay || !src || typeof onSave !== 'function') return;
+  if (activeCropClose) activeCropClose();
+
+  const returnFocus = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
+  let closed = false;
+  let saving = false;
+  let activeRatio = null;
+  let naturalWidth = 0;
+  let naturalHeight = 0;
+  let displayW = 0;
+  let displayH = 0;
+  let crop = { x: 0, y: 0, w: 1, h: 1 };
+  let drag = null;
+
+  const dimsEl = el('span', { className: 'crop-dims', text: 'Loading…' });
+  const stageEl = el('div', { className: 'crop-stage' });
+  const frameEl = el('div', { className: 'crop-frame hidden' });
+  const imgEl = el('img', {
+    className: 'crop-image',
+    src,
+    alt: filename || 'Photo to crop',
+    draggable: false,
+  });
+  const cropBoxEl = el('div', { className: 'crop-box' });
+  const gridEl = el('div', { className: 'crop-grid' });
+  const handleDirs = ['nw', 'ne', 'sw', 'se', 'n', 's', 'w', 'e'];
+  const handles = handleDirs.map((dir) =>
+    el('button', {
+      type: 'button',
+      className: `crop-handle crop-handle-${dir}`,
+      dataset: { dir },
+      ariaLabel: `Resize crop ${dir}`,
+    }),
+  );
+  cropBoxEl.append(gridEl, ...handles);
+  frameEl.append(imgEl, cropBoxEl);
+
+  const loadingEl = el('p', { className: 'crop-loading', text: 'Loading photo…' });
+  stageEl.append(loadingEl, frameEl);
+
+  const aspectBtns = [];
+  const aspectRow = el('div', { className: 'crop-aspect-row', role: 'group', ariaLabel: 'Aspect ratio' });
+
+  const resetBtn = el('button', { type: 'button', className: 'btn btn-ghost btn-sm', text: 'Reset', disabled: true });
+  const cancelBtn = el('button', { type: 'button', className: 'btn btn-secondary btn-sm', text: 'Cancel' });
+  const saveBtn = el('button', { type: 'button', className: 'btn btn-primary btn-sm', text: 'Save Crop', disabled: true });
+
+  const setSaving = (nextSaving) => {
+    saving = nextSaving;
+    cancelBtn.disabled = nextSaving;
+    resetBtn.disabled = nextSaving || !naturalWidth;
+    saveBtn.disabled = nextSaving || !naturalWidth;
+    saveBtn.textContent = nextSaving ? 'Saving…' : 'Save Crop';
+    for (const btn of aspectBtns) btn.disabled = nextSaving || !naturalWidth;
+  };
+
+  const renderCropBox = () => {
+    if (!naturalWidth || !naturalHeight || !displayW || !displayH) return;
+    cropBoxEl.style.left = `${crop.x * displayW}px`;
+    cropBoxEl.style.top = `${crop.y * displayH}px`;
+    cropBoxEl.style.width = `${crop.w * displayW}px`;
+    cropBoxEl.style.height = `${crop.h * displayH}px`;
+    const pxW = Math.max(1, Math.round(crop.w * naturalWidth));
+    const pxH = Math.max(1, Math.round(crop.h * naturalHeight));
+    dimsEl.textContent = `${pxW} × ${pxH} px`;
+  };
+
+  const layoutFrame = () => {
+    if (!naturalWidth || !naturalHeight || closed) return;
+    const availW = Math.max(120, stageEl.clientWidth - 40);
+    const availH = Math.max(120, stageEl.clientHeight - 40);
+    const scale = Math.min(availW / naturalWidth, availH / naturalHeight, 1);
+    displayW = Math.max(1, Math.round(naturalWidth * scale));
+    displayH = Math.max(1, Math.round(naturalHeight * scale));
+    imgEl.style.width = `${displayW}px`;
+    imgEl.style.height = `${displayH}px`;
+    frameEl.style.width = `${displayW}px`;
+    frameEl.style.height = `${displayH}px`;
+    renderCropBox();
+  };
+
+  const applyAspectPreset = (ratio) => {
+    activeRatio = ratio;
+    for (const btn of aspectBtns) {
+      const btnRatio = btn.dataset.ratio === '' ? null : Number(btn.dataset.ratio);
+      btn.classList.toggle('active', btnRatio === ratio);
+    }
+    if (!naturalWidth || !naturalHeight) return;
+    if (ratio === null) {
+      renderCropBox();
+      return;
+    }
+    const cx = crop.x + crop.w / 2;
+    const cy = crop.y + crop.h / 2;
+    const fitted = fitAspectBox(crop.w, crop.h, ratio, naturalWidth, naturalHeight);
+    const nextW = fitted.w;
+    const nextH = fitted.h;
+    crop = {
+      x: Math.min(1 - nextW, Math.max(0, cx - nextW / 2)),
+      y: Math.min(1 - nextH, Math.max(0, cy - nextH / 2)),
+      w: nextW,
+      h: nextH,
+    };
+    renderCropBox();
+  };
+
+  for (const preset of CROP_ASPECT_PRESETS) {
+    const btn = el('button', {
+      type: 'button',
+      className: `crop-aspect-btn${preset.ratio === null ? ' active' : ''}`,
+      text: preset.label,
+      dataset: { ratio: preset.ratio === null ? '' : String(preset.ratio) },
+      disabled: true,
+      onClick: () => applyAspectPreset(preset.ratio),
+    });
+    aspectBtns.push(btn);
+    aspectRow.append(btn);
+  }
+
+  resetBtn.addEventListener('click', () => {
+    if (!naturalWidth || !naturalHeight || saving) return;
+    if (activeRatio === null) {
+      crop = { x: 0, y: 0, w: 1, h: 1 };
+    } else {
+      const fitted = fitAspectBox(1, 1, activeRatio, naturalWidth, naturalHeight);
+      crop = { x: (1 - fitted.w) / 2, y: (1 - fitted.h) / 2, w: fitted.w, h: fitted.h };
+    }
+    renderCropBox();
+  });
+
+  const onPointerMove = (event) => {
+    if (!drag || event.pointerId !== drag.pointerId || !displayW || !displayH) return;
+    event.preventDefault();
+    const dx = (event.clientX - drag.startX) / displayW;
+    const dy = (event.clientY - drag.startY) / displayH;
+    const start = drag.startCrop;
+    const minW = Math.min(1, Math.max(16 / naturalWidth, 32 / displayW));
+    const minH = Math.min(1, Math.max(16 / naturalHeight, 32 / displayH));
+
+    if (drag.mode === 'move') {
+      crop = {
+        x: Math.min(1 - start.w, Math.max(0, start.x + dx)),
+        y: Math.min(1 - start.h, Math.max(0, start.y + dy)),
+        w: start.w,
+        h: start.h,
+      };
+      renderCropBox();
+      return;
+    }
+
+    let left = start.x;
+    let right = start.x + start.w;
+    let top = start.y;
+    let bottom = start.y + start.h;
+    const dir = drag.mode;
+
+    if (dir.includes('w')) left = Math.min(right - minW, Math.max(0, start.x + dx));
+    if (dir.includes('e')) right = Math.max(left + minW, Math.min(1, start.x + start.w + dx));
+    if (dir.includes('n')) top = Math.min(bottom - minH, Math.max(0, start.y + dy));
+    if (dir.includes('s')) bottom = Math.max(top + minH, Math.min(1, start.y + start.h + dy));
+
+    let nextW = right - left;
+    let nextH = bottom - top;
+
+    if (activeRatio !== null) {
+      const targetNormRatio = activeRatio / (naturalWidth / naturalHeight);
+      const isVerticalEdge = dir === 'n' || dir === 's';
+      const isHorizontalEdge = dir === 'w' || dir === 'e';
+      if (isVerticalEdge) {
+        nextW = nextH * targetNormRatio;
+        const cx = (start.x + start.x + start.w) / 2;
+        if (nextW > 1) {
+          nextW = 1;
+          nextH = nextW / targetNormRatio;
+        }
+        left = Math.min(1 - nextW, Math.max(0, cx - nextW / 2));
+        right = left + nextW;
+        if (dir.includes('n')) top = bottom - nextH;
+        else bottom = top + nextH;
+      } else if (isHorizontalEdge) {
+        nextH = nextW / targetNormRatio;
+        const cy = (start.y + start.y + start.h) / 2;
+        if (nextH > 1) {
+          nextH = 1;
+          nextW = nextH * targetNormRatio;
+        }
+        top = Math.min(1 - nextH, Math.max(0, cy - nextH / 2));
+        bottom = top + nextH;
+        if (dir.includes('w')) left = right - nextW;
+        else right = left + nextW;
+      } else {
+        nextH = nextW / targetNormRatio;
+        if (dir.includes('n')) {
+          if (bottom - nextH < 0) {
+            nextH = bottom;
+            nextW = nextH * targetNormRatio;
+          }
+          top = bottom - nextH;
+        } else {
+          if (top + nextH > 1) {
+            nextH = 1 - top;
+            nextW = nextH * targetNormRatio;
+          }
+          bottom = top + nextH;
+        }
+        if (dir.includes('w')) {
+          left = Math.max(0, right - nextW);
+        } else {
+          right = Math.min(1, left + nextW);
+        }
+      }
+      if (right - left < minW || bottom - top < minH) {
+        renderCropBox();
+        return;
+      }
+    }
+
+    crop = {
+      x: clamp01(left),
+      y: clamp01(top),
+      w: Math.min(1 - clamp01(left), Math.max(minW, right - left)),
+      h: Math.min(1 - clamp01(top), Math.max(minH, bottom - top)),
+    };
+    renderCropBox();
+  };
+
+  const endDrag = () => {
+    if (!drag) return;
+    drag = null;
+    window.removeEventListener('pointermove', onPointerMove);
+    window.removeEventListener('pointerup', endDrag);
+    window.removeEventListener('pointercancel', endDrag);
+  };
+
+  const startDrag = (event, mode) => {
+    if (saving || !naturalWidth || event.button > 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    drag = {
+      pointerId: event.pointerId,
+      mode,
+      startX: event.clientX,
+      startY: event.clientY,
+      startCrop: { ...crop },
+    };
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', endDrag);
+    window.addEventListener('pointercancel', endDrag);
+  };
+
+  cropBoxEl.addEventListener('pointerdown', (event) => {
+    const handle = event.target?.closest?.('.crop-handle');
+    startDrag(event, handle ? handle.dataset.dir : 'move');
+  });
+
+  const onKeydown = (event) => {
+    if (event.key === 'Escape' && !saving) {
+      event.preventDefault();
+      close();
+    }
+  };
+
+  const onResize = () => layoutFrame();
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    endDrag();
+    window.removeEventListener('resize', onResize);
+    document.removeEventListener('keydown', onKeydown);
+    cropOverlay.classList.add('hidden');
+    cropOverlay.replaceChildren();
+    document.body.classList.remove('crop-open');
+    if (activeCropClose === close) activeCropClose = null;
+    if (returnFocus && typeof returnFocus.focus === 'function') {
+      try {
+        returnFocus.focus({ preventScroll: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+
+  cancelBtn.addEventListener('click', () => {
+    if (!saving) close();
+  });
+
+  saveBtn.addEventListener('click', async () => {
+    if (saving || !naturalWidth || !naturalHeight) return;
+    const sx = Math.max(0, Math.min(naturalWidth - 1, Math.round(crop.x * naturalWidth)));
+    const sy = Math.max(0, Math.min(naturalHeight - 1, Math.round(crop.y * naturalHeight)));
+    const sw = Math.max(1, Math.min(naturalWidth - sx, Math.round(crop.w * naturalWidth)));
+    const sh = Math.max(1, Math.min(naturalHeight - sy, Math.round(crop.h * naturalHeight)));
+
+    setSaving(true);
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = sw;
+      canvas.height = sh;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Could not initialize canvas.');
+      ctx.drawImage(imgEl, sx, sy, sw, sh, 0, 0, sw, sh);
+
+      const isPng = mimeType === 'image/png' || /\.png$/i.test(filename || '');
+      const outType = isPng ? 'image/png' : 'image/jpeg';
+      const outExt = isPng ? 'png' : 'jpg';
+      const blob = await new Promise((resolve, reject) => {
+        canvas.toBlob(
+          (result) => (result ? resolve(result) : reject(new Error('Could not encode cropped image.'))),
+          outType,
+          isPng ? undefined : 0.92,
+        );
+      });
+      const baseName = (filename || 'photo').replace(/\.[^.]*$/, '');
+      const outName = `${baseName || 'photo'}.${outExt}`;
+      const file = new File([blob], outName, { type: outType, lastModified: Date.now() });
+      const ok = await onSave(file);
+      if (ok !== false) close();
+    } catch (error) {
+      showToast(error?.message || 'Could not crop photo.', 'error');
+    } finally {
+      if (!closed) setSaving(false);
+    }
+  });
+
+  activeCropClose = close;
+  cropOverlay.replaceChildren(
+    el('div', { className: 'crop-topbar' }, [
+      el('div', { className: 'crop-title-group' }, [
+        el('h2', { className: 'crop-title', text: title }),
+        dimsEl,
+      ]),
+      el('button', {
+        type: 'button',
+        className: 'btn btn-ghost btn-sm',
+        text: 'Close',
+        onClick: () => {
+          if (!saving) close();
+        },
+      }),
+    ]),
+    stageEl,
+    el('div', { className: 'crop-controls' }, [
+      aspectRow,
+      el('div', { className: 'crop-actions' }, [
+        resetBtn,
+        el('div', { className: 'row', style: 'gap:8px;margin-left:auto' }, [cancelBtn, saveBtn]),
+      ]),
+    ]),
+  );
+  cropOverlay.classList.remove('hidden');
+  document.body.classList.add('crop-open');
+  document.addEventListener('keydown', onKeydown);
+  window.addEventListener('resize', onResize);
+
+  const onReady = () => {
+    if (closed) return;
+    naturalWidth = imgEl.naturalWidth;
+    naturalHeight = imgEl.naturalHeight;
+    if (!naturalWidth || !naturalHeight) {
+      loadingEl.className = 'crop-error';
+      loadingEl.textContent = 'Could not load photo dimensions.';
+      return;
+    }
+    loadingEl.classList.add('hidden');
+    frameEl.classList.remove('hidden');
+    resetBtn.disabled = false;
+    saveBtn.disabled = false;
+    for (const btn of aspectBtns) btn.disabled = false;
+    layoutFrame();
+    try {
+      saveBtn.focus({ preventScroll: true });
+    } catch {
+      /* ignore */
+    }
+  };
+
+  imgEl.addEventListener('load', onReady, { once: true });
+  imgEl.addEventListener(
+    'error',
+    () => {
+      if (closed) return;
+      loadingEl.className = 'crop-error';
+      loadingEl.textContent = 'Could not load photo for cropping.';
+    },
+    { once: true },
+  );
+  if (imgEl.complete && imgEl.naturalWidth > 0) onReady();
+}
+
+function cropListingPhoto(listingId, photo, lightboxIndex = null) {
+  if (!isCroppablePhotoName(photo.filename)) {
+    showToast('GIF images cannot be cropped.', 'error');
+    return;
+  }
+  openPhotoCropper({
+    src: photo.url,
+    filename: photo.filename,
+    title: `Crop photo ${photo.index}`,
+    onSave: async (file) => {
+      const fd = new FormData();
+      fd.append('photo', file, file.name);
+      const res = await api(`/api/listings/${encodeURIComponent(listingId)}/photos/${encodeURIComponent(photo.filename)}`, {
+        method: 'PUT',
+        body: fd,
+      });
+      const updated = res.listing;
+      if (updated) {
+        const merged = state.listings.map((item) => (item.id === updated.id ? updated : item));
+        applyListings(merged);
+        const r = route();
+        if (r.name === 'detail' && r.id === listingId) {
+          refreshPhotosCardInPlace(updated);
+        }
+        if (lightboxIndex !== null) {
+          const nextPhoto = updated.photos[photo.index - 1];
+          if (nextPhoto) {
+            updateLightboxSlideImage(lightboxIndex, nextPhoto.url, `${nextPhoto.index}. ${nextPhoto.filename}`);
+            if (lightboxState.items[lightboxIndex]) {
+              lightboxState.items[lightboxIndex].onCrop = (idx) => cropListingPhoto(listingId, nextPhoto, idx);
+            }
+          }
+        }
+      }
+      showToast('Photo cropped.', 'success');
+      return true;
+    },
+  });
+}
+
+function cropLocalPhoto(item, rerender, label, lightboxIndex = null) {
+  if (!isCroppablePhotoName(item.file?.name)) {
+    showToast('GIF images cannot be cropped.', 'error');
+    return;
+  }
+  openPhotoCropper({
+    src: item.previewUrl,
+    filename: item.file.name,
+    mimeType: item.file.type,
+    title: label ? `Crop ${label}` : 'Crop Photo',
+    onSave: async (file) => {
+      const prevUrl = item.previewUrl;
+      item.file = file;
+      item.previewUrl = URL.createObjectURL(file);
+      if (lightboxIndex !== null) {
+        updateLightboxSlideImage(lightboxIndex, item.previewUrl, `${label || file.name}`);
+      }
+      if (prevUrl) URL.revokeObjectURL(prevUrl);
+      rerender();
+      showToast('Photo cropped.', 'success');
+      return true;
+    },
+  });
+}
 
 // ---- Multi-Shot In-App Camera -------------------------------------------------------------------
 
@@ -4014,7 +4544,14 @@ function renderCreatePhotosForm() {
             draggable: false,
             onClick: () =>
               openLightbox(
-                state.createFiles.map((f, i) => ({ url: f.previewUrl, caption: `${i + 1}. ${f.file.name}`, alt: f.file.name })),
+                state.createFiles.map((f, i) => ({
+                  url: f.previewUrl,
+                  caption: `${i + 1}. ${f.file.name}`,
+                  alt: f.file.name,
+                  ...(isCroppablePhotoName(f.file.name)
+                    ? { onCrop: (idx) => cropLocalPhoto(f, renderCreateView, `${i + 1}. ${f.file.name}`, idx) }
+                    : {}),
+                })),
                 Math.max(0, state.createFiles.indexOf(item)),
               ),
           }),
@@ -4032,6 +4569,14 @@ function renderCreatePhotosForm() {
                   state.createFiles.unshift(picked);
                   renderCreateView();
                 },
+              })
+            : null,
+          isCroppablePhotoName(item.file.name)
+            ? el('button', {
+                type: 'button',
+                className: 'btn btn-secondary btn-xs',
+                text: 'Crop',
+                onClick: () => cropLocalPhoto(item, renderCreateView, `${index + 1}. ${item.file.name}`),
               })
             : null,
           el('button', {
@@ -4380,7 +4925,14 @@ function renderCreateLinkForm() {
             draggable: false,
             onClick: () =>
               openLightbox(
-                state.createLinkFiles.map((f, i) => ({ url: f.previewUrl, caption: `Extra photo ${i + 1}`, alt: f.file.name })),
+                state.createLinkFiles.map((f, i) => ({
+                  url: f.previewUrl,
+                  caption: `Extra photo ${i + 1}`,
+                  alt: f.file.name,
+                  ...(isCroppablePhotoName(f.file.name)
+                    ? { onCrop: (idx) => cropLocalPhoto(f, renderCreateView, `Extra photo ${i + 1}`, idx) }
+                    : {}),
+                })),
                 Math.max(0, state.createLinkFiles.indexOf(item)),
               ),
           }),
@@ -4388,6 +4940,14 @@ function renderCreateLinkForm() {
           canReorderExtra ? createPhotoDragHandle({ label: `Reorder extra photo ${index + 1}` }) : null,
         ]),
         el('div', { className: 'photo-tile-actions' }, [
+          isCroppablePhotoName(item.file.name)
+            ? el('button', {
+                type: 'button',
+                className: 'btn btn-secondary btn-xs',
+                text: 'Crop',
+                onClick: () => cropLocalPhoto(item, renderCreateView, `Extra photo ${index + 1}`),
+              })
+            : null,
           el('button', {
             type: 'button',
             className: 'btn btn-danger btn-xs',
@@ -5420,7 +5980,14 @@ function renderPhotosCard(listing) {
               draggable: false,
               onClick: () =>
                 openLightbox(
-                  listing.photos.map((p) => ({ url: p.url, caption: `${p.index}. ${p.filename}`, alt: p.filename })),
+                  listing.photos.map((p) => ({
+                    url: p.url,
+                    caption: `${p.index}. ${p.filename}`,
+                    alt: p.filename,
+                    ...(canManageExisting && isCroppablePhotoName(p.filename)
+                      ? { onCrop: (idx) => cropListingPhoto(listing.id, p, idx) }
+                      : {}),
+                  })),
                   Math.max(0, listing.photos.indexOf(photo)),
                 ),
             }),
@@ -5441,6 +6008,15 @@ function renderPhotosCard(listing) {
                       text: 'Cover',
                       disabled: isSavingOrder,
                       onClick: () => sendCommand(listing.id, `cover ${photo.index}`),
+                    })
+                  : null,
+                isCroppablePhotoName(photo.filename)
+                  ? el('button', {
+                      type: 'button',
+                      className: 'btn btn-secondary btn-xs',
+                      text: 'Crop',
+                      disabled: isSavingOrder,
+                      onClick: () => cropListingPhoto(listing.id, photo),
                     })
                   : null,
                 listing.photos.length > 1

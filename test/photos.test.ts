@@ -5,7 +5,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { optimizeExistingPhotos } from '../scripts/optimize-photos.ts';
 import { closedAtMs } from '../src/app.ts';
-import { ensurePhotoThumbnail, optimizePhoto, removePhotoThumbnail, savePhotoBuffers, savePhotos, thumbnailPath } from '../src/photos.ts';
+import { croppedPhotoFilename, ensurePhotoThumbnail, optimizePhoto, removePhotoThumbnail, savePhotoBuffers, savePhotos, thumbnailPath } from '../src/photos.ts';
 import { ListingStore } from '../src/store.ts';
 import type { Listing } from '../src/types.ts';
 import { harness, makeListing, platform, tempDir } from './helpers.ts';
@@ -393,4 +393,11 @@ test('pruneClosedPhotos deletes cached thumbnails for pruned non-cover photos wh
   assert.equal(existsSync(coverThumb), true);
   assert.equal(existsSync(extra), false);
   assert.equal(existsSync(extraThumb), false);
+});
+
+test('croppedPhotoFilename preserves numeric prefix, replaces prior crop token, and updates extension', () => {
+  assert.equal(croppedPhotoFilename('01-my-shirt.jpg', 'image/jpeg', 'a1b2c3'), '01-my-shirt-crop-a1b2c3.jpg');
+  assert.equal(croppedPhotoFilename('01-my-shirt-crop-a1b2c3.jpg', 'image/png', 'd4e5f6'), '01-my-shirt-crop-d4e5f6.png');
+  assert.equal(croppedPhotoFilename('../02-Hat (Large).WEBP', 'image/jpeg', '123456'), '02-hat-large-crop-123456.jpg');
+  assert.equal(croppedPhotoFilename('plain.png', 'image/jpeg', 'abcdef'), 'plain-crop-abcdef.jpg');
 });

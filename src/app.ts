@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { rm, rmdir, stat } from 'node:fs/promises';
+import { mkdir, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   applyDraftEdits,
@@ -13,7 +13,7 @@ import { cleanTitle, normalizeDescriptionText, parseCondition, parsePrice, parse
 import { channelHelp, draftMessage, isOpen, listingStage, photoList, platformLines } from './messages.ts';
 import type { AlertNotifier } from './notifications.ts';
 import { OpencodeShutdownError } from './opencode.ts';
-import { nextPhotoIndex, removePhotoThumbnail, savePhotoBuffers, savePhotos } from './photos.ts';
+import { croppedPhotoFilename, nextPhotoIndex, optimizePhoto, removePhotoThumbnail, savePhotoBuffers, savePhotos } from './photos.ts';
 import type { PhotoOptimizeOptions, UploadedPhoto } from './photos.ts';
 import { MAX_VIDEOS_PER_LISTING, nextVideoIndex, saveVideoBuffers } from './videos.ts';
 import type { UploadedVideo } from './videos.ts';
@@ -1031,6 +1031,130 @@ export class App {
           ? `Reply "update" to sync the photos on ${formatPlatformList(onSite)}.`
           : 'These will be used when you reply "go".';
       await this.#say(`${photoList(updated.photos)}\n${next}`, updated.id);
+      result = { listing: updated };
+    });
+    return result;
+  }
+
+  /** Replaces an existing listing photo (e.g. with a cropped version) under a fresh filename so caches update immediately. */
+  async replaceListingPhoto(
+    listingId: string,
+    filename: string,
+    photo: UploadedPhoto,
+  ): Promise<{ listing?: Listing; error?: string; statusCode?: number }> {
+    if (!filename || filename.includes('/') || filename.includes('\\') || filename.includes('..') || filename.includes('\0')) {
+      return { error: 'Invalid photo filename.', statusCode: 400 };
+    }
+    const initial = this.#deps.store.get(listingId);
+    if (!initial) return { error: 'Listing not found.', statusCode: 404 };
+    let result: { listing?: Listing; error?: string; statusCode?: number } = {};
+    await this.#inListing(listingId, async () => {
+      const current = this.#deps.store.get(listingId);
+      if (!current) {
+        result = { error: 'Listing not found.', statusCode: 404 };
+        return;
+      }
+      if (current.status === 'drafting') {
+        result = {
+          error: current.importFrom ? 'Still importing. One moment.' : 'Still drafting. One moment.',
+          statusCode: 409,
+        };
+        return;
+      }
+      if (current.status === 'publishing') {
+        result = { error: 'Already publishing.', statusCode: 409 };
+        return;
+      }
+      if (isUpdating(current)) {
+        result = { error: 'Already updating.', statusCode: 409 };
+        return;
+      }
+      if (['sold', 'delisted', 'cancelled'].includes(current.status)) {
+        result = { error: `This listing is ${current.status}.`, statusCode: 409 };
+        return;
+      }
+      const existingIndex = current.photos.findIndex((file) => path.basename(file) === filename);
+      if (existingIndex === -1) {
+        result = { error: 'Photo not found.', statusCode: 404 };
+        return;
+      }
+      const directory = path.join(this.#options.dataDir, 'photos', current.id);
+      await mkdir(directory, { recursive: true });
+      const targetPath = path.join(directory, croppedPhotoFilename(filename, photo.contentType));
+      let savedFile = targetPath;
+      try {
+        await writeFile(targetPath, photo.data);
+        savedFile = (await optimizePhoto(targetPath, this.#photoOptimizeOptions(), this.#deps.log)).file;
+      } catch (error) {
+        await rm(targetPath, { force: true }).catch(() => {});
+        const reason = error instanceof Error ? error.message : String(error);
+        result = { error: `Could not save cropped photo: ${reason}`, statusCode: 500 };
+        return;
+      }
+      let replaced = false;
+      let rejectedReason = '';
+      let rejectedStatus = 409;
+      let oldFile = '';
+      let replacedIndex = existingIndex;
+      let onSite: Platform[] = [];
+      let updated: Listing;
+      try {
+        updated = await this.#deps.store.update(current.id, (entry) => {
+          if (entry.status === 'drafting') {
+            rejectedReason = entry.importFrom ? 'Still importing. One moment.' : 'Still drafting. One moment.';
+            return;
+          }
+          if (entry.status === 'publishing') {
+            rejectedReason = 'Already publishing.';
+            return;
+          }
+          if (isUpdating(entry)) {
+            rejectedReason = 'Already updating.';
+            return;
+          }
+          if (['sold', 'delisted', 'cancelled'].includes(entry.status)) {
+            rejectedReason = `This listing is ${entry.status}.`;
+            return;
+          }
+          const idx = entry.photos.findIndex((file) => path.basename(file) === filename);
+          if (idx === -1) {
+            rejectedReason = 'Photo not found.';
+            rejectedStatus = 404;
+            return;
+          }
+          oldFile = entry.photos[idx]!;
+          replacedIndex = idx;
+          entry.photos[idx] = savedFile;
+          const tracked = listingPlatforms(entry, this.#platforms);
+          onSite = tracked.filter((platform) => ['published', 'draft'].includes(entry.platforms[platform]!.status));
+          for (const platform of onSite) {
+            const state = entry.platforms[platform];
+            if (state) state.photosDirty = true;
+          }
+          replaced = true;
+        });
+      } catch {
+        await rm(savedFile, { force: true }).catch(() => {});
+        await removePhotoThumbnail(savedFile);
+        result = { error: 'Listing not found.', statusCode: 404 };
+        return;
+      }
+      if (!replaced) {
+        await rm(savedFile, { force: true }).catch(() => {});
+        await removePhotoThumbnail(savedFile);
+        result = { error: rejectedReason || 'Could not replace photo right now.', statusCode: rejectedStatus };
+        return;
+      }
+      if (oldFile && oldFile !== savedFile && !updated.photos.includes(oldFile)) {
+        await rm(oldFile, { force: true }).catch(() => {});
+        await removePhotoThumbnail(oldFile);
+      }
+      this.#recordUserMessage(`Cropped photo ${replacedIndex + 1}`, updated.id);
+      const next =
+        onSite.length > 0
+          ? `Reply "update" to sync the photos on ${formatPlatformList(onSite)}.`
+          : 'These will be used when you reply "go".';
+      await this.#say(`Cropped photo ${replacedIndex + 1}.\n${next}`, updated.id);
       result = { listing: updated };
     });
     return result;

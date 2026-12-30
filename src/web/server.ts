@@ -794,14 +794,6 @@ export class WebServer {
       });
     }
 
-    // /api/listings/:id/photos/:filename
-    const photoMatch = /^\/api\/listings\/([^/]+)\/photos\/([^/]+)$/.exec(pathname);
-    if (photoMatch && (method === 'GET' || method === 'HEAD')) {
-      const listingId = safeDecode(photoMatch[1]!);
-      const filename = safeDecode(photoMatch[2]!);
-      return this.#servePhoto(req, res, method, listingId, filename, url.searchParams.get('size') ?? undefined);
-    }
-
     // /api/listings/:id/photos/order
     const photoOrderMatch = /^\/api\/listings\/([^/]+)\/photos\/order$/.exec(pathname);
     if (photoOrderMatch && method === 'PUT') {
@@ -812,6 +804,23 @@ export class WebServer {
         throw new HttpError(400, 'order must be an array of photo filenames.');
       }
       const outcome = await this.#options.app.reorderListingPhotos(listingId, order);
+      if (outcome.error) throw new HttpError(outcome.statusCode ?? 400, outcome.error);
+      return this.#sendJson(req, res, 200, { listing: serializeListing(outcome.listing!, this.#options.app.platforms) });
+    }
+
+    // /api/listings/:id/photos/:filename (GET/HEAD to serve, PUT to replace e.g. with a cropped version)
+    const photoMatch = /^\/api\/listings\/([^/]+)\/photos\/([^/]+)$/.exec(pathname);
+    if (photoMatch && (method === 'GET' || method === 'HEAD')) {
+      const listingId = safeDecode(photoMatch[1]!);
+      const filename = safeDecode(photoMatch[2]!);
+      return this.#servePhoto(req, res, method, listingId, filename, url.searchParams.get('size') ?? undefined);
+    }
+    if (photoMatch && method === 'PUT') {
+      const listingId = safeDecode(photoMatch[1]!);
+      const filename = safeDecode(photoMatch[2]!);
+      const { photos } = await parseMultipartUpload(req, { ...this.#options.uploadLimits, maxPhotos: 1, maxVideos: 0 });
+      if (photos.length === 0) throw new HttpError(400, 'Upload a cropped photo.');
+      const outcome = await this.#options.app.replaceListingPhoto(listingId, filename, photos[0]!);
       if (outcome.error) throw new HttpError(outcome.statusCode ?? 400, outcome.error);
       return this.#sendJson(req, res, 200, { listing: serializeListing(outcome.listing!, this.#options.app.platforms) });
     }

@@ -107,6 +107,7 @@
         <button id="lightbox-zoom-reset" type="button" class="lightbox-zoom-btn lightbox-zoom-level" aria-label="Reset zoom">100%</button>
         <button id="lightbox-zoom-in" type="button" class="lightbox-zoom-btn" aria-label="Zoom in">+</button>
       </div>
+      <button id="lightbox-crop" type="button" class="lightbox-crop-btn hidden" aria-label="Crop photo">Crop</button>
       <button id="lightbox-close" type="button" class="lightbox-close" aria-label="Close">&times;</button>
     </div>
     <div id="lightbox-stage" class="lightbox-stage">
@@ -123,6 +124,9 @@
 
   <!-- Multi-shot camera overlay -->
   <div id="camera-overlay" class="camera-overlay hidden" role="dialog" aria-modal="true" aria-label="Take multiple photos"></div>
+
+  <!-- Photo cropper overlay -->
+  <div id="crop-overlay" class="crop-overlay hidden" role="dialog" aria-modal="true" aria-label="Crop photo"></div>
 
   <script type="module" src="/app.js"></script>
 </body>

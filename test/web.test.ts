@@ -1434,6 +1434,113 @@ test('PUT /api/listings/:id/photos/order reorders photos, broadcasts SSE, enforc
   controller.abort();
 });
 
+test('PUT /api/listings/:id/photos/:filename replaces a photo with a fresh filename, marks published listings dirty, and ships crop UI', async (t) => {
+  const h = await webHarness(t);
+
+  const form = new FormData();
+  form.append('note', 'Vintage mug');
+  form.append('photos', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'first.jpg');
+  form.append('photos', new Blob([PNG_BYTES], { type: 'image/png' }), 'second.png');
+  const createdRes = await fetch(`${h.baseUrl}/api/listings`, { method: 'POST', body: form });
+  assert.equal(createdRes.status, 201);
+  const created = ((await createdRes.json()) as { listing: { id: string; photos: { filename: string; url: string }[] } }).listing;
+  const origFirst = created.photos[0]!.filename;
+  const origSecond = created.photos[1]!.filename;
+
+  // Reject while still drafting
+  const draftingForm = new FormData();
+  draftingForm.append('photo', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'cropped.jpg');
+  const draftingRes = await fetch(`${h.baseUrl}/api/listings/${created.id}/photos/${origFirst}`, {
+    method: 'PUT',
+    body: draftingForm,
+  });
+  assert.equal(draftingRes.status, 409);
+
+  // Move to review and replace first photo
+  await h.store.update(created.id, (entry) => {
+    entry.status = 'review';
+  });
+  const replaceForm = new FormData();
+  replaceForm.append('photo', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), origFirst);
+  const replaceRes = await fetch(`${h.baseUrl}/api/listings/${created.id}/photos/${origFirst}`, {
+    method: 'PUT',
+    body: replaceForm,
+  });
+  assert.equal(replaceRes.status, 200);
+  const replaced = ((await replaceRes.json()) as { listing: { photos: { index: number; filename: string; url: string }[] } }).listing;
+  assert.equal(replaced.photos.length, 2);
+  assert.notEqual(replaced.photos[0]!.filename, origFirst);
+  assert.match(replaced.photos[0]!.filename, /^01-.*-crop-[0-9a-f]{6}\.jpg$/);
+  assert.equal(replaced.photos[1]!.filename, origSecond);
+
+  // New photo is served; old photo is 404
+  const newGet = await fetch(`${h.baseUrl}${replaced.photos[0]!.url}`);
+  assert.equal(newGet.status, 200);
+  const oldGet = await fetch(`${h.baseUrl}/api/listings/${created.id}/photos/${origFirst}`);
+  assert.equal(oldGet.status, 404);
+
+  // Reject empty or unknown photo
+  const emptyRes = await fetch(`${h.baseUrl}/api/listings/${created.id}/photos/${replaced.photos[0]!.filename}`, {
+    method: 'PUT',
+    body: new FormData(),
+  });
+  assert.equal(emptyRes.status, 400);
+
+  const missingPhotoForm = new FormData();
+  missingPhotoForm.append('photo', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'crop.jpg');
+  const missingPhotoRes = await fetch(`${h.baseUrl}/api/listings/${created.id}/photos/nope.jpg`, {
+    method: 'PUT',
+    body: missingPhotoForm,
+  });
+  assert.equal(missingPhotoRes.status, 404);
+
+  // Published listing gets photosDirty = true on crop
+  await h.store.update(created.id, (entry) => {
+    entry.status = 'listed';
+    entry.platforms.ebay = {
+      status: 'published',
+      url: 'https://www.ebay.com/itm/123',
+      attempts: 1,
+      updatedAt: new Date().toISOString(),
+      photosDirty: false,
+    };
+  });
+  const liveForm = new FormData();
+  liveForm.append('photo', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'crop.jpg');
+  const liveRes = await fetch(`${h.baseUrl}/api/listings/${created.id}/photos/${replaced.photos[0]!.filename}`, {
+    method: 'PUT',
+    body: liveForm,
+  });
+  assert.equal(liveRes.status, 200);
+  const afterLive = h.store.get(created.id)!;
+  assert.equal(afterLive.platforms.ebay?.photosDirty, true);
+
+  // CSRF check
+  const csrfForm = new FormData();
+  csrfForm.append('photo', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'crop.jpg');
+  const csrfRes = await fetch(`${h.baseUrl}/api/listings/${created.id}/photos/${origSecond}`, {
+    method: 'PUT',
+    headers: { origin: 'https://evil.example' },
+    body: csrfForm,
+  });
+  assert.equal(csrfRes.status, 403);
+
+  // Web UI assets include cropper overlay, handlers, and styles
+  const html = await (await fetch(`${h.baseUrl}/`)).text();
+  assert.match(html, /id="crop-overlay"/);
+  assert.match(html, /id="lightbox-crop"/);
+
+  const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
+  assert.match(js, /function openPhotoCropper/);
+  assert.match(js, /function cropListingPhoto/);
+  assert.match(js, /function cropLocalPhoto/);
+
+  const css = await (await fetch(`${h.baseUrl}/styles.css`)).text();
+  assert.match(css, /\.crop-overlay/);
+  assert.match(css, /\.crop-box/);
+  assert.match(css, /\.lightbox-crop-btn/);
+});
+
 test('WebServer exposes matching uiVersion in HTML, cache-busted asset URLs, /api/state, and SSE state events', async (t) => {
   const h = await webHarness(t);
 

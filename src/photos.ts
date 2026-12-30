@@ -71,6 +71,26 @@ export function photoFilename(index: number, name: string, contentType: string):
   return `${String(index + 1).padStart(2, '0')}-${safe || 'photo'}.${extension || 'img'}`;
 }
 
+/**
+ * Generates a fresh, cache-busting filename for a cropped replacement of an existing photo,
+ * preserving its leading numeric prefix and stripping any prior `-crop-xxxxxx` suffix.
+ */
+export function croppedPhotoFilename(existingFilename: string, contentType: string, token?: string): string {
+  const baseName = path.posix.basename(existingFilename.replace(/\\/g, '/')).replace(/\.[^.]*$/, '');
+  const stripped = baseName.replace(/-crop-[0-9a-f]{6}$/i, '');
+  const prefixMatch = /^(\d+)-([\s\S]*)$/.exec(stripped);
+  const prefix = prefixMatch ? `${prefixMatch[1]}-` : '';
+  const body = (prefixMatch ? prefixMatch[2]! : stripped)
+    .normalize('NFKD')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+  const extension = EXTENSIONS[contentType] ?? contentType.replace(/^image\//, '').replace(/[^a-z0-9]/g, '').slice(0, 8);
+  const suffix = token ?? randomBytes(3).toString('hex');
+  return `${prefix}${body || 'photo'}-crop-${suffix}.${extension || 'jpg'}`;
+}
+
 /** Next 0-based index for appended photos, never colliding with existing numbered files. */
 export function nextPhotoIndex(existingPaths: string[]): number {
   let next = existingPaths.length;
