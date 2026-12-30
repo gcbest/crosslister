@@ -1882,6 +1882,37 @@ function isCroppablePhotoName(name) {
   return !/\.gif$/i.test(name.trim());
 }
 
+function createPhotoCropButton({ label, disabled = false, onClick }) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('class', 'photo-crop-icon');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('d', 'M6 2v14a2 2 0 0 0 2 2h14M18 22V8a2 2 0 0 0-2-2H2');
+  path.setAttribute('fill', 'none');
+  path.setAttribute('stroke', 'currentColor');
+  path.setAttribute('stroke-width', '2.2');
+  path.setAttribute('stroke-linecap', 'round');
+  path.setAttribute('stroke-linejoin', 'round');
+  svg.append(path);
+  return el(
+    'button',
+    {
+      type: 'button',
+      className: 'photo-crop-btn',
+      title: 'Crop photo',
+      ariaLabel: label || 'Crop photo',
+      disabled,
+      onClick: (event) => {
+        event.stopPropagation();
+        onClick(event);
+      },
+    },
+    [svg],
+  );
+}
+
 function clamp01(value) {
   return Math.min(1, Math.max(0, value));
 }
@@ -4557,6 +4588,12 @@ function renderCreatePhotosForm() {
           }),
           el('span', { className: `photo-badge${index === 0 ? ' cover' : ''}`, text: index === 0 ? '1 Cover' : String(index + 1) }),
           canReorder ? createPhotoDragHandle({ label: `Reorder photo ${index + 1}` }) : null,
+          !canReorder && isCroppablePhotoName(item.file.name)
+            ? createPhotoCropButton({
+                label: `Crop photo ${index + 1}`,
+                onClick: () => cropLocalPhoto(item, renderCreateView, `${index + 1}. ${item.file.name}`),
+              })
+            : null,
         ]),
         el('div', { className: 'photo-tile-actions' }, [
           index > 0
@@ -4569,14 +4606,6 @@ function renderCreatePhotosForm() {
                   state.createFiles.unshift(picked);
                   renderCreateView();
                 },
-              })
-            : null,
-          isCroppablePhotoName(item.file.name)
-            ? el('button', {
-                type: 'button',
-                className: 'btn btn-secondary btn-xs',
-                text: 'Crop',
-                onClick: () => cropLocalPhoto(item, renderCreateView, `${index + 1}. ${item.file.name}`),
               })
             : null,
           el('button', {
@@ -4938,16 +4967,14 @@ function renderCreateLinkForm() {
           }),
           el('span', { className: 'photo-badge', text: String(index + 1) }),
           canReorderExtra ? createPhotoDragHandle({ label: `Reorder extra photo ${index + 1}` }) : null,
-        ]),
-        el('div', { className: 'photo-tile-actions' }, [
-          isCroppablePhotoName(item.file.name)
-            ? el('button', {
-                type: 'button',
-                className: 'btn btn-secondary btn-xs',
-                text: 'Crop',
+          !canReorderExtra && isCroppablePhotoName(item.file.name)
+            ? createPhotoCropButton({
+                label: `Crop extra photo ${index + 1}`,
                 onClick: () => cropLocalPhoto(item, renderCreateView, `Extra photo ${index + 1}`),
               })
             : null,
+        ]),
+        el('div', { className: 'photo-tile-actions' }, [
           el('button', {
             type: 'button',
             className: 'btn btn-danger btn-xs',
@@ -5998,6 +6025,13 @@ function renderPhotosCard(listing) {
             reorderActive
               ? createPhotoDragHandle({ label: `Reorder photo ${photo.index}`, disabled: isSavingOrder })
               : null,
+            canManageExisting && !reorderActive && isCroppablePhotoName(photo.filename)
+              ? createPhotoCropButton({
+                  label: `Crop photo ${photo.index}`,
+                  disabled: isSavingOrder,
+                  onClick: () => cropListingPhoto(listing.id, photo),
+                })
+              : null,
           ]),
           canManageExisting
             ? el('div', { className: 'photo-tile-actions' }, [
@@ -6008,15 +6042,6 @@ function renderPhotosCard(listing) {
                       text: 'Cover',
                       disabled: isSavingOrder,
                       onClick: () => sendCommand(listing.id, `cover ${photo.index}`),
-                    })
-                  : null,
-                isCroppablePhotoName(photo.filename)
-                  ? el('button', {
-                      type: 'button',
-                      className: 'btn btn-secondary btn-xs',
-                      text: 'Crop',
-                      disabled: isSavingOrder,
-                      onClick: () => cropListingPhoto(listing.id, photo),
                     })
                   : null,
                 listing.photos.length > 1
