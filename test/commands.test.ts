@@ -230,3 +230,35 @@ test('weight and dimensions commands parse, clear, sync shippingTier, reject inv
     'Lightweight fabric, weight feels nice and dimensions are generous',
   );
 });
+
+test('parses and validates quantity commands', () => {
+  const setQty = parseThreadCommand('quantity 3');
+  assert.equal(setQty.kind, 'edit');
+  if (setQty.kind === 'edit') {
+    assert.equal(setQty.edits.quantity, 3);
+    assert.deepEqual(setQty.errors, []);
+  }
+
+  const aliasQty = parseThreadCommand('qty: 5, price 20');
+  assert.equal(aliasQty.kind, 'edit');
+  if (aliasQty.kind === 'edit') {
+    assert.equal(aliasQty.edits.quantity, 5);
+    assert.equal(aliasQty.edits.price, 20);
+    assert.deepEqual(aliasQty.errors, []);
+  }
+
+  const resetQty = parseThreadCommand('qty 1');
+  assert.equal(resetQty.kind, 'edit');
+  if (resetQty.kind === 'edit') {
+    assert.equal(resetQty.edits.quantity, undefined);
+    assert.deepEqual(resetQty.clear, ['quantity']);
+    assert.deepEqual(resetQty.errors, []);
+  }
+
+  const badQty = parseThreadCommand('quantity 0');
+  assert.equal(badQty.kind, 'edit');
+  if (badQty.kind === 'edit') {
+    assert.equal(badQty.edits.quantity, undefined);
+    assert.equal(badQty.errors.length, 1);
+  }
+});

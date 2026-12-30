@@ -37,8 +37,10 @@ const state = {
   showDelistedCancelled: false,
   searchQuery: '',
   createTab: 'photos', // 'photos' | 'link'
-  createFiles: [], // { file, previewUrl }
+  createFiles: [], // { id, file, previewUrl }
+  createVideos: [], // { id, file, previewUrl }
   createPhotoNote: '',
+  createPhotoQuantity: '',
   createPhotoWeightLbs: '',
   createPhotoWeightOz: '',
   createPhotoDimL: '',
@@ -47,6 +49,7 @@ const state = {
   createPhotoPlatforms: null, // Set<string> | null
   createLinkFiles: [], // { file, previewUrl }
   createLinkText: '',
+  createLinkQuantity: '',
   createLinkWeightLbs: '',
   createLinkWeightOz: '',
   createLinkDimL: '',
@@ -409,6 +412,17 @@ function readShippingInputs({ weightLbs, weightOz, dimL, dimW, dimH }) {
   }
 
   return { weight, dimensions };
+}
+
+function readQuantityInput(input) {
+  const raw = String(input?.value ?? '').trim();
+  if (!raw) return { quantity: null };
+  if (!/^\d+$/.test(raw)) return { error: 'Quantity must be a whole number of at least 1.' };
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 9999) {
+    return { error: 'Quantity must be a whole number between 1 and 9999.' };
+  }
+  return { quantity: parsed };
 }
 
 function renderShippingInputs({
@@ -1617,6 +1631,9 @@ function svgIcon(kind, className = '') {
   } else if (kind === 'pin') {
     add('path', { d: 'M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z' });
     add('circle', { cx: '12', cy: '10', r: '3' });
+  } else if (kind === 'video') {
+    add('polygon', { points: '23 7 16 12 23 17 23 7' });
+    add('rect', { x: '1', y: '5', width: '15', height: '14', rx: '2', ry: '2' });
   }
   return svg;
 }
@@ -1625,8 +1642,48 @@ function maxPhotosLimit() {
   return Math.max(...(state.config?.allPlatforms?.map((p) => p.maxPhotos) || [24]));
 }
 
+function maxVideosLimit() {
+  return state.config?.maxVideosPerListing || 5;
+}
+
+function isVideoFile(file) {
+  if (!file) return false;
+  if (typeof file.type === 'string' && file.type.toLowerCase().startsWith('video/')) return true;
+  return /\.(mp4|mov|webm|3gp|3g2|m4v)$/i.test(file.name || '');
+}
+
 function canUseLiveCamera() {
   return Boolean(navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function');
+}
+
+function canRecordLiveVideo() {
+  return canUseLiveCamera() && typeof MediaRecorder === 'function';
+}
+
+function pickVideoRecorderMimeType() {
+  if (typeof MediaRecorder !== 'function' || typeof MediaRecorder.isTypeSupported !== 'function') return '';
+  const candidates = [
+    'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+    'video/mp4',
+    'video/webm;codecs=vp9,opus',
+    'video/webm;codecs=vp8,opus',
+    'video/webm',
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (MediaRecorder.isTypeSupported(candidate)) return candidate;
+    } catch {
+      // ignore unsupported query
+    }
+  }
+  return '';
+}
+
+function formatDuration(seconds) {
+  const total = Math.max(0, Math.floor(seconds || 0));
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
 function computeCameraCrop(videoWidth, videoHeight, aspect) {
@@ -1651,15 +1708,29 @@ function computeCameraCrop(videoWidth, videoHeight, aspect) {
   };
 }
 
-function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), onDone }) {
-  if (existingCount >= maxPhotos) {
+function openMultiShotCamera({
+  existingCount = 0,
+  existingVideoCount = 0,
+  maxPhotos = maxPhotosLimit(),
+  maxVideos = maxVideosLimit(),
+  allowVideo = false,
+  initialMode = 'photo',
+  onDone,
+}) {
+  const startMode = allowVideo && initialMode === 'video' ? 'video' : 'photo';
+  if (startMode === 'photo' && existingCount >= maxPhotos && (!allowVideo || existingVideoCount >= maxVideos)) {
     showToast(`Maximum ${maxPhotos} photos already reached.`, 'error');
+    return;
+  }
+  if (startMode === 'video' && existingVideoCount >= maxVideos) {
+    showToast(`Maximum ${maxVideos} videos already reached.`, 'error');
     return;
   }
   if (activeCameraClose) activeCameraClose(false, true);
 
   const session = {
     stream: null,
+    streamHasAudio: false,
     streamAttemptId: 0,
     facingMode: 'environment',
     torchOn: false,
@@ -1670,12 +1741,21 @@ function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), 
     wasLiveBeforeHide: false,
     capturing: false,
     pendingCapture: null,
+    recording: false,
+    recorder: null,
+    recordChunks: [],
+    recordStartMs: 0,
+    recordTimer: null,
+    pendingRecording: null,
     closed: false,
     shotCounter: 0,
+    videoCounter: 0,
+    mode: startMode, // 'photo' | 'video'
     aspect: state.cameraAspect === 'square' ? 'square' : 'portrait',
-    shots: [], // { file, previewUrl }
+    shots: [], // { file, previewUrl, kind: 'photo' | 'video', durationSec?: number }
   };
   let fallbackCamLabel = null;
+  let fallbackVidLabel = null;
 
   const video = el('video', { className: 'camera-video' });
   video.autoplay = true;
@@ -1689,6 +1769,12 @@ function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), 
   const shotPreviewEl = el('div', { className: 'camera-shot-preview hidden' });
 
   const counterEl = el('span', { className: 'camera-counter' });
+  const recTimerEl = el('span', { className: 'camera-rec-badge hidden' }, [
+    el('span', { className: 'camera-rec-dot' }),
+    el('span', { className: 'camera-rec-time', text: '0:00' }),
+  ]);
+  const recTimeText = recTimerEl.querySelector('.camera-rec-time');
+
   const torchBtn = el('button', {
     type: 'button',
     className: 'camera-pill-btn hidden',
@@ -1703,6 +1789,7 @@ function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), 
     className: 'camera-pill-btn hidden',
     'aria-label': 'Switch camera',
     onClick: () => {
+      if (session.recording) return;
       session.facingMode = session.facingMode === 'environment' ? 'user' : 'environment';
       void startStream();
     },
@@ -1711,7 +1798,7 @@ function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), 
   flipBtn.querySelector('svg').style.height = '16px';
 
   const topbar = el('div', { className: 'camera-topbar' }, [
-    counterEl,
+    el('div', { className: 'camera-topbar-group' }, [counterEl, recTimerEl]),
     el('div', { className: 'camera-topbar-group' }, [torchBtn, flipBtn]),
   ]);
 
@@ -1719,6 +1806,35 @@ function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), 
   const stage = el('div', { className: 'camera-stage' }, [frame, statusEl, topbar, shotPreviewEl]);
 
   const tray = el('div', { className: 'camera-tray' });
+
+  const photoModeBtn = el(
+    'button',
+    {
+      type: 'button',
+      role: 'radio',
+      className: 'camera-aspect-btn',
+      'aria-checked': String(session.mode === 'photo'),
+      onClick: () => void setMode('photo'),
+    },
+    [svgIcon('camera', 'camera-aspect-icon'), el('span', { text: 'Photo' })],
+  );
+
+  const videoModeBtn = el(
+    'button',
+    {
+      type: 'button',
+      role: 'radio',
+      className: 'camera-aspect-btn',
+      'aria-checked': String(session.mode === 'video'),
+      onClick: () => void setMode('video'),
+    },
+    [svgIcon('video', 'camera-aspect-icon'), el('span', { text: 'Video' })],
+  );
+
+  const modeToggle = el('div', { className: 'camera-aspect-toggle', role: 'radiogroup', 'aria-label': 'Capture mode' }, [
+    photoModeBtn,
+    videoModeBtn,
+  ]);
 
   const portraitAspectBtn = el(
     'button',
@@ -1746,11 +1862,14 @@ function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), 
     [svgIcon('aspect-square', 'camera-aspect-icon'), el('span', { text: 'Square' })],
   );
 
+  const aspectToggle = el('div', { className: 'camera-aspect-toggle', role: 'radiogroup', 'aria-label': 'Photo shape' }, [
+    portraitAspectBtn,
+    squareAspectBtn,
+  ]);
+
   const aspectBar = el('div', { className: 'camera-aspect-bar hidden' }, [
-    el('div', { className: 'camera-aspect-toggle', role: 'radiogroup', 'aria-label': 'Photo shape' }, [
-      portraitAspectBtn,
-      squareAspectBtn,
-    ]),
+    allowVideo ? modeToggle : null,
+    aspectToggle,
   ]);
 
   const cancelBtn = el('button', {
@@ -1763,9 +1882,16 @@ function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), 
   const shutterBtn = el('button', {
     type: 'button',
     className: 'camera-shutter',
-    'aria-label': 'Take photo',
+    'aria-label': session.mode === 'video' ? 'Record video' : 'Take photo',
     disabled: true,
-    onClick: () => void captureShot(),
+    onClick: () => {
+      if (session.mode === 'video') {
+        if (session.recording) stopRecording();
+        else void startRecording();
+      } else {
+        void captureShot();
+      }
+    },
   }, [el('span', { className: 'camera-shutter-inner' })]);
 
   const doneBtn = el('button', {
@@ -1788,17 +1914,27 @@ function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), 
   cameraOverlay.classList.remove('hidden');
   document.body.classList.add('camera-open');
 
-  const remainingSlots = () => Math.max(0, maxPhotos - existingCount - session.shots.length);
+  const photoShotsCount = () => session.shots.filter((s) => s.kind === 'photo').length;
+  const videoShotsCount = () => session.shots.filter((s) => s.kind === 'video').length;
+  const remainingSlots = () => Math.max(0, maxPhotos - existingCount - photoShotsCount());
+  const remainingVideoSlots = () => Math.max(0, maxVideos - existingVideoCount - videoShotsCount());
 
-  function addCapturedFiles(fileList) {
+  function addCapturedFiles(fileList, forcedKind = null, durationSec = undefined) {
     const files = Array.from(fileList || []);
     let added = 0;
     for (const file of files) {
-      if (remainingSlots() <= 0) {
+      const kind = forcedKind || (isVideoFile(file) ? 'video' : 'photo');
+      if (kind === 'video') {
+        if (!allowVideo) continue;
+        if (remainingVideoSlots() <= 0) {
+          showToast(`Maximum ${maxVideos} videos reached.`, 'error');
+          break;
+        }
+      } else if (remainingSlots() <= 0) {
         showToast(`Maximum ${maxPhotos} photos reached.`, 'error');
         break;
       }
-      session.shots.push({ file, previewUrl: URL.createObjectURL(file) });
+      session.shots.push({ file, previewUrl: URL.createObjectURL(file), kind, durationSec });
       added += 1;
     }
     if (added > 0) {
@@ -1820,14 +1956,26 @@ function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), 
   function openShotPreview(index) {
     const shot = session.shots[index];
     if (!shot) return;
+    let mediaEl;
+    if (shot.kind === 'video') {
+      mediaEl = el('video', {
+        src: shot.previewUrl,
+        controls: true,
+        playsInline: true,
+        autoplay: true,
+      });
+      mediaEl.setAttribute('playsinline', '');
+    } else {
+      mediaEl = el('img', { src: shot.previewUrl, alt: `Photo ${index + 1}` });
+    }
     shotPreviewEl.replaceChildren(
-      el('img', { src: shot.previewUrl, alt: `Photo ${index + 1}` }),
+      mediaEl,
       el('div', { className: 'camera-shot-preview-bar' }, [
         el('button', {
           type: 'button',
           className: 'btn btn-danger',
           style: 'flex:1',
-          text: 'Delete Photo',
+          text: shot.kind === 'video' ? 'Delete Video' : 'Delete Photo',
           onClick: () => removeShot(index),
         }),
         el('button', {
@@ -1845,6 +1993,29 @@ function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), 
     shotPreviewEl.classList.remove('hidden');
   }
 
+  async function setMode(nextMode) {
+    if (!allowVideo || session.recording) return;
+    const normalized = nextMode === 'video' ? 'video' : 'photo';
+    if (session.mode === normalized) return;
+    if (normalized === 'video' && !canRecordLiveVideo()) {
+      showStatus({
+        title: 'Live Video Recording Unavailable',
+        message: 'This browser does not support in-app video recording. Use your device camera or choose a video from your library below.',
+        showFallbacks: true,
+        showRetry: false,
+      });
+      session.mode = normalized;
+      refreshUi();
+      return;
+    }
+    session.mode = normalized;
+    refreshUi();
+    // Upgrade stream to include microphone audio when switching into video mode.
+    if (normalized === 'video' && session.liveActive && !session.streamHasAudio) {
+      await startStream();
+    }
+  }
+
   function setAspect(nextAspect) {
     const normalized = nextAspect === 'square' ? 'square' : 'portrait';
     session.aspect = normalized;
@@ -1854,29 +2025,61 @@ function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), 
   }
 
   function refreshUi() {
-    const totalNow = existingCount + session.shots.length;
+    const pCount = photoShotsCount();
+    const vCount = videoShotsCount();
     const count = session.shots.length;
-    const isSquare = session.aspect === 'square';
-    counterEl.textContent = count > 0 ? `${count} taken · ${totalNow}/${maxPhotos}` : `${totalNow}/${maxPhotos} photos`;
+    const isVideoMode = allowVideo && session.mode === 'video';
+    const isSquare = !isVideoMode && session.aspect === 'square';
 
+    if (isVideoMode) {
+      const totalV = existingVideoCount + vCount;
+      counterEl.textContent = vCount > 0 ? `${vCount} video${vCount === 1 ? '' : 's'} · ${totalV}/${maxVideos}` : `${totalV}/${maxVideos} videos`;
+    } else {
+      const totalNow = existingCount + pCount;
+      counterEl.textContent = pCount > 0 ? `${pCount} taken · ${totalNow}/${maxPhotos}` : `${totalNow}/${maxPhotos} photos`;
+    }
+
+    recTimerEl.classList.toggle('hidden', !session.recording);
     stage.classList.toggle('square', isSquare);
     aspectBar.classList.toggle('hidden', !session.liveActive);
+    aspectToggle.classList.toggle('hidden', isVideoMode);
+
+    if (allowVideo) {
+      photoModeBtn.classList.toggle('active', !isVideoMode);
+      photoModeBtn.setAttribute('aria-checked', String(!isVideoMode));
+      photoModeBtn.disabled = session.recording;
+      videoModeBtn.classList.toggle('active', isVideoMode);
+      videoModeBtn.setAttribute('aria-checked', String(isVideoMode));
+      videoModeBtn.disabled = session.recording;
+    }
+
     portraitAspectBtn.classList.toggle('active', !isSquare);
     portraitAspectBtn.setAttribute('aria-checked', String(!isSquare));
     squareAspectBtn.classList.toggle('active', isSquare);
     squareAspectBtn.setAttribute('aria-checked', String(isSquare));
 
-    doneBtn.disabled = count === 0;
+    doneBtn.disabled = count === 0 || session.recording;
     doneBtn.textContent = count > 0 ? `Done (${count})` : 'Done';
 
     shutterBtn.classList.toggle('hidden', !session.liveActive);
-    shutterBtn.disabled = !session.liveReady || remainingSlots() <= 0;
+    shutterBtn.classList.toggle('video', isVideoMode);
+    shutterBtn.classList.toggle('recording', session.recording);
+    shutterBtn.setAttribute(
+      'aria-label',
+      session.recording ? 'Stop recording' : isVideoMode ? 'Record video' : 'Take photo',
+    );
+    shutterBtn.disabled =
+      !session.liveReady ||
+      (!session.recording && (isVideoMode ? remainingVideoSlots() <= 0 || !canRecordLiveVideo() : remainingSlots() <= 0));
 
     torchBtn.classList.toggle('hidden', !session.liveActive || !session.torchSupported);
     torchBtn.classList.toggle('active', session.torchOn);
-    flipBtn.classList.toggle('hidden', !session.liveActive || !session.hasMultipleCameras);
+    flipBtn.classList.toggle('hidden', !session.liveActive || !session.hasMultipleCameras || session.recording);
     if (fallbackCamLabel) {
-      fallbackCamLabel.textContent = count > 0 ? 'Take Another Photo' : 'Open Device Camera';
+      fallbackCamLabel.textContent = pCount > 0 ? 'Take Another Photo' : 'Open Device Camera';
+    }
+    if (fallbackVidLabel) {
+      fallbackVidLabel.textContent = vCount > 0 ? 'Record Another Video' : 'Record Video';
     }
 
     if (count === 0) {
@@ -1884,68 +2087,114 @@ function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), 
         el('div', {
           className: 'camera-tray-hint',
           text: session.liveActive
-            ? 'Tap the shutter to snap multiple photos in a row'
-            : 'Captured photos will appear here',
+            ? isVideoMode
+              ? 'Tap the red button to record a video clip'
+              : 'Tap the shutter to snap multiple photos in a row'
+            : allowVideo
+              ? 'Captured photos and videos will appear here'
+              : 'Captured photos will appear here',
         }),
       );
       return;
     }
 
-    const tiles = session.shots.map((shot, index) =>
-      el('div', { className: 'camera-thumb' }, [
-        el('img', {
+    const tiles = session.shots.map((shot, index) => {
+      let thumbMedia;
+      if (shot.kind === 'video') {
+        thumbMedia = el('video', {
+          src: shot.previewUrl,
+          muted: true,
+          playsInline: true,
+          preload: 'metadata',
+          onClick: () => openShotPreview(index),
+        });
+        thumbMedia.setAttribute('muted', '');
+        thumbMedia.setAttribute('playsinline', '');
+      } else {
+        thumbMedia = el('img', {
           src: shot.previewUrl,
           alt: `Shot ${index + 1}`,
           onClick: () => openShotPreview(index),
-        }),
-        el('span', { className: 'camera-thumb-num', text: String(index + 1) }),
+        });
+      }
+      const badgeText =
+        shot.kind === 'video'
+          ? `▶ ${shot.durationSec ? formatDuration(shot.durationSec) : 'VID'}`
+          : String(index + 1);
+      return el('div', { className: `camera-thumb${shot.kind === 'video' ? ' camera-thumb-video' : ''}` }, [
+        thumbMedia,
+        el('span', { className: 'camera-thumb-num', text: badgeText }),
         el('button', {
           type: 'button',
           className: 'camera-thumb-del',
-          'aria-label': `Remove photo ${index + 1}`,
+          'aria-label': `Remove ${shot.kind} ${index + 1}`,
           text: '×',
           onClick: (event) => {
             event.stopPropagation();
             removeShot(index);
           },
         }),
-      ]),
-    );
+      ]);
+    });
     tray.replaceChildren(...tiles);
   }
 
   function showStatus({ title, message, showFallbacks = false, showRetry = false }) {
     const actions = [];
     fallbackCamLabel = null;
+    fallbackVidLabel = null;
     if (showFallbacks) {
       fallbackCamLabel = el('span', {
-        text: session.shots.length > 0 ? 'Take Another Photo' : 'Open Device Camera',
+        text: photoShotsCount() > 0 ? 'Take Another Photo' : 'Open Device Camera',
       });
       const nativeCamInput = el('input', {
         type: 'file',
         accept: 'image/*',
         capture: 'environment',
         onChange: (event) => {
-          addCapturedFiles(event.target.files);
+          addCapturedFiles(event.target.files, 'photo');
           event.target.value = '';
         },
       });
       const nativeLibInput = el('input', {
         type: 'file',
-        accept: 'image/*',
+        accept: allowVideo ? 'image/*,video/*' : 'image/*',
         multiple: true,
         onChange: (event) => {
           addCapturedFiles(event.target.files);
           event.target.value = '';
         },
       });
-      actions.push(
-        el('label', { className: 'btn btn-primary btn-block file-btn' }, [nativeCamInput, fallbackCamLabel]),
-        el('label', { className: 'btn btn-secondary btn-block file-btn' }, [
-          nativeLibInput,
-          el('span', { text: 'Choose from Photo Library' }),
-        ]),
-      );
+      if (allowVideo) {
+        fallbackVidLabel = el('span', {
+          text: videoShotsCount() > 0 ? 'Record Another Video' : 'Record Video',
+        });
+        const nativeVideoInput = el('input', {
+          type: 'file',
+          accept: 'video/*',
+          capture: 'environment',
+          onChange: (event) => {
+            addCapturedFiles(event.target.files, 'video');
+            event.target.value = '';
+          },
+        });
+        actions.push(
+          el('label', { className: 'btn btn-primary btn-block file-btn' }, [nativeVideoInput, fallbackVidLabel]),
+          el('label', { className: 'btn btn-secondary btn-block file-btn' }, [nativeCamInput, fallbackCamLabel]),
+          el('label', { className: 'btn btn-secondary btn-block file-btn' }, [
+            nativeLibInput,
+            el('span', { text: 'Choose from Library' }),
+          ]),
+        );
+      } else {
+        actions.push(
+          el('label', { className: 'btn btn-primary btn-block file-btn' }, [nativeCamInput, fallbackCamLabel]),
+          el('label', { className: 'btn btn-secondary btn-block file-btn' }, [
+            nativeLibInput,
+            el('span', { text: 'Choose from Photo Library' }),
+          ]),
+        );
+      }
     }
     if (showRetry) {
       actions.push(
@@ -1967,11 +2216,25 @@ function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), 
   }
 
   function stopStream() {
+    if (session.recordTimer) {
+      clearInterval(session.recordTimer);
+      session.recordTimer = null;
+    }
+    if (session.recorder && session.recorder.state !== 'inactive') {
+      try {
+        session.recorder.stop();
+      } catch {
+        // ignore
+      }
+    }
+    session.recording = false;
+    session.recorder = null;
     if (session.stream) {
       for (const track of session.stream.getTracks()) track.stop();
       session.stream = null;
     }
     video.srcObject = null;
+    session.streamHasAudio = false;
     session.liveReady = false;
     session.torchOn = false;
     session.torchSupported = false;
@@ -1991,27 +2254,32 @@ function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), 
     }
   }
 
-  async function requestStreamWithFallback() {
-    const attempts = [
+  async function requestStreamWithFallback(wantAudio) {
+    const videoAttempts = [
       {
-        video: {
-          facingMode: { ideal: session.facingMode },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-        },
-        audio: false,
+        facingMode: { ideal: session.facingMode },
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
       },
-      { video: { facingMode: session.facingMode }, audio: false },
-      { video: true, audio: false },
+      { facingMode: session.facingMode },
+      true,
     ];
+    const audioAttempts = wantAudio ? [true, false] : [false];
     let lastError = null;
-    for (const constraints of attempts) {
-      try {
-        return await navigator.mediaDevices.getUserMedia(constraints);
-      } catch (error) {
-        lastError = error;
-        if (error && (error.name === 'NotAllowedError' || error.name === 'SecurityError' || error.name === 'NotFoundError')) {
-          throw error;
+    for (const audio of audioAttempts) {
+      for (const videoConstraint of videoAttempts) {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraint, audio });
+          return { stream, hasAudio: audio && stream.getAudioTracks().length > 0 };
+        } catch (error) {
+          lastError = error;
+          if (!audio && error && (error.name === 'NotAllowedError' || error.name === 'SecurityError' || error.name === 'NotFoundError')) {
+            throw error;
+          }
+          if (audio && error && (error.name === 'NotAllowedError' || error.name === 'NotFoundError')) {
+            // Microphone denied or absent; fall back to video-only stream.
+            break;
+          }
         }
       }
     }
@@ -2028,22 +2296,39 @@ function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), 
       showStatus({
         title: 'Live Camera Needs HTTPS',
         message:
-          'Browsers only allow the continuous multi-shot camera over HTTPS (such as a Cloudflare Tunnel or Tailscale HTTPS) or localhost. You can still snap photos below or pick multiple from your library.',
+          'Browsers only allow the continuous live camera over HTTPS (such as a Cloudflare Tunnel or Tailscale HTTPS) or localhost. You can still use your device camera or pick from your library below.',
         showFallbacks: true,
         showRetry: false,
       });
       return;
     }
 
-    showStatus({ title: 'Starting camera…', message: 'Point at your item and tap the shutter as many times as you need.' });
+    if (session.mode === 'video' && !canRecordLiveVideo()) {
+      showStatus({
+        title: 'Live Video Recording Unavailable',
+        message: 'This browser does not support in-app video recording. Use your device camera or choose a video from your library below.',
+        showFallbacks: true,
+        showRetry: false,
+      });
+      return;
+    }
+
+    showStatus({
+      title: 'Starting camera…',
+      message:
+        session.mode === 'video'
+          ? 'Point at your item and tap the red button to start recording.'
+          : 'Point at your item and tap the shutter as many times as you need.',
+    });
 
     try {
-      const stream = await requestStreamWithFallback();
+      const { stream, hasAudio } = await requestStreamWithFallback(session.mode === 'video');
       if (session.closed || attemptId !== session.streamAttemptId) {
         for (const track of stream.getTracks()) track.stop();
         return;
       }
       session.stream = stream;
+      session.streamHasAudio = hasAudio;
       session.liveActive = true;
       video.srcObject = stream;
 
@@ -2085,13 +2370,104 @@ function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), 
       let message = error?.message || 'Could not open the live camera.';
       if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
         title = 'Camera Permission Needed';
-        message = 'Allow camera access in your browser settings to take multiple photos in a row, or use your device camera below.';
+        message = 'Allow camera access in your browser settings, or use your device camera below.';
       } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
         title = 'No Camera Found';
-        message = 'No camera was detected on this device. Choose photos from your library instead.';
+        message = 'No camera was detected on this device. Choose from your library instead.';
       }
       showStatus({ title, message, showFallbacks: true, showRetry: true });
       refreshUi();
+    }
+  }
+
+  async function startRecording() {
+    if (session.closed || !session.liveReady || session.recording || !session.stream) return;
+    if (!canRecordLiveVideo()) {
+      showToast('Live video recording is not supported in this browser.', 'error');
+      return;
+    }
+    if (remainingVideoSlots() <= 0) {
+      showToast(`Maximum ${maxVideos} videos reached.`, 'error');
+      return;
+    }
+    const mimeType = pickVideoRecorderMimeType();
+    let recorder;
+    try {
+      recorder = new MediaRecorder(session.stream, mimeType ? { mimeType } : undefined);
+    } catch {
+      try {
+        recorder = new MediaRecorder(session.stream);
+      } catch (error) {
+        showToast(`Could not start video recording: ${error?.message || 'unsupported format'}`, 'error');
+        return;
+      }
+    }
+
+    session.recordChunks = [];
+    session.recorder = recorder;
+    session.recording = true;
+    session.recordStartMs = Date.now();
+    recTimeText.textContent = '0:00';
+    session.recordTimer = setInterval(() => {
+      const elapsedSec = (Date.now() - session.recordStartMs) / 1000;
+      recTimeText.textContent = formatDuration(elapsedSec);
+    }, 250);
+
+    let resolvePending;
+    session.pendingRecording = new Promise((resolve) => {
+      resolvePending = resolve;
+    });
+
+    recorder.ondataavailable = (event) => {
+      if (event.data && event.data.size > 0) session.recordChunks.push(event.data);
+    };
+    recorder.onerror = () => {
+      showToast('Video recording failed. Try again.', 'error');
+    };
+    recorder.onstop = () => {
+      if (session.recordTimer) {
+        clearInterval(session.recordTimer);
+        session.recordTimer = null;
+      }
+      const durationSec = Math.max(1, Math.round((Date.now() - session.recordStartMs) / 1000));
+      const chunks = session.recordChunks;
+      session.recordChunks = [];
+      session.recording = false;
+      session.recorder = null;
+      if (!session.closed && chunks.length > 0) {
+        const rawType = (recorder.mimeType || mimeType || 'video/mp4').split(';')[0].trim().toLowerCase();
+        const ext = rawType === 'video/webm' ? 'webm' : rawType === 'video/quicktime' ? 'mov' : 'mp4';
+        const blob = new Blob(chunks, { type: rawType || 'video/mp4' });
+        if (blob.size > 0) {
+          session.videoCounter += 1;
+          const stamp = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14);
+          const filename = `video-${stamp}-${String(session.videoCounter).padStart(2, '0')}.${ext}`;
+          const file = new File([blob], filename, { type: rawType || 'video/mp4', lastModified: Date.now() });
+          addCapturedFiles([file], 'video', durationSec);
+        }
+      }
+      refreshUi();
+      session.pendingRecording = null;
+      resolvePending();
+    };
+
+    try {
+      navigator.vibrate?.(20);
+    } catch {
+      // ignore
+    }
+    recorder.start(500);
+    refreshUi();
+  }
+
+  function stopRecording() {
+    if (!session.recording || !session.recorder) return;
+    if (session.recorder.state !== 'inactive') {
+      try {
+        session.recorder.stop();
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -2145,7 +2521,7 @@ function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), 
       const stamp = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14);
       const filename = `camera-${stamp}-${String(session.shotCounter).padStart(2, '0')}.jpg`;
       const file = new File([blob], filename, { type: 'image/jpeg', lastModified: Date.now() });
-      addCapturedFiles([file]);
+      addCapturedFiles([file], 'photo');
     } finally {
       session.pendingCapture = null;
       session.capturing = false;
@@ -2164,7 +2540,12 @@ function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), 
       }
     } else if (event.code === 'Space' && shotPreviewEl.classList.contains('hidden') && session.liveReady) {
       event.preventDefault();
-      void captureShot();
+      if (session.mode === 'video') {
+        if (session.recording) stopRecording();
+        else void startRecording();
+      } else {
+        void captureShot();
+      }
     }
   };
 
@@ -2182,9 +2563,13 @@ function openMultiShotCamera({ existingCount = 0, maxPhotos = maxPhotosLimit(), 
   let closing = false;
   async function close(commit, force = false) {
     if (session.closed || closing) return;
+    if (session.recording) {
+      stopRecording();
+      if (session.pendingRecording) await session.pendingRecording;
+    }
     if (!commit && !force && session.shots.length > 0) {
       const n = session.shots.length;
-      if (!window.confirm(`Discard ${n} photo${n === 1 ? '' : 's'} taken?`)) return;
+      if (!window.confirm(`Discard ${n} item${n === 1 ? '' : 's'} captured?`)) return;
     }
     closing = true;
     doneBtn.disabled = true;
@@ -2647,7 +3032,9 @@ function renderListingCard(listing) {
             priceText ? el('span', { className: 'price-text', text: priceText }) : null,
             el('span', {
               className: 'muted',
-              text: `${listing.photos.length} photo${listing.photos.length === 1 ? '' : 's'}`,
+              text: `${listing.photos.length} photo${listing.photos.length === 1 ? '' : 's'}${
+                listing.videos?.length ? ` · ${listing.videos.length} video${listing.videos.length === 1 ? '' : 's'}` : ''
+              }`,
             }),
           ]),
           storageText
@@ -2680,6 +3067,28 @@ function addFilesToSelection(fileList, targetArray) {
     }
     targetArray.push({ id: `local-${++nextLocalFileId}`, file, previewUrl: URL.createObjectURL(file) });
   }
+}
+
+function addVideosToSelection(fileList, targetArray) {
+  const max = maxVideosLimit();
+  for (const file of Array.from(fileList || [])) {
+    if (targetArray.length >= max) {
+      showToast(`Maximum ${max} videos per listing.`, 'error');
+      break;
+    }
+    targetArray.push({ id: `local-vid-${++nextLocalFileId}`, file, previewUrl: URL.createObjectURL(file) });
+  }
+}
+
+function addCapturedMediaToCreate(files) {
+  const photos = [];
+  const videos = [];
+  for (const file of Array.from(files || [])) {
+    if (isVideoFile(file)) videos.push(file);
+    else photos.push(file);
+  }
+  if (photos.length > 0) addFilesToSelection(photos, state.createFiles);
+  if (videos.length > 0) addVideosToSelection(videos, state.createVideos);
 }
 
 function reorderLocalFiles(targetArray, nextOrder) {
@@ -3182,9 +3591,13 @@ function renderCreatePhotosForm() {
       onClick: () =>
         openMultiShotCamera({
           existingCount: state.createFiles.length,
+          existingVideoCount: state.createVideos.length,
           maxPhotos: maxPhotosLimit(),
+          maxVideos: maxVideosLimit(),
+          allowVideo: true,
+          initialMode: 'photo',
           onDone: (files) => {
-            addFilesToSelection(files, state.createFiles);
+            addCapturedMediaToCreate(files);
             renderCreateView();
           },
         }),
@@ -3192,7 +3605,7 @@ function renderCreatePhotosForm() {
     [
       svgIcon('camera', 'picker-icon'),
       el('strong', { text: state.createFiles.length ? 'Take More Photos' : 'Take Photos' }),
-      el('span', { className: 'muted', text: 'Snap multiple in a row' }),
+      el('span', { className: 'muted', text: 'Snap multiple in a row · video ok' }),
     ],
   );
 
@@ -3201,6 +3614,98 @@ function renderCreatePhotosForm() {
     svgIcon('library', 'picker-icon'),
     el('strong', { text: state.createFiles.length ? 'Add from Library' : 'Photo Library' }),
     el('span', { className: 'muted', text: 'Pick multiple · HEIC ok' }),
+  ]);
+
+  const videoFileInput = el('input', {
+    type: 'file',
+    accept: 'video/*',
+    multiple: true,
+    className: 'hidden',
+    onChange: (event) => {
+      addVideosToSelection(event.target.files, state.createVideos);
+      event.target.value = '';
+      renderCreateView();
+    },
+  });
+
+  const videoRetentionDays = state.config?.pruneLiveVideosDays ?? 3;
+  const videoPreviews = el('div', { className: 'video-grid' });
+  state.createVideos.forEach((item, index) => {
+    const vidEl = el('video', {
+      src: item.previewUrl,
+      controls: true,
+      playsInline: true,
+      preload: 'metadata',
+    });
+    vidEl.setAttribute('playsinline', '');
+    videoPreviews.append(
+      el('div', { className: 'video-tile' }, [
+        el('div', { className: 'video-tile-media' }, [vidEl]),
+        el('div', { className: 'video-tile-footer' }, [
+          el('span', { className: 'video-tile-name', text: item.file.name, title: item.file.name }),
+          el('button', {
+            type: 'button',
+            className: 'btn btn-danger btn-xs',
+            text: 'Remove',
+            onClick: () => {
+              const [removed] = state.createVideos.splice(index, 1);
+              URL.revokeObjectURL(removed.previewUrl);
+              renderCreateView();
+            },
+          }),
+        ]),
+      ]),
+    );
+  });
+
+  const videoBlock = el('div', { className: 'video-section stack-sm' }, [
+    el('span', {
+      className: 'muted',
+      text:
+        state.createVideos.length > 0
+          ? `Videos (${state.createVideos.length} of ${maxVideosLimit()})`
+          : 'Optional: add videos',
+    }),
+    el('div', { className: 'video-actions-grid' }, [
+      el(
+        'button',
+        {
+          type: 'button',
+          className: 'btn btn-secondary btn-sm',
+          disabled: state.createVideos.length >= maxVideosLimit(),
+          onClick: () =>
+            openMultiShotCamera({
+              existingCount: state.createFiles.length,
+              existingVideoCount: state.createVideos.length,
+              maxPhotos: maxPhotosLimit(),
+              maxVideos: maxVideosLimit(),
+              allowVideo: true,
+              initialMode: 'video',
+              onDone: (files) => {
+                addCapturedMediaToCreate(files);
+                renderCreateView();
+              },
+            }),
+        },
+        [svgIcon('video', 'btn-inline-icon'), el('span', { text: 'Record Video' })],
+      ),
+      el('button', {
+        type: 'button',
+        className: 'btn btn-secondary btn-sm',
+        text: '+ Video Library',
+        disabled: state.createVideos.length >= maxVideosLimit(),
+        onClick: () => videoFileInput.click(),
+      }),
+    ]),
+    videoFileInput,
+    videoRetentionDays > 0
+      ? el('span', {
+          className: 'muted',
+          style: 'font-size:12px',
+          text: `Videos are automatically removed from this computer ${videoRetentionDays} day${videoRetentionDays === 1 ? '' : 's'} after going live.`,
+        })
+      : null,
+    state.createVideos.length > 0 ? videoPreviews : null,
   ]);
 
   const pickerBlock = el('div', { className: 'stack-sm' }, [
@@ -3282,6 +3787,27 @@ function renderCreatePhotosForm() {
   });
   noteInput.value = state.createPhotoNote;
 
+  const photoQuantityInput = el('input', {
+    id: 'create-photo-quantity',
+    type: 'number',
+    min: '1',
+    max: '9999',
+    step: '1',
+    inputmode: 'numeric',
+    placeholder: '1',
+    value: state.createPhotoQuantity,
+    onInput: () => {
+      state.createPhotoQuantity = photoQuantityInput.value;
+    },
+  });
+  const showPhotoQuantity = selectedSites.has('ebay');
+  const photoQuantityField = showPhotoQuantity
+    ? el('label', { className: 'field' }, [
+        el('span', { text: 'Quantity (eBay only)' }),
+        photoQuantityInput,
+      ])
+    : null;
+
   const shippingInputs = renderShippingInputs({
     weightLbs: state.createPhotoWeightLbs,
     weightOz: state.createPhotoWeightOz,
@@ -3300,9 +3826,13 @@ function renderCreatePhotosForm() {
   const chosenList = allSites.filter((id) => selectedSites.has(id));
   const submitLabel = () => {
     const photosPart = `${state.createFiles.length} photo${state.createFiles.length === 1 ? '' : 's'}`;
+    const videosPart =
+      state.createVideos.length > 0
+        ? ` · ${state.createVideos.length} video${state.createVideos.length === 1 ? '' : 's'}`
+        : '';
     if (chosenList.length === 0) return 'Select at least one site';
     const sitesPart = chosenList.length === 1 ? platformName(chosenList[0]) : `${chosenList.length} sites`;
-    return `Create Draft (${photosPart} · ${sitesPart})`;
+    return `Create Draft (${photosPart}${videosPart} · ${sitesPart})`;
   };
 
   const submitBtn = el('button', {
@@ -3333,12 +3863,17 @@ function renderCreatePhotosForm() {
         if (platformsToUse.length === 0) return showToast('Select at least one site to list on.', 'error');
         const shipping = readShippingInputs(shippingInputs.inputs);
         if (shipping.error) return showToast(shipping.error, 'error');
+        const quantityResult = platformsToUse.includes('ebay') ? readQuantityInput(photoQuantityInput) : { quantity: null };
+        if (quantityResult.error) return showToast(quantityResult.error, 'error');
         submitBtn.disabled = true;
         submitBtn.textContent = 'Uploading…';
         try {
           const fd = new FormData();
           fd.append('note', noteInput.value.trim());
           fd.append('platforms', platformsToUse.join(','));
+          if (quantityResult.quantity && quantityResult.quantity > 1) {
+            fd.append('quantity', String(quantityResult.quantity));
+          }
           if (shipping.weight) {
             fd.append('weightLbs', String(shipping.weight.lbs));
             fd.append('weightOz', String(shipping.weight.oz));
@@ -3349,10 +3884,13 @@ function renderCreatePhotosForm() {
             fd.append('dimHeight', String(shipping.dimensions.height));
           }
           for (const item of state.createFiles) fd.append('photos', item.file, item.file.name);
+          for (const item of state.createVideos) fd.append('videos', item.file, item.file.name);
           const res = await api('/api/listings', { method: 'POST', body: fd });
           clearCreateFiles(state.createFiles);
+          clearCreateFiles(state.createVideos);
           state.photoReorderEnabled = false;
           state.createPhotoNote = '';
+          state.createPhotoQuantity = '';
           state.createPhotoWeightLbs = '';
           state.createPhotoWeightOz = '';
           state.createPhotoDimL = '';
@@ -3385,11 +3923,13 @@ function renderCreatePhotosForm() {
             previews,
           ])
         : null,
+      videoBlock,
       el('div', { className: 'stack-sm' }, [
         el('span', { className: 'muted', text: 'Sites to list on (you can change these before publishing)' }),
         checklist,
       ]),
       el('label', { className: 'field' }, [el('span', { text: 'Optional note' }), noteInput]),
+      photoQuantityField,
       shippingInputs.node,
       submitBtn,
     ],
@@ -3414,6 +3954,23 @@ function renderCreateLinkForm() {
   const selectedTargets = ensureCreateLinkTargets(detectedSource);
 
   const checklistSlot = el('div', { className: 'stack-sm' });
+  const linkQuantityInput = el('input', {
+    id: 'create-link-quantity',
+    type: 'number',
+    min: '1',
+    max: '9999',
+    step: '1',
+    inputmode: 'numeric',
+    placeholder: '1',
+    value: state.createLinkQuantity,
+    onInput: () => {
+      state.createLinkQuantity = linkQuantityInput.value;
+    },
+  });
+  const linkQuantityField = el('label', { className: 'field' }, [
+    el('span', { text: 'Quantity (eBay only)' }),
+    linkQuantityInput,
+  ]);
   const submitBtn = el('button', {
     type: 'submit',
     className: 'btn btn-primary btn-block',
@@ -3460,6 +4017,7 @@ function renderCreateLinkForm() {
         : state.createLinkReview
           ? `Import & Review (${sitesText})`
           : `Import & Cross-list to ${sitesText}`;
+    linkQuantityField.classList.toggle('hidden', !chosen.includes('ebay'));
   };
 
   const linkInput = el('textarea', {
@@ -3652,6 +4210,8 @@ function renderCreateLinkForm() {
         if (targets.length === 0) return showToast('Select at least one target site.', 'error');
         const shipping = readShippingInputs(linkShippingInputs.inputs);
         if (shipping.error) return showToast(shipping.error, 'error');
+        const quantityResult = targets.includes('ebay') ? readQuantityInput(linkQuantityInput) : { quantity: null };
+        if (quantityResult.error) return showToast(quantityResult.error, 'error');
 
         submitBtn.disabled = true;
         submitBtn.textContent = 'Starting import…';
@@ -3663,6 +4223,9 @@ function renderCreateLinkForm() {
             fd.append('targets', targets.join(','));
             fd.append('mode', effectiveMode);
             fd.append('review', String(state.createLinkReview));
+            if (quantityResult.quantity && quantityResult.quantity > 1) {
+              fd.append('quantity', String(quantityResult.quantity));
+            }
             if (shipping.weight) {
               fd.append('weightLbs', String(shipping.weight.lbs));
               fd.append('weightOz', String(shipping.weight.oz));
@@ -3683,6 +4246,7 @@ function renderCreateLinkForm() {
                 targets,
                 mode: effectiveMode,
                 review: state.createLinkReview,
+                ...(quantityResult.quantity && quantityResult.quantity > 1 ? { quantity: quantityResult.quantity } : {}),
                 ...(shipping.weight ? { weight: shipping.weight } : {}),
                 ...(shipping.dimensions ? { dimensions: shipping.dimensions } : {}),
               }),
@@ -3691,6 +4255,7 @@ function renderCreateLinkForm() {
           clearCreateFiles(state.createLinkFiles);
           state.photoReorderEnabled = false;
           state.createLinkText = '';
+          state.createLinkQuantity = '';
           state.createLinkWeightLbs = '';
           state.createLinkWeightOz = '';
           state.createLinkDimL = '';
@@ -3716,6 +4281,7 @@ function renderCreateLinkForm() {
         modeChips,
         reviewCheck,
       ]),
+      linkQuantityField,
       linkShippingInputs.node,
       extraPhotosBlock,
       submitBtn,
@@ -3805,6 +4371,8 @@ function renderDetailView(listingId) {
     listing.draft?.weight ?? listing.initialWeight,
     listing.draft?.dimensions ?? listing.initialDimensions,
   );
+  const listingQuantity = listing.draft?.quantity ?? listing.initialQuantity;
+  const quantitySummary = listingQuantity && listingQuantity > 1 ? `Qty ${listingQuantity} (eBay)` : '';
   const storageChipLabel = listing.storage?.description
     ? listing.storage.description
     : listing.storage?.photo
@@ -3837,6 +4405,7 @@ function renderDetailView(listingId) {
     el('h2', { style: 'margin:4px 0 0;font-size:18px;word-break:break-word', text: title }),
     el('div', { className: 'row' }, [
       priceSummary ? el('span', { className: 'price-text', text: priceSummary }) : null,
+      quantitySummary ? el('span', { className: 'pill pill-muted', text: quantitySummary }) : null,
       packageSummary ? el('span', { className: 'pill pill-muted', text: packageSummary }) : null,
       renderCopyIdButton(listing.id),
     ]),
@@ -3849,6 +4418,7 @@ function renderDetailView(listingId) {
   const platformsCard = renderPlatformsCard(listing);
   const actionsCard = renderActionsCard(listing);
   const photosCard = renderPhotosCard(listing);
+  const videosCard = renderVideosCard(listing);
   const draftCard = listing.draft && !isClosed ? renderDraftEditorCard(listing) : null;
   const storageCard = renderStorageCard(listing);
   const commandCard = renderCommandCard(listing);
@@ -3860,6 +4430,7 @@ function renderDetailView(listingId) {
     platformsCard,
     actionsCard,
     photosCard,
+    videosCard,
     ...(draftCard ? [draftCard] : []),
     ...(!isSold ? [storageCard] : []),
     commandCard,
@@ -4421,6 +4992,42 @@ async function uploadListingPhotos(listingId, files) {
   }
 }
 
+async function uploadListingVideos(listingId, files) {
+  const list = Array.from(files || []);
+  if (list.length === 0) return;
+  const fd = new FormData();
+  for (const file of list) fd.append('videos', file, file.name);
+  try {
+    showToast(`Uploading ${list.length} video${list.length === 1 ? '' : 's'}…`);
+    await api(`/api/listings/${encodeURIComponent(listingId)}/videos`, { method: 'POST', body: fd });
+    showToast(`${list.length} video${list.length === 1 ? '' : 's'} added.`, 'ok');
+  } catch (error) {
+    showToast(error.message, 'error');
+  }
+}
+
+async function uploadListingCapturedMedia(listingId, files) {
+  const photos = [];
+  const videos = [];
+  for (const file of Array.from(files || [])) {
+    if (isVideoFile(file)) videos.push(file);
+    else photos.push(file);
+  }
+  if (photos.length > 0) await uploadListingPhotos(listingId, photos);
+  if (videos.length > 0) await uploadListingVideos(listingId, videos);
+}
+
+async function deleteListingVideo(listingId, filename) {
+  try {
+    await api(`/api/listings/${encodeURIComponent(listingId)}/videos/${encodeURIComponent(filename)}`, {
+      method: 'DELETE',
+    });
+    showToast('Video removed.', 'ok');
+  } catch (error) {
+    showToast(error.message, 'error');
+  }
+}
+
 function refreshPhotosCardInPlace(listing, focusKey = null) {
   const existing = document.getElementById('photos-card');
   if (!existing) return;
@@ -4591,8 +5198,12 @@ function renderPhotosCard(listing) {
               onClick: () =>
                 openMultiShotCamera({
                   existingCount: listing.photos.length,
+                  existingVideoCount: listing.videos?.length || 0,
                   maxPhotos: maxPhotosLimit(),
-                  onDone: (files) => void uploadListingPhotos(listing.id, files),
+                  maxVideos: maxVideosLimit(),
+                  allowVideo: true,
+                  initialMode: 'photo',
+                  onDone: (files) => void uploadListingCapturedMedia(listing.id, files),
                 }),
             }),
             el('button', {
@@ -4623,6 +5234,99 @@ function renderPhotosCard(listing) {
         : null,
       addInput,
       listing.photos.length > 0 ? grid : el('p', { className: 'muted', text: 'No photos saved yet.' }),
+    ],
+  });
+}
+
+function renderVideosCard(listing) {
+  const videos = listing.videos || [];
+  const isClosed = ['sold', 'delisted', 'cancelled'].includes(listing.status);
+  const busy = listing.status === 'publishing' || isListingUpdating(listing);
+  const canAddVideos = !isClosed && !busy && !(listing.status === 'drafting' && listing.importFrom) && videos.length < maxVideosLimit();
+  const canRemoveVideos = !busy;
+  const retentionDays = state.config?.pruneLiveVideosDays ?? 3;
+
+  const addVideoInput = el('input', {
+    type: 'file',
+    accept: 'video/*',
+    multiple: true,
+    className: 'hidden',
+    onChange: async (event) => {
+      const files = Array.from(event.target.files || []);
+      event.target.value = '';
+      await uploadListingVideos(listing.id, files);
+    },
+  });
+
+  const grid = el('div', { className: 'video-grid' });
+  for (const video of videos) {
+    const vidEl = el('video', {
+      src: video.url,
+      controls: true,
+      playsInline: true,
+      preload: 'metadata',
+    });
+    vidEl.setAttribute('playsinline', '');
+    grid.append(
+      el('div', { className: 'video-tile' }, [
+        el('div', { className: 'video-tile-media' }, [vidEl]),
+        el('div', { className: 'video-tile-footer' }, [
+          el('span', { className: 'video-tile-name', text: video.filename, title: video.filename }),
+          canRemoveVideos
+            ? el('button', {
+                type: 'button',
+                className: 'btn btn-danger btn-xs',
+                text: 'Remove',
+                onClick: () => void deleteListingVideo(listing.id, video.filename),
+              })
+            : null,
+        ]),
+      ]),
+    );
+  }
+
+  return renderCollapsibleCard({
+    id: 'videos-card',
+    key: 'videos',
+    title: `Videos (${videos.length})`,
+    bodyChildren: [
+      canAddVideos
+        ? el('div', { className: 'video-actions-grid' }, [
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'btn btn-primary btn-sm',
+                onClick: () =>
+                  openMultiShotCamera({
+                    existingCount: listing.photos.length,
+                    existingVideoCount: videos.length,
+                    maxPhotos: maxPhotosLimit(),
+                    maxVideos: maxVideosLimit(),
+                    allowVideo: true,
+                    initialMode: 'video',
+                    onDone: (files) => void uploadListingCapturedMedia(listing.id, files),
+                  }),
+              },
+              [svgIcon('video', 'btn-inline-icon'), el('span', { text: 'Record Video' })],
+            ),
+            el('button', {
+              type: 'button',
+              className: 'btn btn-secondary btn-sm',
+              text: '+ Library',
+              onClick: () => addVideoInput.click(),
+            }),
+          ])
+        : null,
+      retentionDays > 0
+        ? el('p', {
+            className: 'muted',
+            style: 'margin:0;font-size:12px',
+            text: `Local videos are automatically removed ${retentionDays} day${retentionDays === 1 ? '' : 's'} after this listing goes live.`,
+          })
+        : null,
+      addVideoInput,
+      videos.length > 0 ? grid : el('p', { className: 'muted', text: 'No videos saved.' }),
     ],
   });
 }
@@ -4702,6 +5406,20 @@ function renderDraftEditorCard(listing) {
     required: true,
     onInput: markDirty,
   });
+
+  const showDraftQuantity = listing.trackedPlatforms.includes('ebay') || (draft.quantity && draft.quantity > 1);
+  const draftQuantityInput = showDraftQuantity
+    ? el('input', {
+        type: 'number',
+        min: '1',
+        max: '9999',
+        step: '1',
+        inputmode: 'numeric',
+        value: draft.quantity ? String(draft.quantity) : '1',
+        placeholder: '1',
+        onInput: markDirty,
+      })
+    : null;
 
   const conditionSelect = el(
     'select',
@@ -4792,6 +5510,11 @@ function renderDraftEditorCard(listing) {
       showToast(shipping.error, 'error');
       return;
     }
+    const quantityResult = draftQuantityInput ? readQuantityInput(draftQuantityInput) : { quantity: null };
+    if (quantityResult.error) {
+      showToast(quantityResult.error, 'error');
+      return;
+    }
     const platformPrices = {};
     for (const [platform, input] of sitePriceInputs) {
       const raw = input.value.trim();
@@ -4801,6 +5524,7 @@ function renderDraftEditorCard(listing) {
       title: titleInput.value,
       price: Number(priceInput.value),
       platformPrices,
+      ...(draftQuantityInput ? { quantity: quantityResult.quantity ?? 1 } : {}),
       condition: conditionSelect.value,
       shippingTier: shippingSelect.value,
       weight: shipping.weight,
@@ -4846,6 +5570,9 @@ function renderDraftEditorCard(listing) {
         el('label', { className: 'field' }, [el('span', { text: 'Base price ($)' }), priceInput]),
         el('label', { className: 'field' }, [el('span', { text: 'Condition' }), conditionSelect]),
       ]),
+      draftQuantityInput
+        ? el('label', { className: 'field' }, [el('span', { text: 'Quantity (eBay only)' }), draftQuantityInput])
+        : null,
       listing.trackedPlatforms.length > 0 ? sitePriceGrid : null,
       el('div', { className: 'grid-2' }, [
         el('label', { className: 'field' }, [el('span', { text: 'Brand' }), brandInput]),

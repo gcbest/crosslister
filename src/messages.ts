@@ -64,6 +64,7 @@ export function draftMessage(
     `${heading}:`,
     `Title: ${draft.title}`,
     `Price: ${formatPrices(draft, platforms)}`,
+    ...(draft.quantity && draft.quantity > 1 ? [`Quantity: ${draft.quantity} (eBay)`] : []),
     `Condition: ${draft.condition}`,
     `Brand: ${draft.brand ?? 'none'}`,
     `Category: ${draft.categoryHint}`,

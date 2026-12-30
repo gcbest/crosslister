@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { rm, stat } from 'node:fs/promises';
+import { rm, rmdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import {
   applyDraftEdits,
@@ -9,12 +9,14 @@ import {
   parseThreadCommand,
 } from './commands.ts';
 import type { PriceChange, ThreadCommand } from './commands.ts';
-import { cleanTitle, normalizeDescriptionText, parseCondition, parsePrice, parseShipping } from './draft.ts';
+import { cleanTitle, normalizeDescriptionText, parseCondition, parsePrice, parseQuantity, parseShipping } from './draft.ts';
 import { channelHelp, draftMessage, isOpen, listingStage, photoList, platformLines } from './messages.ts';
 import type { AlertNotifier } from './notifications.ts';
 import { OpencodeShutdownError } from './opencode.ts';
 import { nextPhotoIndex, removePhotoThumbnail, savePhotoBuffers, savePhotos } from './photos.ts';
 import type { PhotoOptimizeOptions, UploadedPhoto } from './photos.ts';
+import { MAX_VIDEOS_PER_LISTING, nextVideoIndex, saveVideoBuffers } from './videos.ts';
+import type { UploadedVideo } from './videos.ts';
 import {
   DEFAULT_PLATFORMS,
   formatPlatformList,
@@ -71,7 +73,9 @@ export interface AppOptions {
   photoJpegQuality?: number;
   /** Days after a listing is sold/delisted/cancelled before pruning non-cover photos (0 disables). */
   pruneClosedPhotosDays?: number;
-  /** How often closed-listing photos are checked for pruning. Default 1 hour. */
+  /** Days after a listing has been made live before removing local video files (0 disables). */
+  pruneLiveVideosDays?: number;
+  /** How often closed-listing photos and live-listing videos are checked for pruning. Default 1 hour. */
   photoPruneIntervalMs?: number;
   /** How often owed delists are retried, whatever the sale-check interval. Default 5 minutes. */
   delistRetryMs?: number;
@@ -89,6 +93,7 @@ export interface DraftPatch {
   description?: unknown;
   price?: unknown;
   platformPrices?: Record<string, unknown>;
+  quantity?: unknown;
   condition?: unknown;
   brand?: unknown;
   categoryHint?: unknown;
@@ -124,6 +129,7 @@ export interface AppDeps {
 }
 
 export const DEFAULT_PRUNE_CLOSED_PHOTOS_DAYS = 3;
+export const DEFAULT_PRUNE_LIVE_VIDEOS_DAYS = 3;
 export const PHOTO_PRUNE_INTERVAL_MS = 60 * 60_000;
 const DAY_MS = 86_400_000;
 const DELIST_RETRY_MS = 5 * 60_000;
@@ -148,6 +154,28 @@ export function closedAtMs(listing: Listing): number | undefined {
     ts = Date.parse(listing.updatedAt);
   }
   return Number.isFinite(ts) ? ts : undefined;
+}
+
+/**
+ * Returns when a listing was made live (ms since epoch), or undefined if it has not gone live yet.
+ * When multiple platforms are published, returns the latest `publishedAt` so the retention window
+ * runs from the most recent site going live.
+ */
+export function liveAtMs(listing: Listing): number | undefined {
+  if (listing.status === 'drafting' || listing.status === 'publishing') return undefined;
+  let latest = -Infinity;
+  for (const platform of listingPlatforms(listing)) {
+    const state = listing.platforms[platform];
+    if (!state) continue;
+    if (state.status === 'published') {
+      const parsed = Date.parse(state.publishedAt ?? state.updatedAt);
+      if (Number.isFinite(parsed) && parsed > latest) latest = parsed;
+    } else if (state.publishedAt && (state.status === 'sold' || state.status === 'delisted')) {
+      const parsed = Date.parse(state.publishedAt);
+      if (Number.isFinite(parsed) && parsed > latest) latest = parsed;
+    }
+  }
+  return Number.isFinite(latest) ? latest : undefined;
 }
 
 /** Returns the earliest local Date strictly after `now` matching one of the `HH:MM` times. */
@@ -186,6 +214,7 @@ export class App {
   #delistTimer: NodeJS.Timeout | undefined;
   #pruneTimer: NodeJS.Timeout | undefined;
   #pruning = false;
+  #pruningVideos = false;
   #stopped = false;
 
   constructor(options: AppOptions, deps: AppDeps) {
@@ -223,10 +252,12 @@ export class App {
     retry();
 
     const pruneDays = this.#options.pruneClosedPhotosDays ?? DEFAULT_PRUNE_CLOSED_PHOTOS_DAYS;
-    if (pruneDays > 0) {
+    const pruneVideoDays = this.#options.pruneLiveVideosDays ?? DEFAULT_PRUNE_LIVE_VIDEOS_DAYS;
+    if (pruneDays > 0 || pruneVideoDays > 0) {
       const prune = () =>
-        this.#run('photo prune', async () => {
-          await this.pruneClosedPhotos();
+        this.#run('media prune', async () => {
+          if (pruneDays > 0) await this.pruneClosedPhotos();
+          if (pruneVideoDays > 0) await this.pruneLiveVideos();
         });
       this.#pruneTimer = setInterval(prune, this.#options.photoPruneIntervalMs ?? PHOTO_PRUNE_INTERVAL_MS);
       prune();
@@ -325,6 +356,98 @@ export class App {
     }
   }
 
+  /**
+   * Deletes local video files for listings that have been live (or closed) for at least
+   * `pruneLiveVideosDays` days, preserving `updatedAt`. Videos added after a listing went live
+   * also get a full `pruneLiveVideosDays` window based on their file mtime.
+   */
+  async pruneLiveVideos(): Promise<{ listings: number; videosRemoved: number; bytesFreed: number }> {
+    const pruneDays = this.#options.pruneLiveVideosDays ?? DEFAULT_PRUNE_LIVE_VIDEOS_DAYS;
+    if (pruneDays <= 0 || this.#pruningVideos) return { listings: 0, videosRemoved: 0, bytesFreed: 0 };
+    this.#pruningVideos = true;
+    let listingsPruned = 0;
+    let videosRemoved = 0;
+    let bytesFreed = 0;
+    try {
+      const cutoffMs = this.#now().getTime() - pruneDays * DAY_MS;
+      const candidates = this.#deps.store.all().filter((listing) => {
+        if (!listing.videos || listing.videos.length === 0) return false;
+        if (listing.status === 'drafting' || listing.status === 'publishing' || isUpdating(listing)) return false;
+        const eligibleAt = liveAtMs(listing) ?? closedAtMs(listing);
+        return eligibleAt !== undefined && eligibleAt <= cutoffMs;
+      });
+      for (const candidate of candidates) {
+        await this.#inListing(candidate.id, async () => {
+          const latest = this.#deps.store.get(candidate.id);
+          if (!latest || !latest.videos || latest.videos.length === 0) return;
+          if (latest.status === 'drafting' || latest.status === 'publishing' || isUpdating(latest)) return;
+          const eligibleAt = liveAtMs(latest) ?? closedAtMs(latest);
+          if (eligibleAt === undefined || eligibleAt > cutoffMs) return;
+
+          const toRemove = new Set<string>();
+          const sizes = new Map<string, number>();
+          for (const file of latest.videos) {
+            try {
+              const fileStat = await stat(file);
+              if (fileStat.mtimeMs > cutoffMs) continue;
+              toRemove.add(file);
+              sizes.set(file, fileStat.size);
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+                toRemove.add(file);
+              } else {
+                this.#deps.log(`Could not stat pruned video ${file}: ${error instanceof Error ? error.message : String(error)}`);
+              }
+            }
+          }
+          if (toRemove.size === 0) return;
+
+          let removed: string[] = [];
+          try {
+            await this.#deps.store.update(
+              candidate.id,
+              (entry) => {
+                if (!entry.videos || entry.videos.length === 0) return;
+                if (entry.status === 'drafting' || entry.status === 'publishing' || isUpdating(entry)) return;
+                const currentEligibleAt = liveAtMs(entry) ?? closedAtMs(entry);
+                if (currentEligibleAt === undefined || currentEligibleAt > cutoffMs) return;
+                const kept: string[] = [];
+                for (const file of entry.videos) {
+                  if (toRemove.has(file)) removed.push(file);
+                  else kept.push(file);
+                }
+                if (kept.length > 0) entry.videos = kept;
+                else delete entry.videos;
+              },
+              { touch: false },
+            );
+          } catch {
+            return;
+          }
+          if (removed.length === 0) return;
+          listingsPruned += 1;
+          videosRemoved += removed.length;
+          for (const file of removed) {
+            bytesFreed += sizes.get(file) ?? 0;
+            await rm(file, { force: true }).catch((error: unknown) => {
+              this.#deps.log(`Could not delete pruned video ${file}: ${error instanceof Error ? error.message : String(error)}`);
+            });
+          }
+          const videosDir = path.join(this.#options.dataDir, 'photos', candidate.id, 'videos');
+          await rmdir(videosDir).catch(() => {});
+        });
+      }
+      if (videosRemoved > 0) {
+        this.#deps.log(
+          `Pruned ${videosRemoved} video(s) from ${listingsPruned} live listing(s) (freed ${(bytesFreed / (1024 * 1024)).toFixed(2)} MB).`,
+        );
+      }
+      return { listings: listingsPruned, videosRemoved, bytesFreed };
+    } finally {
+      this.#pruningVideos = false;
+    }
+  }
+
   /** One background sale check, as the timer does it. */
   tick(): Promise<void> {
     return this.#sales.tick();
@@ -359,6 +482,10 @@ export class App {
     return this.#options.statusSyncIntervalMinutes ?? 0;
   }
 
+  get pruneLiveVideosDays(): number {
+    return this.#options.pruneLiveVideosDays ?? DEFAULT_PRUNE_LIVE_VIDEOS_DAYS;
+  }
+
   /** Triggers an immediate sale check across live listings. */
   checkSalesNow(): void {
     this.#recordUserMessage('check sales');
@@ -371,12 +498,12 @@ export class App {
     this.#run('status sync', () => this.#sales.syncStatusNow());
   }
 
-  /** Creates a listing directly from uploaded photos and starts drafting in the background. */
+  /** Creates a listing directly from uploaded photos (and optional videos) and starts drafting in the background. */
   async createListingFromPhotos(
     files: UploadedPhoto[],
     note = '',
     platforms?: readonly Platform[],
-    shipping?: { weight?: PackageWeight; dimensions?: PackageDimensions },
+    options?: { weight?: PackageWeight; dimensions?: PackageDimensions; quantity?: number; videos?: UploadedVideo[] },
   ): Promise<Listing> {
     if (files.length === 0) throw new Error('At least one photo is required.');
     const chosen = platforms && platforms.length > 0 ? [...new Set(platforms)] : [...this.#platforms];
@@ -387,16 +514,25 @@ export class App {
     if (saved.photos.length === 0) {
       throw new Error(`No photo could be saved. ${saved.failures[0] ?? ''}`.trim());
     }
+    const videoFiles = options?.videos?.slice(0, MAX_VIDEOS_PER_LISTING) ?? [];
+    let savedVideos: { videos: string[]; failures: string[] } = { videos: [], failures: [] };
+    if (videoFiles.length > 0) {
+      const videosDir = path.join(directory, 'videos');
+      savedVideos = await saveVideoBuffers(videoFiles, videosDir, this.#deps.log, 0);
+    }
     const cleanNote = note.trim();
+    const initialQuantity = options?.quantity && options.quantity > 1 && chosen.includes('ebay') ? options.quantity : undefined;
     const listing: Listing = {
       id,
       note: cleanNote,
       photos: saved.photos,
+      ...(savedVideos.videos.length > 0 ? { videos: savedVideos.videos } : {}),
       draft: null,
       status: 'drafting',
       mode: this.#options.publishMode,
-      ...(shipping?.weight ? { initialWeight: { ...shipping.weight } } : {}),
-      ...(shipping?.dimensions ? { initialDimensions: { ...shipping.dimensions } } : {}),
+      ...(options?.weight ? { initialWeight: { ...options.weight } } : {}),
+      ...(options?.dimensions ? { initialDimensions: { ...options.dimensions } } : {}),
+      ...(initialQuantity ? { initialQuantity } : {}),
       platforms: initPlatforms(chosen, now),
       delistedFrom: [],
       saleKeys: [],
@@ -404,15 +540,22 @@ export class App {
       updatedAt: now,
     };
     await this.#deps.store.insert(listing);
+    const videoSummary =
+      savedVideos.videos.length > 0
+        ? ` and ${savedVideos.videos.length} video${savedVideos.videos.length === 1 ? '' : 's'}`
+        : '';
     this.#recordUserMessage(
-      `Uploaded ${saved.photos.length} photo${saved.photos.length === 1 ? '' : 's'}${cleanNote ? `: ${cleanNote}` : ''}`,
+      `Uploaded ${saved.photos.length} photo${saved.photos.length === 1 ? '' : 's'}${videoSummary}${cleanNote ? `: ${cleanNote}` : ''}`,
       id,
     );
     if (saved.failures.length > 0) {
       await this.#say(`Skipped ${saved.failures.length} photo(s):\n${saved.failures.join('\n')}`, id);
     }
+    if (savedVideos.failures.length > 0) {
+      await this.#say(`Skipped ${savedVideos.failures.length} video(s):\n${savedVideos.failures.join('\n')}`, id);
+    }
     await this.#say(
-      `Got ${saved.photos.length} photo${saved.photos.length === 1 ? '' : 's'}. Looking up a recently sold eBay comp and drafting...`,
+      `Got ${saved.photos.length} photo${saved.photos.length === 1 ? '' : 's'}${videoSummary}. Looking up a recently sold eBay comp and drafting...`,
       id,
     );
     this.#run('draft', () => this.#draft(listing));
@@ -429,6 +572,7 @@ export class App {
       review?: boolean;
       weight?: PackageWeight;
       dimensions?: PackageDimensions;
+      quantity?: number;
     },
   ): Promise<{ listing?: Listing; duplicate?: boolean; error?: string }> {
     const trimmed = text.trim();
@@ -457,6 +601,7 @@ export class App {
     const id = `${now.slice(0, 10)}-${randomBytes(4).toString('hex')}`;
     const importFrom: ImportState = { platform: source, url, platformItemId, status: 'queued', attempts: 0 };
     if (review) importFrom.review = true;
+    const initialQuantity = options?.quantity && options.quantity > 1 && targets.includes('ebay') ? options.quantity : undefined;
     const listing: Listing = {
       id,
       note: trimmed,
@@ -466,6 +611,7 @@ export class App {
       mode,
       ...(options?.weight ? { initialWeight: { ...options.weight } } : {}),
       ...(options?.dimensions ? { initialDimensions: { ...options.dimensions } } : {}),
+      ...(initialQuantity ? { initialQuantity } : {}),
       importFrom,
       platforms: initPlatforms([source, ...targets], now),
       delistedFrom: [],
@@ -607,6 +753,159 @@ export class App {
         await this.#handleCommand(updated.id, note);
       }
       result = { listing: this.#deps.store.get(listingId) };
+    });
+    return result;
+  }
+
+  /** Appends uploaded videos to an existing listing. */
+  async addListingVideos(
+    listingId: string,
+    videos: UploadedVideo[],
+  ): Promise<{ listing?: Listing; error?: string; statusCode?: number }> {
+    const initial = this.#deps.store.get(listingId);
+    if (!initial) return { error: 'Listing not found.', statusCode: 404 };
+    if (videos.length === 0) return { error: 'At least one video is required.', statusCode: 400 };
+    let result: { listing?: Listing; error?: string; statusCode?: number } = {};
+    await this.#inListing(listingId, async () => {
+      const current = this.#deps.store.get(listingId);
+      if (!current) {
+        result = { error: 'Listing not found.', statusCode: 404 };
+        return;
+      }
+      if (current.status === 'drafting' && current.importFrom) {
+        result = { error: 'Still importing. One moment.', statusCode: 409 };
+        return;
+      }
+      if (current.status === 'publishing') {
+        result = { error: 'Already publishing.', statusCode: 409 };
+        return;
+      }
+      if (isUpdating(current)) {
+        result = { error: 'Already updating.', statusCode: 409 };
+        return;
+      }
+      if (['sold', 'delisted', 'cancelled'].includes(current.status)) {
+        result = { error: `This listing is ${current.status}.`, statusCode: 409 };
+        return;
+      }
+      const existingVideos = current.videos ?? [];
+      if (existingVideos.length + videos.length > MAX_VIDEOS_PER_LISTING) {
+        result = { error: `A listing can have at most ${MAX_VIDEOS_PER_LISTING} videos.`, statusCode: 400 };
+        return;
+      }
+      const videosDir = path.join(this.#options.dataDir, 'photos', current.id, 'videos');
+      const saved = await saveVideoBuffers(videos, videosDir, this.#deps.log, nextVideoIndex(existingVideos));
+      if (saved.failures.length > 0) {
+        await this.#say(`Skipped ${saved.failures.length} video(s):\n${saved.failures.join('\n')}`, current.id);
+      }
+      if (saved.videos.length === 0) {
+        result = { error: `No video could be saved. ${saved.failures[0] ?? ''}`.trim(), statusCode: 400 };
+        return;
+      }
+      let appended = false;
+      let rejectedReason = '';
+      let updated: Listing;
+      try {
+        updated = await this.#deps.store.update(current.id, (entry) => {
+          if (entry.status === 'publishing') {
+            rejectedReason = 'Already publishing.';
+            return;
+          }
+          if (isUpdating(entry)) {
+            rejectedReason = 'Already updating.';
+            return;
+          }
+          if (['sold', 'delisted', 'cancelled'].includes(entry.status)) {
+            rejectedReason = `This listing is ${entry.status}.`;
+            return;
+          }
+          if (entry.status === 'drafting' && entry.importFrom) {
+            rejectedReason = 'Still importing. One moment.';
+            return;
+          }
+          const list = entry.videos ?? [];
+          if (list.length + saved.videos.length > MAX_VIDEOS_PER_LISTING) {
+            rejectedReason = `A listing can have at most ${MAX_VIDEOS_PER_LISTING} videos.`;
+            return;
+          }
+          entry.videos = [...list, ...saved.videos];
+          appended = true;
+        });
+      } catch {
+        for (const file of saved.videos) await rm(file, { force: true }).catch(() => {});
+        result = { error: 'Listing not found.', statusCode: 404 };
+        return;
+      }
+      if (!appended) {
+        for (const file of saved.videos) await rm(file, { force: true }).catch(() => {});
+        result = { error: rejectedReason || 'Could not add videos right now.', statusCode: 409 };
+        return;
+      }
+      this.#recordUserMessage(`Added ${saved.videos.length} video${saved.videos.length === 1 ? '' : 's'}`, updated.id);
+      await this.#say(
+        `Added ${saved.videos.length} video${saved.videos.length === 1 ? '' : 's'} (total ${updated.videos?.length ?? 0}).`,
+        updated.id,
+      );
+      result = { listing: updated };
+    });
+    return result;
+  }
+
+  /** Removes a saved local video from a listing and deletes it from disk. */
+  async removeListingVideo(
+    listingId: string,
+    filename: string,
+  ): Promise<{ listing?: Listing; error?: string; statusCode?: number }> {
+    const initial = this.#deps.store.get(listingId);
+    if (!initial) return { error: 'Listing not found.', statusCode: 404 };
+    let result: { listing?: Listing; error?: string; statusCode?: number } = {};
+    await this.#inListing(listingId, async () => {
+      const current = this.#deps.store.get(listingId);
+      if (!current) {
+        result = { error: 'Listing not found.', statusCode: 404 };
+        return;
+      }
+      if (current.status === 'publishing') {
+        result = { error: 'Already publishing.', statusCode: 409 };
+        return;
+      }
+      if (isUpdating(current)) {
+        result = { error: 'Already updating.', statusCode: 409 };
+        return;
+      }
+      const existing = current.videos ?? [];
+      const target = existing.find((file) => path.basename(file) === filename);
+      if (!target) {
+        result = { error: 'Video not found.', statusCode: 404 };
+        return;
+      }
+      let removedFile: string | undefined;
+      let updated: Listing;
+      try {
+        updated = await this.#deps.store.update(current.id, (entry) => {
+          const list = entry.videos ?? [];
+          const idx = list.findIndex((file) => path.basename(file) === filename);
+          if (idx === -1) return;
+          removedFile = list[idx];
+          const next = list.filter((_, i) => i !== idx);
+          if (next.length > 0) entry.videos = next;
+          else delete entry.videos;
+        });
+      } catch {
+        result = { error: 'Listing not found.', statusCode: 404 };
+        return;
+      }
+      if (!removedFile) {
+        result = { error: 'Video not found.', statusCode: 404 };
+        return;
+      }
+      await rm(removedFile, { force: true }).catch((error: unknown) => {
+        this.#deps.log(`Could not delete video ${removedFile}: ${error instanceof Error ? error.message : String(error)}`);
+      });
+      const videosDir = path.join(this.#options.dataDir, 'photos', current.id, 'videos');
+      await rmdir(videosDir).catch(() => {});
+      this.#recordUserMessage(`Removed video ${filename}`, updated.id);
+      result = { listing: updated };
     });
     return result;
   }
@@ -829,6 +1128,16 @@ export class App {
         const price = parsePrice(patch.price);
         if (price === null) errors.push('Price must be a number above $0');
         else next.price = price;
+      }
+      if (patch.quantity !== undefined) {
+        if (patch.quantity === null || (typeof patch.quantity === 'string' && patch.quantity.trim() === '')) {
+          delete next.quantity;
+        } else {
+          const quantity = parseQuantity(patch.quantity);
+          if (quantity === null) errors.push('Quantity must be a whole number of at least 1');
+          else if (quantity === 1) delete next.quantity;
+          else next.quantity = quantity;
+        }
       }
       if (patch.condition !== undefined) {
         const condition = parseCondition(patch.condition);
@@ -1307,6 +1616,12 @@ export class App {
           dimensions: { ...latest.initialDimensions },
         };
       }
+      if (latest?.initialQuantity && latest.initialQuantity > 1) {
+        draft = {
+          ...draft,
+          quantity: latest.initialQuantity,
+        };
+      }
       const updated = await store.update(listing.id, (current) => {
         if (current.status !== 'drafting') return; // closed meanwhile
         current.draft = draft;
@@ -1510,6 +1825,9 @@ export class App {
     if (listing.initialDimensions) {
       draft = { ...draft, dimensions: { ...listing.initialDimensions } };
     }
+    if (listing.initialQuantity && listing.initialQuantity > 1) {
+      draft = { ...draft, quantity: listing.initialQuantity };
+    }
     const problems: string[] = [];
     let photosReordered = false;
     if (request) {
@@ -1530,12 +1848,13 @@ export class App {
       }
       if (request.edits.freeform) {
         try {
-          const { platformPrices, price: before, weight: prevWeight, dimensions: prevDimensions } = draft;
+          const { platformPrices, price: before, weight: prevWeight, dimensions: prevDimensions, quantity: prevQuantity } = draft;
           draft = { ...(await this.#deps.drafts.revise(draft, request.edits.freeform)) };
           if (platformPrices && draft.price === before) draft.platformPrices = platformPrices;
           else delete draft.platformPrices;
           if (prevWeight && !draft.weight) draft.weight = prevWeight;
           if (prevDimensions && !draft.dimensions) draft.dimensions = prevDimensions;
+          if (prevQuantity && !draft.quantity) draft.quantity = prevQuantity;
         } catch (error) {
           problems.push(`I could not apply "${request.edits.freeform}" (${error instanceof Error ? error.message : String(error)})`);
         }
@@ -1845,13 +2164,14 @@ export class App {
       for (const field of command.clear) delete draft[field];
       if (wantsAiEdit) {
         try {
-          const { platformPrices, price: before, weight: prevWeight, dimensions: prevDimensions } = draft;
+          const { platformPrices, price: before, weight: prevWeight, dimensions: prevDimensions, quantity: prevQuantity } = draft;
           draft = { ...(await this.#deps.drafts.revise(draft, command.freeform, addedPhotos)) };
           // The AI only knows the shared price. If it changed that, it is the price everywhere.
           if (platformPrices && draft.price === before) draft.platformPrices = platformPrices;
           else delete draft.platformPrices;
           if (prevWeight && !draft.weight) draft.weight = prevWeight;
           if (prevDimensions && !draft.dimensions) draft.dimensions = prevDimensions;
+          if (prevQuantity && !draft.quantity) draft.quantity = prevQuantity;
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error);
           problems.push(`I could not apply "${command.freeform}" (${reason})`);

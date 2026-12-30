@@ -557,3 +557,51 @@ test('initial weight and dimensions survive drafting, comp refinement, updateDra
   assert.equal(cleared.listing?.draft?.weight, undefined);
   assert.equal(cleared.listing?.draft?.dimensions, undefined);
 });
+
+test('initial quantity survives drafting, comp refinement, updateDraft, and AI revisions, and is eBay-only', async (t) => {
+  const h = await harness(t);
+  h.browser.onFindSoldComp = () => ({ status: 'found', comp: SOLD_COMP });
+  h.drafts.onCreate = async () => ({ ...DRAFT });
+
+  const created = await h.app.createListingFromPhotos([photoUpload('item.jpg')], '', ['ebay', 'mercari'], {
+    quantity: 3,
+  });
+  await h.app.idle();
+
+  assert.equal(h.listing(created.id).initialQuantity, 3);
+  assert.equal(h.listing(created.id).draft?.quantity, 3);
+
+  // updateDraft validates invalid quantity
+  const badQty = await h.app.updateDraft(created.id, { quantity: 0 });
+  assert.equal(badQty.statusCode, 400);
+  const floatQty = await h.app.updateDraft(created.id, { quantity: 2.5 });
+  assert.equal(floatQty.statusCode, 400);
+
+  // updateDraft updates quantity
+  const updated = await h.app.updateDraft(created.id, { quantity: 5 });
+  assert.equal(updated.error, undefined);
+  assert.equal(updated.listing?.draft?.quantity, 5);
+
+  // AI revision preserves quantity when omitted from revised output
+  h.drafts.onRevise = async (draft) => {
+    const { quantity, ...rest } = draft;
+    void quantity;
+    return { ...rest, title: 'Revised Multi Qty Item' };
+  };
+  await h.command('make title shorter', created.id);
+  assert.equal(h.listing(created.id).draft?.title, 'Revised Multi Qty Item');
+  assert.equal(h.listing(created.id).draft?.quantity, 5);
+
+  // Setting quantity back to 1 clears draft.quantity
+  const reset = await h.app.updateDraft(created.id, { quantity: 1 });
+  assert.equal(reset.error, undefined);
+  assert.equal(reset.listing?.draft?.quantity, undefined);
+
+  // Mercari-only listing ignores initial quantity
+  const mercariOnly = await h.app.createListingFromPhotos([photoUpload('m.jpg')], '', ['mercari'], {
+    quantity: 4,
+  });
+  await h.app.idle();
+  assert.equal(h.listing(mercariOnly.id).initialQuantity, undefined);
+  assert.equal(h.listing(mercariOnly.id).draft?.quantity, undefined);
+});

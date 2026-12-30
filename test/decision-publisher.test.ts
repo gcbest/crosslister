@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BrowseClient, findNode, findSectionNodes, parseSnapshot, selectRunTabsToClose } from '../src/browse-client.ts';
-import { publishEbayWithDecisions, publishMercariWithDecisions } from '../src/decision-publisher.ts';
+import { buildItemDecisionInput, publishEbayWithDecisions, publishMercariWithDecisions } from '../src/decision-publisher.ts';
 import type { BrowseCommandRunner } from '../src/ebay-comp.ts';
 import { DecisionsRateLimitError } from '../src/gemini-decisions.ts';
 import type { BatchDecisionResult, DecisionsClient, PageStateClassification } from '../src/gemini-decisions.ts';
@@ -2125,4 +2125,227 @@ test('publishMercariWithDecisions re-snapshots after filling inline dimensions s
   assert.ok(clicked.includes('e59'), 'clicked Next after dimensions enabled it');
   assert.ok(clicked.includes('e68'), 'picked cheapest carrier USPS Ground Advantage');
   assert.ok(clicked.includes('e75'), 'clicked Save after carrier enabled it');
+});
+
+test('publishEbayWithDecisions fills Quantity when > 1, falls back if Quantity input missing, and buildItemDecisionInput keeps quantity eBay-only', async () => {
+  const multiQtyListing = freshListing({
+    draft: { ...DRAFT, quantity: 3 },
+  });
+
+  // buildItemDecisionInput includes quantity for eBay only, not Mercari
+  const ebayInputText = buildItemDecisionInput(multiQtyListing, 'ebay', [], false)
+    .map((p) => (p.type === 'text' ? p.text : ''))
+    .join('\n');
+  assert.match(ebayInputText, /"quantity": 3/);
+  const mercariInputText = buildItemDecisionInput(multiQtyListing, 'mercari', [], false)
+    .map((p) => (p.type === 'text' ? p.text : ''))
+    .join('\n');
+  assert.doesNotMatch(mercariInputText, /"quantity":/);
+
+  const runEbay = async (includeQtyField: boolean, qty?: number) => {
+    let saved = false;
+    const filled: { ref?: string; value?: string }[] = [];
+    const runner: BrowseCommandRunner = async (_bin, args) => {
+      const cmd = args[0]!;
+      const payload = JSON.parse(args[2] ?? '{}') as Record<string, unknown>;
+      if (cmd === 'navigate') {
+        return { code: 0, stdout: JSON.stringify({ tab: 910, url: 'https://www.ebay.com/lstng?draftId=888&mode=AddItem', title: 'eBay' }), stderr: '' };
+      }
+      if (cmd === 'eval') {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            value: saved
+              ? { url: 'https://www.ebay.com/sh/lst/drafts', title: 'Drafts', bodySnippet: 'Draft saved' }
+              : { url: 'https://www.ebay.com/lstng?draftId=888&mode=AddItem', title: 'Complete your listing', bodySnippet: 'Editor' },
+          }),
+          stderr: '',
+        };
+      }
+      if (cmd === 'snapshot') {
+        if (saved) return { code: 0, stdout: '- heading "Drafts" [level=1]', stderr: '' };
+        const lines = [
+          '- textbox "Item title" [ref=e149]',
+          '- button "Format Buy It Now" [ref=e640]',
+          '- textbox "Item price" [ref=e641]',
+          ...(includeQtyField ? ['- textbox "Quantity" [ref=e642 value="1"]'] : []),
+          '- button "Save for later" [ref=e900]',
+        ];
+        return { code: 0, stdout: lines.join('\n'), stderr: '' };
+      }
+      if (cmd === 'fill') {
+        filled.push({ ref: String(payload['ref'] ?? ''), value: String(payload['value'] ?? '') });
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+      }
+      if (cmd === 'click') {
+        if (String(payload['ref'] ?? '') === 'e900') saved = true;
+        return { code: 0, stdout: JSON.stringify({ clicked: payload['ref'] }), stderr: '' };
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    };
+    const item = freshListing({
+      draft: { ...DRAFT, ...(qty ? { quantity: qty } : {}) },
+    });
+    const outcome = await publishEbayWithDecisions(item, 'draft', ['/tmp/01.jpg'], {
+      decisions: fakeDecisions(),
+      bin: '/fake/browse',
+      run: runner,
+      includeCoverPhoto: false,
+      settleDelayMs: 0,
+    });
+    return { outcome, filled };
+  };
+
+  // Fills Quantity when > 1
+  const okRes = await runEbay(true, 3);
+  assert.equal(okRes.outcome.outcome, 'done');
+  assert.ok(okRes.filled.some((f) => f.ref === 'e642' && f.value === '3'), 'filled eBay Quantity input with 3');
+
+  // Falls back if Quantity input is missing when quantity > 1
+  const fallbackRes = await runEbay(false, 3);
+  assert.equal(fallbackRes.outcome.outcome, 'fallback');
+  if (fallbackRes.outcome.outcome === 'fallback') {
+    assert.match(fallbackRes.outcome.reason, /Quantity/i);
+  }
+
+  // Does not require or touch Quantity input when quantity is omitted (defaults to 1)
+  const singleRes = await runEbay(false);
+  assert.equal(singleRes.outcome.outcome, 'done');
+  assert.ok(!singleRes.filled.some((f) => f.ref === 'e642'));
+});
+
+test('publishEbayWithDecisions finds truncated Continue without match, handles delayed Continue dialog, and handles direct /lstng navigation', async () => {
+  const editorSnap = [
+    '- button "Upload from computer" [ref=e147]',
+    '- textbox "Item title" [ref=e149]',
+    '- button "Format Buy It Now" [ref=e640]',
+    '- textbox "Item price" [ref=e641]',
+    '- textbox "Enter weight in pounds" [ref=e799]',
+    '- textbox "Enter weight in ounces" [ref=e800]',
+    '- button "Save for later" [ref=e863]',
+    '- button "List it" [ref=e862]',
+  ].join('\n');
+
+  // Case 1: "Continue without match" is truncated out of initial snapshot, found via `find`,
+  // condition modal renders on retry wait, and modal submit button is labeled "Continue".
+  {
+    let stage: 'identify_truncated' | 'loading_modal' | 'condition_modal' | 'editor' | 'drafts' = 'identify_truncated';
+    let loadingSnapshots = 0;
+    const clicked: string[] = [];
+    const findQueries: string[] = [];
+
+    const runner: BrowseCommandRunner = async (_bin, args) => {
+      const cmd = args[0]!;
+      const payload = JSON.parse(args[2] ?? '{}') as Record<string, unknown>;
+      if (cmd === 'navigate') {
+        return { code: 0, stdout: JSON.stringify({ tab: 401, url: 'https://www.ebay.com/sl/prelist/identify?title=Swim', title: 'eBay' }), stderr: '' };
+      }
+      if (cmd === 'eval') {
+        const url =
+          stage === 'editor'
+            ? 'https://www.ebay.com/lstng?draftId=5324118501501&mode=AddItem'
+            : stage === 'drafts'
+              ? 'https://www.ebay.com/sh/lst/drafts'
+              : 'https://www.ebay.com/sl/prelist/identify?title=Swim';
+        return { code: 0, stdout: JSON.stringify({ value: { url, title: 'eBay', bodySnippet: 'Listing' } }), stderr: '' };
+      }
+      if (cmd === 'snapshot') {
+        const find = typeof payload['find'] === 'string' ? payload['find'] : undefined;
+        if (find) findQueries.push(find);
+        if (stage === 'identify_truncated') {
+          if (find && /continue without match/i.test(find)) {
+            return { code: 0, stdout: '- button "Continue without match" [ref=e237]', stderr: '' };
+          }
+          return { code: 0, stdout: '- heading "Find a match" [level=1]\n- button "Catalog Match 1" [ref=e101]', stderr: '' };
+        }
+        if (stage === 'loading_modal') {
+          loadingSnapshots++;
+          if (loadingSnapshots >= 2) {
+            stage = 'condition_modal';
+          } else {
+            return { code: 0, stdout: '- heading "Find a match" [level=1]', stderr: '' };
+          }
+        }
+        if (stage === 'condition_modal') {
+          return {
+            code: 0,
+            stdout: [
+              '- dialog "Select the condition of your item"',
+              '  - radio "New" [ref=e240 unchecked]',
+              '  - radio "Used" [ref=e241 unchecked]',
+              '  - button "Continue" [ref=e242]',
+            ].join('\n'),
+            stderr: '',
+          };
+        }
+        return { code: 0, stdout: editorSnap, stderr: '' };
+      }
+      if (cmd === 'click') {
+        const ref = String(payload['ref'] ?? '');
+        clicked.push(ref);
+        if (ref === 'e237') stage = 'loading_modal';
+        else if (ref === 'e242') stage = 'editor';
+        else if (ref === 'e863') stage = 'drafts';
+        return { code: 0, stdout: JSON.stringify({ clicked: ref }), stderr: '' };
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    };
+
+    const res = await publishEbayWithDecisions(freshListing(), 'draft', ['/tmp/01.jpg'], {
+      decisions: fakeDecisions(),
+      bin: '/fake/browse',
+      run: runner,
+      includeCoverPhoto: false,
+      settleDelayMs: 0,
+    });
+    assert.equal(res.outcome, 'done');
+    assert.ok(findQueries.includes('Continue without match'), 'searched for truncated Continue without match button');
+    assert.ok(clicked.includes('e237'), 'clicked Continue without match');
+    assert.ok(clicked.includes('e241'), 'picked condition radio after delayed modal render');
+    assert.ok(clicked.includes('e242'), 'clicked dialog Continue button');
+  }
+
+  // Case 2: "Continue without match" navigates straight to /lstng (no Continue to listing button).
+  {
+    let stage: 'identify' | 'editor' | 'drafts' = 'identify';
+    const runner: BrowseCommandRunner = async (_bin, args) => {
+      const cmd = args[0]!;
+      const payload = JSON.parse(args[2] ?? '{}') as Record<string, unknown>;
+      if (cmd === 'navigate') {
+        return { code: 0, stdout: JSON.stringify({ tab: 402, url: 'https://www.ebay.com/sl/prelist/identify?title=Swim', title: 'eBay' }), stderr: '' };
+      }
+      if (cmd === 'eval') {
+        const url =
+          stage === 'editor'
+            ? 'https://www.ebay.com/lstng?draftId=5324118501502&mode=AddItem'
+            : stage === 'drafts'
+              ? 'https://www.ebay.com/sh/lst/drafts'
+              : 'https://www.ebay.com/sl/prelist/identify?title=Swim';
+        return { code: 0, stdout: JSON.stringify({ value: { url, title: 'eBay', bodySnippet: 'Listing' } }), stderr: '' };
+      }
+      if (cmd === 'snapshot') {
+        if (stage === 'identify') {
+          return { code: 0, stdout: '- button "Continue without match" [ref=e337]', stderr: '' };
+        }
+        return { code: 0, stdout: editorSnap, stderr: '' };
+      }
+      if (cmd === 'click') {
+        const ref = String(payload['ref'] ?? '');
+        if (ref === 'e337') stage = 'editor';
+        else if (ref === 'e863') stage = 'drafts';
+        return { code: 0, stdout: JSON.stringify({ clicked: ref }), stderr: '' };
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    };
+
+    const res = await publishEbayWithDecisions(freshListing(), 'draft', ['/tmp/01.jpg'], {
+      decisions: fakeDecisions(),
+      bin: '/fake/browse',
+      run: runner,
+      includeCoverPhoto: false,
+      settleDelayMs: 0,
+    });
+    assert.equal(res.outcome, 'done');
+    assert.equal(res.result.url, 'https://www.ebay.com/lstng?draftId=5324118501502&mode=AddItem');
+  }
 });

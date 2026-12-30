@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { chmod, copyFile, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -102,14 +103,16 @@ export class OpencodeBrowser implements BrowserAgent {
   }
 
   async publish(listing: Listing, platform: Platform, mode: PublishMode): Promise<PublishResult> {
-    const allowedPhotos = listing.photos.slice(0, getPlatform(platform).maxPhotos);
-    return this.#withStagedPhotos(allowedPhotos, async (photos) => {
+    const spec = getPlatform(platform);
+    const allowedPhotos = listing.photos.slice(0, spec.maxPhotos);
+    const allowedVideos = (listing.videos ?? []).filter((file) => existsSync(file)).slice(0, spec.maxVideos);
+    return this.#withStagedMedia(allowedPhotos, allowedVideos, async (photos, videos) => {
       let targetListing = listing;
       const direct = this.#options.directPublishers?.[platform];
       if (direct) {
         await this.#pace(platform);
         try {
-          const outcome = await direct(listing, mode, photos);
+          const outcome = await direct(listing, mode, photos, videos);
           if (outcome.outcome === 'done') return outcome.result;
           this.#options.log?.(
             `publish ${platform}: direct decision publisher deferred (${outcome.reason}); falling back to browser agent`,
@@ -138,7 +141,7 @@ export class OpencodeBrowser implements BrowserAgent {
         }
       }
       const reply = await this.#ask(
-        (tabGroup) => publishPrompt(targetListing, platform, mode, photos, tabGroup),
+        (tabGroup) => publishPrompt(targetListing, platform, mode, photos, tabGroup, videos),
         `crosslister: publish ${platform}`,
         true,
         platform,
@@ -150,7 +153,7 @@ export class OpencodeBrowser implements BrowserAgent {
 
   async update(listing: Listing, platform: Platform, photos: string[], sync: PhotoSync = 'append'): Promise<UpdateResult> {
     const allowedPhotos = sync === 'replace' ? photos.slice(0, getPlatform(platform).maxPhotos) : photos;
-    return this.#withStagedPhotos(allowedPhotos, async (staged) => {
+    return this.#withStagedMedia(allowedPhotos, [], async (staged) => {
       const reply = await this.#ask(
         (tabGroup) => updatePrompt(listing, platform, staged, sync, tabGroup),
         `crosslister: update ${platform}`,
@@ -162,8 +165,12 @@ export class OpencodeBrowser implements BrowserAgent {
     });
   }
 
-  async #withStagedPhotos<T>(sourcePhotos: string[], work: (staged: string[]) => Promise<T>): Promise<T> {
-    if (sourcePhotos.length === 0) return work([]);
+  async #withStagedMedia<T>(
+    sourcePhotos: string[],
+    sourceVideos: string[],
+    work: (stagedPhotos: string[], stagedVideos: string[]) => Promise<T>,
+  ): Promise<T> {
+    if (sourcePhotos.length === 0 && sourceVideos.length === 0) return work([], []);
     // Browse only reads uploads from its relay's temp dir or canonical /tmp, so stage in /tmp
     // (which works even when this app and the browse relay have different TMPDIR values).
     const staging = await createStagingDir();
@@ -175,7 +182,16 @@ export class OpencodeBrowser implements BrowserAgent {
         if (process.platform !== 'win32') await chmod(copy, 0o600);
         photos.push(copy);
       }
-      return await work(photos);
+      const videos: string[] = [];
+      for (const video of sourceVideos) {
+        const base = path.basename(video);
+        const targetName = photos.some((p) => path.basename(p) === base) ? `video-${base}` : base;
+        const copy = path.join(staging, targetName);
+        await copyFile(video, copy);
+        if (process.platform !== 'win32') await chmod(copy, 0o600);
+        videos.push(copy);
+      }
+      return await work(photos, videos);
     } finally {
       await rm(staging, { recursive: true, force: true });
     }

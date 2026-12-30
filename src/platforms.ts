@@ -19,6 +19,8 @@ export interface PlatformSpec {
   readonly itemIdPattern: RegExp;
   /** Maximum number of photos allowed on one listing. */
   readonly maxPhotos: number;
+  /** Maximum number of videos allowed on one listing (0 if the site does not support videos). */
+  readonly maxVideos: number;
   /** Optional seller-only SKU / custom label field name used to store Crosslister's listing ID. */
   readonly skuField?: string;
   /** Domains (subdomains included) allowed when downloading imported listing photos. */
@@ -116,6 +118,7 @@ export const PLATFORM_REGISTRY = {
     listingPathPattern: /\/itm\/(?:[^/]+\/)?(\d{9,})/,
     itemIdPattern: /^\d{9,}$/,
     maxPhotos: 24,
+    maxVideos: 1,
     skuField: 'Custom label (SKU)',
     imageHostDomains: ['ebayimg.com', 'ebaystatic.com'],
     upgradeImageUrl(url: URL): void {
@@ -163,6 +166,7 @@ export const PLATFORM_REGISTRY = {
     listingPathPattern: /\/item\/(m\d+)/i,
     itemIdPattern: /^m\d{6,}$/,
     maxPhotos: 12,
+    maxVideos: 0,
     imageHostDomains: ['mercdn.net', 'mercari.com'],
     urls: {
       home: 'https://www.mercari.com',
@@ -197,6 +201,7 @@ export const PLATFORM_REGISTRY = {
     listingPathPattern: /\/listing\/(\d{7,})/,
     itemIdPattern: /^\d{7,}$/,
     maxPhotos: 20,
+    maxVideos: 1,
     skuField: 'SKU',
     imageHostDomains: ['etsystatic.com', 'etsy.com'],
     upgradeImageUrl(url: URL): void {

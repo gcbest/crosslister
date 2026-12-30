@@ -52,6 +52,7 @@ export type DirectPublisherFn = (
   listing: Listing,
   mode: PublishMode,
   stagedPhotos: string[],
+  stagedVideos?: string[],
 ) => Promise<DirectPublishOutcome>;
 
 /**
@@ -63,7 +64,7 @@ export function createDecisionPublishers(
   options: DecisionPublisherOptions,
 ): Partial<Record<Platform, DirectPublisherFn>> {
   return {
-    ebay: (listing, mode, photos) => publishEbayWithDecisions(listing, mode, photos, options),
+    ebay: (listing, mode, photos, videos) => publishEbayWithDecisions(listing, mode, photos, options, videos),
     mercari: (listing, mode, photos) => publishMercariWithDecisions(listing, mode, photos, options),
   };
 }
@@ -82,6 +83,7 @@ export function buildItemDecisionInput(
     title: listing.draft.title,
     ...(listing.draft.description ? { description: listing.draft.description } : {}),
     priceUsd: price,
+    ...(platform === 'ebay' && listing.draft.quantity && listing.draft.quantity > 1 ? { quantity: listing.draft.quantity } : {}),
     condition: listing.draft.condition,
     brand: listing.draft.brand ?? null,
     categoryHint: listing.draft.categoryHint,
@@ -1244,6 +1246,7 @@ export async function publishEbayWithDecisions(
   mode: PublishMode,
   stagedPhotos: string[],
   options: DecisionPublisherOptions,
+  stagedVideos: string[] = [],
 ): Promise<DirectPublishOutcome> {
   const deferReason = shouldDeferToAgent(listing, 'ebay');
   if (deferReason) return { outcome: 'fallback', reason: deferReason };
@@ -1315,76 +1318,143 @@ export async function publishEbayWithDecisions(
 
     // Step 2: Prelist identify (optional category picker -> Continue without match -> Condition modal).
     if (/\/sl\/prelist\/identify/i.test(meta.url)) {
-      const catInput = findNode(snap, 'textbox', /enter a category/i);
-      if (catInput?.ref) {
-        const terms = categorySearchTerms(draft);
-        let pickedRadio = false;
-        for (const term of terms) {
-          await browse.fill(tab, { ref: catInput.ref, value: term });
-          await sleep(settleMs);
-          const catSnap = parseSnapshot(await browse.snapshot(tab));
-          const catRadios = findAllNodes(catSnap, 'radio');
-          if (catRadios.length > 0) {
-            const pickRes = await options.decisions.batchDecide(itemInput, [
-              {
-                id: 'prelist_category',
-                instructions: `Pick the closest eBay category for "${draft.title}" (categoryHint: "${draft.categoryHint}").`,
-                options: catRadios.map((n) => n.name),
-                noneOption: { label: 'None match', description: 'None of these categories fit the item.' },
-              },
-            ]);
-            const pick = pickRes.choices['prelist_category'];
-            if (pick && pick.selectedIndex !== null && pick.confidence >= minConfidence) {
-              await browse.click(tab, { ref: catRadios[pick.selectedIndex]!.ref! });
-              await sleep(Math.min(settleMs, 800));
-              pickedRadio = true;
-              break;
+      let categoryPicked = false;
+      let conditionPicked = false;
+      let continueNoMatchClicks = 0;
+      let waitedForRender = false;
+      const continueListingPattern = /continue to listing|go to listing/i;
+      const continueNoMatchPattern = /continue without(?: a)? match|list without(?: a)? match/i;
+
+      for (let step = 0; step < 6 && /\/sl\/prelist\/identify/i.test(meta.url); step++) {
+        const catInput = !categoryPicked ? findNode(snap, 'textbox', /enter a category/i) : undefined;
+        if (catInput?.ref) {
+          const terms = categorySearchTerms(draft);
+          let pickedRadio = false;
+          for (const term of terms) {
+            await browse.fill(tab, { ref: catInput.ref, value: term });
+            await sleep(settleMs);
+            const catSnap = parseSnapshot(await browse.snapshot(tab));
+            const catRadios = findAllNodes(catSnap, 'radio');
+            if (catRadios.length > 0) {
+              const pickRes = await options.decisions.batchDecide(itemInput, [
+                {
+                  id: 'prelist_category',
+                  instructions: `Pick the closest eBay category for "${draft.title}" (categoryHint: "${draft.categoryHint}").`,
+                  options: catRadios.map((n) => n.name),
+                  noneOption: { label: 'None match', description: 'None of these categories fit the item.' },
+                },
+              ]);
+              const pick = pickRes.choices['prelist_category'];
+              if (pick && pick.selectedIndex !== null && pick.confidence >= minConfidence) {
+                await browse.click(tab, { ref: catRadios[pick.selectedIndex]!.ref! });
+                await sleep(Math.min(settleMs, 800));
+                pickedRadio = true;
+                break;
+              }
             }
           }
+          if (!pickedRadio) {
+            return { outcome: 'fallback', reason: 'Could not select eBay prelist category with confidence' };
+          }
+          categoryPicked = true;
+          meta = await readPageMeta(browse, tab);
+          if (/\/lstng\b/i.test(meta.url)) break;
+          snap = parseSnapshot(await browse.snapshot(tab));
+          continue;
         }
-        if (!pickedRadio) {
-          return { outcome: 'fallback', reason: 'Could not select eBay prelist category with confidence' };
+
+        const dialogNodes = findSectionNodes(snap, 'dialog', /.*/);
+        const hasDialogOrRadios =
+          dialogNodes.length > 0 ||
+          findAllNodes(snap, 'radio').length > 0 ||
+          Boolean(findNode(snap, ['button', 'link'], continueListingPattern));
+
+        if (continueNoMatchClicks < 2 && !hasDialogOrRadios) {
+          const continueNoMatch = await findNodeOrSearch(
+            browse,
+            tab,
+            snap,
+            ['button', 'link'],
+            continueNoMatchPattern,
+            'Continue without match',
+          );
+          if (continueNoMatch?.ref) {
+            continueNoMatchClicks++;
+            await browse.click(tab, { ref: continueNoMatch.ref });
+            await sleep(settleMs);
+            await browse.waitFor(tab, { load: 'settle', timeout: 8_000 }).catch(() => undefined);
+            meta = await readPageMeta(browse, tab);
+            if (/\/lstng\b/i.test(meta.url)) break;
+            snap = parseSnapshot(await browse.snapshot(tab));
+            continue;
+          }
         }
-        snap = parseSnapshot(await browse.snapshot(tab));
-      }
 
-      const continueNoMatch = findNode(snap, 'button', /continue without match/i);
-      if (continueNoMatch?.ref) {
-        await browse.click(tab, { ref: continueNoMatch.ref });
-        await sleep(settleMs);
-        snap = parseSnapshot(await browse.snapshot(tab));
-      }
-
-      // Condition dialog ("Confirm details" / "Select the condition of your item").
-      const condRadios = findAllNodes(snap, 'radio');
-      if (condRadios.length > 0) {
-        const condRes = await options.decisions.batchDecide(itemInput, [
-          {
-            id: 'ebay_condition',
-            instructions: `Choose the closest eBay item condition for "${draft.condition}"${draft.flaws ? ` (flaws: ${draft.flaws})` : ''}.`,
-            options: condRadios.map((n) => n.name),
-          },
-        ]);
-        const condPick = condRes.choices['ebay_condition'];
-        if (!condPick || condPick.selectedIndex === null || condPick.confidence < minConfidence) {
-          return {
-            outcome: 'fallback',
-            reason: `Low confidence choosing eBay condition (${condPick?.confidence.toFixed(2) ?? '0'})`,
-          };
+        // Condition dialog ("Confirm details" / "Select the condition of your item").
+        const condScope = dialogNodes.length > 0 ? dialogNodes : snap;
+        const condRadios = !conditionPicked ? findAllNodes(condScope, 'radio') : [];
+        if (condRadios.length > 0) {
+          const condRes = await options.decisions.batchDecide(itemInput, [
+            {
+              id: 'ebay_condition',
+              instructions: `Choose the closest eBay item condition for "${draft.condition}"${draft.flaws ? ` (flaws: ${draft.flaws})` : ''}.`,
+              options: condRadios.map((n) => n.name),
+            },
+          ]);
+          const condPick = condRes.choices['ebay_condition'];
+          if (!condPick || condPick.selectedIndex === null || condPick.confidence < minConfidence) {
+            return {
+              outcome: 'fallback',
+              reason: `Low confidence choosing eBay condition (${condPick?.confidence.toFixed(2) ?? '0'})`,
+            };
+          }
+          await browse.click(tab, { ref: condRadios[condPick.selectedIndex]!.ref! });
+          conditionPicked = true;
+          await sleep(Math.min(settleMs, 600));
+          meta = await readPageMeta(browse, tab);
+          if (/\/lstng\b/i.test(meta.url)) break;
+          snap = parseSnapshot(await browse.snapshot(tab));
         }
-        await browse.click(tab, { ref: condRadios[condPick.selectedIndex]!.ref! });
-        await sleep(Math.min(settleMs, 600));
-        snap = parseSnapshot(await browse.snapshot(tab));
-      }
 
-      const continueListing = findNode(snap, 'button', /continue to listing/i);
-      if (!continueListing?.ref) {
+        const refreshedDialog = findSectionNodes(snap, 'dialog', /.*/);
+        const continueListing =
+          (await findNodeOrSearch(
+            browse,
+            tab,
+            snap,
+            ['button', 'link'],
+            continueListingPattern,
+            'Continue to listing',
+          )) ??
+          (refreshedDialog.length > 0 ? findNode(refreshedDialog, 'button', /^continue$/i) : undefined);
+
+        if (continueListing?.ref) {
+          await browse.click(tab, { ref: continueListing.ref });
+          await browse.waitFor(tab, { url: '/lstng', timeout: 20_000 }).catch(() => undefined);
+          await browse.waitFor(tab, { load: 'settle', timeout: 15_000 }).catch(() => undefined);
+          meta = await readPageMeta(browse, tab);
+          break;
+        }
+
+        if (!waitedForRender) {
+          waitedForRender = true;
+          await sleep(settleMs > 0 ? Math.max(settleMs, 1000) : 0);
+          await browse.waitFor(tab, { load: 'settle', timeout: 8_000 }).catch(() => undefined);
+          meta = await readPageMeta(browse, tab);
+          if (/\/lstng\b/i.test(meta.url)) break;
+          snap = parseSnapshot(await browse.snapshot(tab));
+          continue;
+        }
+
+        const visibleButtons = findAllNodes(snap, ['button', 'link'])
+          .map((n) => n.name)
+          .filter(Boolean)
+          .slice(0, 12);
+        options.log?.(
+          `ebay prelist: Continue to listing not found (url=${meta.url}, continueNoMatchClicks=${continueNoMatchClicks}, conditionPicked=${conditionPicked}, dialogs=${refreshedDialog.length}, buttons=${JSON.stringify(visibleButtons)})`,
+        );
         return { outcome: 'fallback', reason: 'eBay Continue to listing button not found' };
       }
-      await browse.click(tab, { ref: continueListing.ref });
-      await browse.waitFor(tab, { url: '/lstng', timeout: 20_000 }).catch(() => undefined);
-      await browse.waitFor(tab, { load: 'settle', timeout: 15_000 }).catch(() => undefined);
-      meta = await readPageMeta(browse, tab);
     }
 
     if (!/\/lstng\b/i.test(meta.url)) {
@@ -1415,6 +1485,24 @@ export async function publishEbayWithDecisions(
       }
       await sleep(settleMs * 2);
       snap = parseSnapshot(await browse.snapshot(tab));
+    }
+
+    // Best-effort video upload on eBay (uses the same Photos & Video file uploader).
+    if (stagedVideos.length > 0) {
+      try {
+        const videoBtn = findNode(snap, 'button', /upload video|add video|upload from computer/i);
+        if (videoBtn?.ref) {
+          await browse.upload(tab, { ref: videoBtn.ref, files: stagedVideos.slice(0, 1), timeout: 60_000 });
+        } else {
+          await browse.upload(tab, { selector: 'input[type=file]', files: stagedVideos.slice(0, 1), timeout: 60_000 });
+        }
+        await sleep(settleMs * 2);
+        snap = parseSnapshot(await browse.snapshot(tab));
+      } catch (error) {
+        options.log?.(
+          `eBay optional video upload skipped (${error instanceof Error ? error.message : String(error)})`,
+        );
+      }
     }
 
     // Step 4: Fill Item Title.
@@ -1471,7 +1559,7 @@ export async function publishEbayWithDecisions(
       await fillEbayDescription(browse, tab, snap, descToFill, settleMs);
     }
 
-    // Step 7: Verify Buy It Now format and fill Item price.
+    // Step 7: Verify Buy It Now format and fill Item price (and Quantity when > 1).
     const formatBtn = await findNodeOrSearch(browse, tab, snap, 'button', /^format\b/i, 'Format', { requireRef: false });
     if (formatBtn && !/buy it now/i.test(formatBtn.name)) {
       return { outcome: 'fallback', reason: `eBay listing format is "${formatBtn.name}" instead of Buy It Now`, draftUrl };
@@ -1483,6 +1571,24 @@ export async function publishEbayWithDecisions(
     await browse.fill(tab, { ref: priceBox.ref, value: String(price) });
     await browse.press(tab, { ref: priceBox.ref, key: 'Tab' });
     await sleep(Math.min(settleMs, 600));
+
+    const ebayQuantity = draft.quantity && draft.quantity > 1 ? draft.quantity : 1;
+    if (ebayQuantity > 1) {
+      const qtyBox = await findNodeOrSearch(
+        browse,
+        tab,
+        snap,
+        ['textbox', 'spinbutton'],
+        /\bquantity\b/i,
+        'Quantity',
+      );
+      if (!qtyBox?.ref) {
+        return { outcome: 'fallback', reason: 'eBay Quantity textbox not found', draftUrl };
+      }
+      await browse.fill(tab, { ref: qtyBox.ref, value: String(ebayQuantity) });
+      await browse.press(tab, { ref: qtyBox.ref, key: 'Tab' });
+      await sleep(Math.min(settleMs, 600));
+    }
 
     // Step 8: Configure package weight, dimensions, and cheapest eligible shipping option.
     snap = parseSnapshot(await browse.snapshot(tab));

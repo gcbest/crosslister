@@ -1,4 +1,4 @@
-import { cleanTitle, parseCondition, parsePrice, parseShipping } from './draft.ts';
+import { cleanTitle, parseCondition, parsePrice, parseQuantity, parseShipping } from './draft.ts';
 import { formatPrice } from './messages.ts';
 import {
   ALL_PLATFORMS,
@@ -28,7 +28,7 @@ export type ThreadCommand =
   | {
       kind: 'edit';
       edits: Partial<Draft>;
-      clear: ('brand' | 'flaws' | 'weight' | 'dimensions')[];
+      clear: ('brand' | 'flaws' | 'weight' | 'dimensions' | 'quantity')[];
       /** In order. Only there when a plain `edits.price` cannot say it; then `edits.price` is not set. */
       prices?: PriceChange[];
       photos?: PhotoChange[];
@@ -339,7 +339,7 @@ function parseEdits(text: string): ThreadCommand {
     const update = UPDATE_RE.exec(simplify(segment));
     const price = /^(?:price\s*(?:to|:|=)?\s*)?(\$\s*[\d.,]+|[\d.,]+(?=\s*$))$/i.exec(segment);
     const edit =
-      /^(price|title|description|desc|condition|brand|category|shipping|ship|weight|wt|dimensions?|dims?|flaws?)(?:\s*[:=]\s*|\s+)(\S[\s\S]*)$/i.exec(
+      /^(price|quantity|qty|title|description|desc|condition|brand|category|shipping|ship|weight|wt|dimensions?|dims?|flaws?)(?:\s*[:=]\s*|\s+)(\S[\s\S]*)$/i.exec(
         segment,
       );
     const bareNumber = price && !/^price|^\$/i.test(segment);
@@ -494,6 +494,9 @@ export function applyPhotoChanges<T>(photos: T[], changes: PhotoChange[]): { pho
 function startsField(name: string, value: string, openField: string): boolean {
   const field = canonicalField(name);
   if (field === 'price') return !FREE_TEXT.has(openField) || parsePrice(value) !== null;
+  if (field === 'quantity') {
+    return !FREE_TEXT.has(openField) || /^(none|no|n\/a|-|clear|reset)$/i.test(value) || parseQuantity(value) !== null;
+  }
   if (field === 'condition') return !FREE_TEXT.has(openField) || parseCondition(value) !== null;
   if (field === 'shipping') return !FREE_TEXT.has(openField) || parseShipping(value) !== null;
   if (field === 'weight') {
@@ -507,6 +510,7 @@ function startsField(name: string, value: string, openField: string): boolean {
 
 function canonicalField(name: string): string {
   const field = name.toLowerCase();
+  if (field === 'qty') return 'quantity';
   if (field === 'desc') return 'description';
   if (field === 'ship') return 'shipping';
   if (field === 'flaw') return 'flaws';
@@ -524,6 +528,16 @@ function applyField(command: Extract<ThreadCommand, { kind: 'edit' }>, prices: P
       const price = parsePrice(value);
       if (price === null) errors.push(`"${value}" is not a price above 0`);
       else prices.push({ kind: 'set', price });
+      break;
+    }
+    case 'quantity': {
+      if (/^(none|no|n\/a|-|clear|reset)$/i.test(value)) clear.push('quantity');
+      else {
+        const parsed = parseQuantity(value);
+        if (parsed === null) errors.push(`"${value}" is not a whole number quantity of at least 1`);
+        else if (parsed === 1) clear.push('quantity');
+        else edits.quantity = parsed;
+      }
       break;
     }
     case 'condition': {

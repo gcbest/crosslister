@@ -1135,3 +1135,28 @@ test('eBay publishPrompt and updatePrompt normalize description whitespace and i
   const mercariPub = publishPrompt(listing, 'mercari', 'draft', ['/p/1.jpg']);
   assert.doesNotMatch(mercariPub, /Show HTML code/);
 });
+
+test('publishPrompt and updatePrompt apply quantity to eBay only and omit it for Mercari', () => {
+  const listing = makeListing({
+    draft: {
+      ...DRAFT,
+      quantity: 4,
+    },
+  });
+
+  const ebayPub = publishPrompt(listing, 'ebay', 'draft', ['/p/1.jpg']);
+  assert.match(ebayPub, /"quantity": 4/);
+  assert.match(ebayPub, /quantity 4\. No automatic price drops\./);
+
+  const mercariPub = publishPrompt(listing, 'mercari', 'draft', ['/p/1.jpg']);
+  assert.doesNotMatch(mercariPub, /"quantity":/);
+  assert.match(mercariPub, /quantity 1\. No automatic price drops\./);
+
+  const ebayUpd = updatePrompt(listing, 'ebay', []);
+  assert.match(ebayUpd, /"quantity": 4/);
+  assert.match(ebayUpd, /quantity \(4\)/);
+
+  const mercariUpd = updatePrompt(listing, 'mercari', []);
+  assert.doesNotMatch(mercariUpd, /"quantity":/);
+  assert.doesNotMatch(mercariUpd, /quantity \(4\)/);
+});

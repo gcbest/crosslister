@@ -27,6 +27,21 @@ export function parsePrice(value: unknown): number | null {
   return rounded > 0 ? rounded : null;
 }
 
+export const MAX_QUANTITY = 9999;
+
+export function parseQuantity(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isInteger(value) && value >= 1 && value <= MAX_QUANTITY ? value : null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isInteger(parsed) && parsed >= 1 && parsed <= MAX_QUANTITY ? parsed : null;
+  }
+  return null;
+}
+
 export function parseCondition(value: unknown): Condition | null {
   const text = String(value ?? '')
     .toLowerCase()
@@ -111,6 +126,8 @@ export function validateDraft(value: JsonObject): Draft {
   if (weight) draft.weight = weight;
   const dimensions = parseDimensions(value['dimensions']);
   if (dimensions) draft.dimensions = dimensions;
+  const quantity = parseQuantity(value['quantity']);
+  if (quantity && quantity > 1) draft.quantity = quantity;
   return draft;
 }
 
@@ -236,7 +253,7 @@ export function validateDraftWithSelection(
 }
 
 export function revisePrompt(draft: Draft, instruction: string, hasPhotos = false): string {
-  const { platformPrices, ...shared } = draft; // the AI only deals in the shared price
+  const { platformPrices, quantity, ...shared } = draft; // the AI only deals in the shared price; quantity is eBay-only
   const photosNote = hasPhotos ? '\nNew photos of the item are attached; use what they show if relevant to the requested change.' : '';
   return `Here is the current listing draft:
 ${JSON.stringify(shared, null, 2)}

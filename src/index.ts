@@ -178,6 +178,7 @@ async function main(): Promise<void> {
       photoMaxDimension: config.photoMaxDimension,
       photoJpegQuality: config.photoJpegQuality,
       pruneClosedPhotosDays: config.pruneClosedPhotosDays,
+      pruneLiveVideosDays: config.pruneLiveVideosDays,
     },
     {
       post,
@@ -306,13 +307,14 @@ async function main(): Promise<void> {
       ? ` Photos: max ${config.photoMaxDimension}px q=${config.photoJpegQuality}.`
       : ' Photos: resize off.';
   const pruneNote = config.pruneClosedPhotosDays > 0 ? ` Prune closed photos: after ${config.pruneClosedPhotosDays}d.` : ' Prune closed photos: off.';
+  const videoPruneNote = config.pruneLiveVideosDays > 0 ? ` Prune live videos: after ${config.pruneLiveVideosDays}d.` : ' Prune live videos: off.';
   const alertChannels: string[] = [];
   if (config.alerts.email) alertChannels.push(`email (${config.alerts.email.to})`);
   if (config.alerts.webhook) alertChannels.push('webhook');
   const alertsNote = alertChannels.length > 0 ? ` Alerts: ${alertChannels.join(', ')}.` : ' Alerts: Web UI only.';
   const ebayApiNote = config.ebayApi ? ` eBay API: ${config.ebayApi.environment}.` : '';
   log(
-    `Platforms: ${config.platforms.join(', ')}. Publish mode: ${config.publishMode}. Sale checks: ${checks}. Status sync: ${statusSync}.${photoNote}${pruneNote}${directDraftNote}${decisionsNote}${ebayApiNote}${gmailNote}${alertsNote}${config.autoDelistDryRun ? ' Automatic delisting is a dry run.' : ''}${untrackedNote}`,
+    `Platforms: ${config.platforms.join(', ')}. Publish mode: ${config.publishMode}. Sale checks: ${checks}. Status sync: ${statusSync}.${photoNote}${pruneNote}${videoPruneNote}${directDraftNote}${decisionsNote}${ebayApiNote}${gmailNote}${alertsNote}${config.autoDelistDryRun ? ' Automatic delisting is a dry run.' : ''}${untrackedNote}`,
   );
 }
 

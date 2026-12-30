@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
 import type { App, DraftPatch, StoragePatch } from '../app.ts';
 import { PROJECT_ROOT } from '../config.ts';
+import { parseQuantity } from '../draft.ts';
 import { isOpen, listingStage } from '../messages.ts';
 import { ensurePhotoThumbnail } from '../photos.ts';
 import {
@@ -41,6 +42,7 @@ import type {
   SoldComp,
 } from '../types.ts';
 import { draftAppUrl } from '../urls.ts';
+import { MAX_VIDEOS_PER_LISTING } from '../videos.ts';
 import type { ActivityEntry, ActivityLog } from './activity.ts';
 import { AuthManager, isOriginAllowed } from './auth.ts';
 import { filterListingsByQuery } from './search.ts';
@@ -60,11 +62,26 @@ const SAFE_PHOTO_MIME: Record<string, string> = {
   '.heif': 'image/heif',
 };
 
+const SAFE_VIDEO_MIME: Record<string, string> = {
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.3gp': 'video/3gpp',
+  '.3g2': 'video/3gpp2',
+};
+
 export interface WebPhoto {
   index: number;
   filename: string;
   url: string;
   thumbUrl: string;
+}
+
+export interface WebVideo {
+  index: number;
+  filename: string;
+  url: string;
+  contentType: string;
 }
 
 export interface WebStoragePhoto {
@@ -87,6 +104,7 @@ export interface WebListing {
   id: string;
   note: string;
   photos: WebPhoto[];
+  videos: WebVideo[];
   draft: Draft | null;
   comp?: SoldComp;
   storage?: WebStorageLocation;
@@ -96,6 +114,7 @@ export interface WebListing {
   mode: PublishMode;
   initialWeight?: PackageWeight;
   initialDimensions?: PackageDimensions;
+  initialQuantity?: number;
   cancelRequested?: boolean;
   importFrom?: ImportState;
   trackedPlatforms: Platform[];
@@ -123,12 +142,14 @@ export interface WebStateSnapshot {
   stateRev: number;
   config: {
     platforms: Platform[];
-    allPlatforms: { id: Platform; name: string; maxPhotos: number; appName: string; draftLabel: string; androidPackage: string }[];
+    allPlatforms: { id: Platform; name: string; maxPhotos: number; maxVideos: number; appName: string; draftLabel: string; androidPackage: string }[];
     publishMode: PublishMode;
     dryRun: boolean;
     saleCheckIntervalMinutes: number;
     saleCheckTimes?: readonly string[];
     statusSyncIntervalMinutes: number;
+    pruneLiveVideosDays: number;
+    maxVideosPerListing: number;
     gmailEnabled: boolean;
     authEnabled: boolean;
     conditions: readonly string[];
@@ -253,6 +274,16 @@ export function serializeListing(listing: Listing, preferredPlatforms: readonly 
         thumbUrl: `${url}?size=thumb`,
       };
     }),
+    videos: (listing.videos ?? []).map((filePath, idx) => {
+      const filename = path.basename(filePath);
+      const ext = path.extname(filename).toLowerCase();
+      return {
+        index: idx + 1,
+        filename,
+        url: `/api/listings/${encodeURIComponent(listing.id)}/videos/${encodeURIComponent(filename)}`,
+        contentType: SAFE_VIDEO_MIME[ext] ?? 'video/mp4',
+      };
+    }),
     draft: listing.draft,
     ...(listing.comp ? { comp: listing.comp } : {}),
     ...(storage ? { storage } : {}),
@@ -262,6 +293,7 @@ export function serializeListing(listing: Listing, preferredPlatforms: readonly 
     mode: listing.mode,
     ...(listing.initialWeight ? { initialWeight: listing.initialWeight } : {}),
     ...(listing.initialDimensions ? { initialDimensions: listing.initialDimensions } : {}),
+    ...(listing.initialQuantity ? { initialQuantity: listing.initialQuantity } : {}),
     ...(listing.cancelRequested ? { cancelRequested: true } : {}),
     ...(listing.importFrom ? { importFrom: listing.importFrom } : {}),
     trackedPlatforms: tracked,
@@ -555,6 +587,7 @@ export class WebServer {
             id,
             name: PLATFORM_NAMES[id],
             maxPhotos: spec.maxPhotos,
+            maxVideos: spec.maxVideos,
             appName: spec.app.name,
             draftLabel: spec.app.draftLabel,
             androidPackage: spec.app.androidPackage,
@@ -565,6 +598,8 @@ export class WebServer {
         saleCheckIntervalMinutes: app.saleCheckIntervalMinutes,
         saleCheckTimes: app.saleCheckTimes ?? [],
         statusSyncIntervalMinutes: app.statusSyncIntervalMinutes,
+        pruneLiveVideosDays: app.pruneLiveVideosDays,
+        maxVideosPerListing: MAX_VIDEOS_PER_LISTING,
         gmailEnabled: this.#options.gmailEnabled,
         authEnabled: this.#auth.enabled,
         conditions: CONDITIONS,
@@ -689,12 +724,21 @@ export class WebServer {
     }
 
     if (pathname === '/api/listings' && method === 'POST') {
-      const { fields, photos } = await parseMultipartUpload(req, this.#options.uploadLimits);
+      const { fields, photos, videos } = await parseMultipartUpload(req, this.#options.uploadLimits);
       if (photos.length === 0) throw new HttpError(400, 'Select at least one photo.');
       const note = fields['note'] ?? '';
       const platforms = parseRequestedPlatforms(fields['platforms']);
       const shipping = parseRequestShipping(fields);
-      const listing = await this.#options.app.createListingFromPhotos(photos, note, platforms, shipping);
+      const quantity = parseRequestQuantity(fields);
+      const createOptions =
+        shipping || quantity !== undefined || videos.length > 0
+          ? {
+              ...(shipping ?? {}),
+              ...(quantity !== undefined ? { quantity } : {}),
+              ...(videos.length > 0 ? { videos } : {}),
+            }
+          : undefined;
+      const listing = await this.#options.app.createListingFromPhotos(photos, note, platforms, createOptions);
       return this.#sendJson(req, res, 201, { listing: serializeListing(listing, this.#options.app.platforms) });
     }
 
@@ -706,6 +750,7 @@ export class WebServer {
       let mode: PublishMode | undefined;
       let review: boolean | undefined;
       let shipping: { weight?: PackageWeight; dimensions?: PackageDimensions } | undefined;
+      let quantity: number | undefined;
       if (contentType.startsWith('multipart/form-data')) {
         const parsed = await parseMultipartUpload(req, this.#options.uploadLimits);
         text = parsed.fields['text'] ?? parsed.fields['url'] ?? '';
@@ -714,6 +759,7 @@ export class WebServer {
         mode = parseRequestedMode(parsed.fields['mode']);
         review = parseRequestedBool(parsed.fields['review']);
         shipping = parseRequestShipping(parsed.fields);
+        quantity = parseRequestQuantity(parsed.fields);
       } else {
         const body = await readJsonBody(req);
         text = typeof body['text'] === 'string' ? body['text'] : typeof body['url'] === 'string' ? body['url'] : '';
@@ -721,19 +767,22 @@ export class WebServer {
         mode = parseRequestedMode(body['mode']);
         review = parseRequestedBool(body['review']);
         shipping = parseRequestShipping(body);
+        quantity = parseRequestQuantity(body);
       }
       const importOptions =
         targets !== undefined ||
         mode !== undefined ||
         review !== undefined ||
         shipping?.weight !== undefined ||
-        shipping?.dimensions !== undefined
+        shipping?.dimensions !== undefined ||
+        quantity !== undefined
           ? {
               ...(targets ? { targets } : {}),
               ...(mode ? { mode } : {}),
               ...(review !== undefined ? { review } : {}),
               ...(shipping?.weight ? { weight: shipping.weight } : {}),
               ...(shipping?.dimensions ? { dimensions: shipping.dimensions } : {}),
+              ...(quantity !== undefined ? { quantity } : {}),
             }
           : undefined;
       const outcome = await this.#options.app.createListingFromLink(text, photos, importOptions);
@@ -771,9 +820,35 @@ export class WebServer {
     const addPhotosMatch = /^\/api\/listings\/([^/]+)\/photos$/.exec(pathname);
     if (addPhotosMatch && method === 'POST') {
       const listingId = safeDecode(addPhotosMatch[1]!);
-      const { fields, photos } = await parseMultipartUpload(req, this.#options.uploadLimits);
+      const { fields, photos } = await parseMultipartUpload(req, { ...this.#options.uploadLimits, maxVideos: 0 });
       if (photos.length === 0) throw new HttpError(400, 'Select at least one photo.');
       const outcome = await this.#options.app.addListingPhotos(listingId, photos, fields['text'] ?? fields['note'] ?? '');
+      if (outcome.error) throw new HttpError(outcome.statusCode ?? 400, outcome.error);
+      return this.#sendJson(req, res, 200, { listing: serializeListing(outcome.listing!, this.#options.app.platforms) });
+    }
+
+    // /api/listings/:id/videos/:filename
+    const videoMatch = /^\/api\/listings\/([^/]+)\/videos\/([^/]+)$/.exec(pathname);
+    if (videoMatch && (method === 'GET' || method === 'HEAD')) {
+      const listingId = safeDecode(videoMatch[1]!);
+      const filename = safeDecode(videoMatch[2]!);
+      return this.#serveVideo(req, res, method, listingId, filename);
+    }
+    if (videoMatch && method === 'DELETE') {
+      const listingId = safeDecode(videoMatch[1]!);
+      const filename = safeDecode(videoMatch[2]!);
+      const outcome = await this.#options.app.removeListingVideo(listingId, filename);
+      if (outcome.error) throw new HttpError(outcome.statusCode ?? 400, outcome.error);
+      return this.#sendJson(req, res, 200, { listing: serializeListing(outcome.listing!, this.#options.app.platforms) });
+    }
+
+    // /api/listings/:id/videos
+    const addVideosMatch = /^\/api\/listings\/([^/]+)\/videos$/.exec(pathname);
+    if (addVideosMatch && method === 'POST') {
+      const listingId = safeDecode(addVideosMatch[1]!);
+      const { videos } = await parseMultipartUpload(req, { ...this.#options.uploadLimits, maxPhotos: 0 });
+      if (videos.length === 0) throw new HttpError(400, 'Select at least one video.');
+      const outcome = await this.#options.app.addListingVideos(listingId, videos);
       if (outcome.error) throw new HttpError(outcome.statusCode ?? 400, outcome.error);
       return this.#sendJson(req, res, 200, { listing: serializeListing(outcome.listing!, this.#options.app.platforms) });
     }
@@ -793,7 +868,7 @@ export class WebServer {
       const contentType = (req.headers['content-type'] ?? '').toLowerCase();
       const patch: StoragePatch = {};
       if (contentType.startsWith('multipart/form-data')) {
-        const parsed = await parseMultipartUpload(req, { ...this.#options.uploadLimits, maxPhotos: 1 });
+        const parsed = await parseMultipartUpload(req, { ...this.#options.uploadLimits, maxPhotos: 1, maxVideos: 0 });
         if (Object.hasOwn(parsed.fields, 'description')) {
           patch.description = parsed.fields['description'];
         }
@@ -962,6 +1037,126 @@ export class WebServer {
 
     const storageDir = path.resolve(this.#options.dataDir, 'photos', listing.id, 'storage');
     return this.#serveImageFile(req, res, method, matched, storageDir, sizeParam);
+  }
+
+  async #serveVideo(
+    req: IncomingMessage,
+    res: ServerResponse,
+    method: string,
+    listingId: string,
+    filename: string,
+  ): Promise<void> {
+    if (!filename || filename.includes('/') || filename.includes('\\') || filename.includes('..') || filename.includes('\0')) {
+      throw new HttpError(400, 'Invalid video filename.');
+    }
+    const listing = this.#options.store.peek(listingId);
+    if (!listing) throw new HttpError(404, 'Listing not found.');
+    const matched = (listing.videos ?? []).find((candidate) => path.basename(candidate) === filename);
+    if (!matched) throw new HttpError(404, 'Video not found.');
+
+    const videosDir = path.resolve(this.#options.dataDir, 'photos', listing.id, 'videos');
+    const resolved = path.resolve(matched);
+    if (!resolved.startsWith(`${videosDir}${path.sep}`)) {
+      throw new HttpError(403, 'Video path is outside listing storage.');
+    }
+    const ext = path.extname(resolved).toLowerCase();
+    const mime = SAFE_VIDEO_MIME[ext];
+    if (!mime) throw new HttpError(415, 'Unsupported video file type.');
+
+    let targetStat: Awaited<ReturnType<typeof stat>>;
+    try {
+      targetStat = await stat(resolved);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new HttpError(404, 'Video file missing on disk.');
+      throw error;
+    }
+
+    const totalSize = targetStat.size;
+    const etag = formatStatEtag(targetStat);
+    const lastModified = targetStat.mtime.toUTCString();
+    const cacheControl = 'private, max-age=31536000, immutable';
+    const rangeHeader = req.headers.range;
+
+    if (!rangeHeader && ifNoneMatchMatches(req.headers['if-none-match'], etag)) {
+      res.writeHead(304, {
+        ETag: etag,
+        'Last-Modified': lastModified,
+        'Cache-Control': cacheControl,
+        'Accept-Ranges': 'bytes',
+      });
+      res.end();
+      return;
+    }
+
+    let start = 0;
+    let end = totalSize > 0 ? totalSize - 1 : 0;
+    let statusCode = 200;
+
+    if (rangeHeader && totalSize > 0) {
+      const range = parseByteRange(rangeHeader, totalSize);
+      if (!range) {
+        res.writeHead(416, {
+          'Content-Range': `bytes */${totalSize}`,
+          'Accept-Ranges': 'bytes',
+        });
+        res.end();
+        return;
+      }
+      start = range.start;
+      end = range.end;
+      statusCode = 206;
+    }
+
+    const chunkSize = totalSize === 0 ? 0 : end - start + 1;
+    const headers: Record<string, string> = {
+      'Content-Type': mime,
+      'Content-Length': String(chunkSize),
+      'Accept-Ranges': 'bytes',
+      ETag: etag,
+      'Last-Modified': lastModified,
+      'Cache-Control': cacheControl,
+    };
+    if (statusCode === 206) {
+      headers['Content-Range'] = `bytes ${start}-${end}/${totalSize}`;
+    }
+
+    if (method === 'HEAD') {
+      res.writeHead(statusCode, headers);
+      res.end();
+      return;
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      const stream = createReadStream(resolved, totalSize > 0 ? { start, end } : undefined);
+      let opened = false;
+      const onResClose = () => {
+        stream.destroy();
+        resolve();
+      };
+      stream.once('open', () => {
+        opened = true;
+        res.writeHead(statusCode, headers);
+        stream.pipe(res);
+      });
+      stream.once('end', () => {
+        res.off('close', onResClose);
+        resolve();
+      });
+      stream.once('error', (error) => {
+        res.off('close', onResClose);
+        if (!opened) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+            reject(new HttpError(404, 'Video file missing on disk.'));
+          } else {
+            reject(error);
+          }
+          return;
+        }
+        if (!res.destroyed) res.destroy(error);
+        resolve();
+      });
+      res.once('close', onResClose);
+    });
   }
 
   async #serveImageFile(
@@ -1236,6 +1431,13 @@ function parseRequestShipping(raw: Record<string, unknown>): { weight?: PackageW
   return { ...(weight ? { weight } : {}), ...(dimensions ? { dimensions } : {}) };
 }
 
+function parseRequestQuantity(raw: Record<string, unknown>): number | undefined {
+  if (isBlankValue(raw['quantity'])) return undefined;
+  const parsed = parseQuantity(raw['quantity']);
+  if (parsed === null) throw new HttpError(400, 'Quantity must be a whole number of at least 1.');
+  return parsed > 1 ? parsed : undefined;
+}
+
 function prepareStaticAsset(content: string): PreparedAsset {
   const raw = Buffer.from(content, 'utf8');
   const etagBase = createHash('sha256').update(raw).digest('hex').slice(0, 16);
@@ -1335,6 +1537,27 @@ function injectUiVersionIntoHtml(html: string, version: string): string {
   out = out.replace('href="/styles.css"', `href="/styles.css?v=${version}"`);
   out = out.replace('src="/app.js"', `src="/app.js?v=${version}"`);
   return out;
+}
+
+function parseByteRange(header: string, totalSize: number): { start: number; end: number } | null {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(header.trim());
+  if (!match) return null;
+  const [, rawStart, rawEnd] = match;
+  if (!rawStart && !rawEnd) return null;
+  let start: number;
+  let end: number;
+  if (!rawStart) {
+    const suffix = Number(rawEnd);
+    if (!Number.isInteger(suffix) || suffix <= 0) return null;
+    start = Math.max(0, totalSize - suffix);
+    end = totalSize - 1;
+  } else {
+    start = Number(rawStart);
+    end = rawEnd ? Number(rawEnd) : totalSize - 1;
+    if (!Number.isInteger(start) || !Number.isInteger(end)) return null;
+  }
+  if (start < 0 || start >= totalSize || end < start) return null;
+  return { start, end: Math.min(end, totalSize - 1) };
 }
 
 function safeDecode(segment: string): string {

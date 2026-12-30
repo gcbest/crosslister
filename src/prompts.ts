@@ -48,9 +48,14 @@ function rules(platform: Platform, tabGroup?: string): string {
 /** The draft as one site should show it: one price, nothing about other sites, and empty description omitted. */
 function draftFor(listing: Listing, platform: Platform): Omit<Draft, 'description'> & { description?: string } {
   if (!listing.draft) throw new Error('Listing has no draft');
-  const { platformPrices, description, ...rest } = listing.draft;
+  const { platformPrices, description, quantity, ...rest } = listing.draft;
   const trimmed = normalizeDescriptionText(description);
-  return { ...rest, ...(trimmed ? { description: trimmed } : {}), price: priceForPlatform(listing.draft, platform) };
+  return {
+    ...rest,
+    ...(trimmed ? { description: trimmed } : {}),
+    ...(platform === 'ebay' && quantity && quantity > 1 ? { quantity } : {}),
+    price: priceForPlatform(listing.draft, platform),
+  };
 }
 
 export function publishPrompt(
@@ -59,6 +64,7 @@ export function publishPrompt(
   mode: PublishMode,
   photos: string[],
   tabGroup?: string,
+  videos: string[] = [],
 ): string {
   const draft = draftFor(listing, platform);
   const state = listing.platforms[platform];
@@ -85,19 +91,28 @@ export function publishPrompt(
   const skuStep = spec.skuField
     ? ` If the "${spec.skuField}" field is visible, enter ${listingSku(listing.id)} so Crosslister can sync this item automatically (skip it if the field is hidden or unavailable).`
     : '';
+  const quantity = platform === 'ebay' && draft.quantity && draft.quantity > 1 ? draft.quantity : 1;
+  const videoBlock =
+    videos.length > 0
+      ? `\n\nOptional video(s) to upload if ${spec.name} supports video (local file paths):\n${videos.map((video) => `- ${video}`).join('\n')}`
+      : '';
+  const videoStep =
+    videos.length > 0
+      ? ` Also upload the optional video above if the form has a video uploader; if ${spec.name} rejects the video format or duration, skip the video, note it in "notes", and continue with the photos.`
+      : '';
   return `Create one ${spec.name} listing. Start at ${spec.urls.sell}.
 ${history}
 Item:
 ${JSON.stringify(draft, null, 2)}
 
 Photos to upload with the upload tool, in this order (local file paths):
-${photos.map((photo) => `- ${photo}`).join('\n')}
+${photos.map((photo) => `- ${photo}`).join('\n')}${videoBlock}
 
 Steps:
-1. Start a new listing${spec.prompts.publishStartNote ?? ''} and upload every photo in a single browse_upload call by passing all paths together as a JSON array of strings (never a stringified array); only upload one by one if the site rejects multi-file upload. If any photo cannot be uploaded, do NOT return "published" or "draft"; return "error" (still include "url" and "platformItemId" if a draft was saved) and explain why the upload failed.
+1. Start a new listing${spec.prompts.publishStartNote ?? ''} and upload every photo in a single browse_upload call by passing all paths together as a JSON array of strings (never a stringified array); only upload one by one if the site rejects multi-file upload. If any photo cannot be uploaded, do NOT return "published" or "draft"; return "error" (still include "url" and "platformItemId" if a draft was saved) and explain why the upload failed.${videoStep}
 2. ${step2}${skuStep}
 3. Pick the closest equivalent category on ${spec.name} to the hint, the closest condition, and the brand (or "no brand" / unbranded). Fill other required fields only with facts from the item above. If a required field cannot be answered from it, choose the neutral option such as "Does not apply"; if there is none, return "error" and name the field.${extraStep}
-4. Fixed price (no auction) of ${draft.price} USD, quantity 1. No automatic price drops.
+4. Fixed price (no auction) of ${draft.price} USD, quantity ${quantity}. No automatic price drops.
 5. ${shippingInstruction(draft, platform)}
 6. ${finish}
 
@@ -188,6 +203,7 @@ export function updatePrompt(
       ? ' Upload the additional photos listed above (pass all paths together as a JSON array in one browse_upload call when supported). If any photo cannot be uploaded, do NOT return "updated"; return "error" and explain why the upload failed.'
       : '';
   const descUpdate = draft.description ? 'description (mention flaws if any), ' : '';
+  const qtyUpdate = platform === 'ebay' ? `, quantity (${draft.quantity ?? 1})` : '';
   const descFormatNote = draft.description && spec.prompts.descriptionFormatNote ? ` ${spec.prompts.descriptionFormatNote}` : '';
   const saveRule = isDraft
     ? 'Save the updated draft. Do NOT publish it live.'
@@ -206,7 +222,7 @@ Steps:
 3. If it already has a buyer or an order in progress, change nothing and return "sold".
 4. If it is already ended, deactivated or deleted, return "already_gone".
 5. Open the edit / revise form for this listing.
-6. Update title, ${descUpdate}price (${draft.price} USD), condition, brand, category (if changeable), and shipping (${draft.weight || draft.dimensions ? shippingInstruction(draft, platform) : `shipping tier "${draft.shippingTier}"`}) to match the updated item details above.${descFormatNote}${photoStep}
+6. Update title, ${descUpdate}price (${draft.price} USD)${qtyUpdate}, condition, brand, category (if changeable), and shipping (${draft.weight || draft.dimensions ? shippingInstruction(draft, platform) : `shipping tier "${draft.shippingTier}"`}) to match the updated item details above.${descFormatNote}${photoStep}
 7. ${saveRule}
 Touch no other listing.
 

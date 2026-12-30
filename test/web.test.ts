@@ -1679,6 +1679,93 @@ test('Web API accepts weight and dimensions on photo upload, link import, and dr
   execFileSync(process.execPath, ['--check', path.resolve('src/web/public/app.js')]);
 });
 
+test('Web API accepts eBay-only quantity on photo upload, link import, and draft PATCH, and ships valid UI', async (t) => {
+  const h = await webHarness(t);
+
+  // Reject invalid quantity on upload
+  const badForm = new FormData();
+  badForm.append('photos', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'pic.jpg');
+  badForm.append('quantity', '0');
+  assert.equal((await fetch(`${h.baseUrl}/api/listings`, { method: 'POST', body: badForm })).status, 400);
+
+  // Valid upload with quantity persists when eBay is selected and flows into draft
+  const okForm = new FormData();
+  okForm.append('photos', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'pic.jpg');
+  okForm.append('platforms', 'ebay,mercari');
+  okForm.append('quantity', '4');
+  const createRes = await fetch(`${h.baseUrl}/api/listings`, { method: 'POST', body: okForm });
+  assert.equal(createRes.status, 201);
+  const created = (await createRes.json()) as { listing: WebListing };
+  assert.equal(created.listing.initialQuantity, 4);
+
+  await h.app.idle();
+  const detail = (await (await fetch(`${h.baseUrl}/api/listings/${created.listing.id}`)).json()) as { listing: WebListing };
+  assert.equal(detail.listing.draft?.quantity, 4);
+
+  // PATCH draft updates quantity and resets to omitted when set to 1
+  const patchRes = await fetch(`${h.baseUrl}/api/listings/${created.listing.id}/draft`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ quantity: 6 }),
+  });
+  assert.equal(patchRes.status, 200);
+  const patched = (await patchRes.json()) as { listing: WebListing };
+  assert.equal(patched.listing.draft?.quantity, 6);
+
+  const resetRes = await fetch(`${h.baseUrl}/api/listings/${created.listing.id}/draft`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ quantity: 1 }),
+  });
+  assert.equal(resetRes.status, 200);
+  const reset = (await resetRes.json()) as { listing: WebListing };
+  assert.equal(reset.listing.draft?.quantity, undefined);
+
+  // Mercari-only photo upload ignores quantity
+  const mercariForm = new FormData();
+  mercariForm.append('photos', new Blob([JPEG_BYTES], { type: 'image/jpeg' }), 'pic.jpg');
+  mercariForm.append('platforms', 'mercari');
+  mercariForm.append('quantity', '3');
+  const mercariRes = await fetch(`${h.baseUrl}/api/listings`, { method: 'POST', body: mercariForm });
+  assert.equal(mercariRes.status, 201);
+  const mercariCreated = (await mercariRes.json()) as { listing: WebListing };
+  assert.equal(mercariCreated.listing.initialQuantity, undefined);
+
+  // Import JSON from Mercari -> eBay preserves quantity; eBay -> Mercari ignores it
+  const importToEbay = await fetch(`${h.baseUrl}/api/listings/import`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      text: 'https://www.mercari.com/us/item/m12345678901/',
+      targets: ['ebay'],
+      quantity: 3,
+    }),
+  });
+  assert.equal(importToEbay.status, 201);
+  const importedEbay = (await importToEbay.json()) as { listing: WebListing };
+  assert.equal(importedEbay.listing.initialQuantity, 3);
+
+  const importToMercari = await fetch(`${h.baseUrl}/api/listings/import`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      text: EBAY_LINK,
+      targets: ['mercari'],
+      quantity: 3,
+    }),
+  });
+  assert.equal(importToMercari.status, 201);
+  const importedMercari = (await importToMercari.json()) as { listing: WebListing };
+  assert.equal(importedMercari.listing.initialQuantity, undefined);
+
+  // Verify app.js syntax and eBay-only quantity UI markers
+  const appJs = await (await fetch(`${h.baseUrl}/app.js`)).text();
+  assert.match(appJs, /Quantity \(eBay only\)/);
+  assert.match(appJs, /create-photo-quantity/);
+  assert.match(appJs, /create-link-quantity/);
+  execFileSync(process.execPath, ['--check', path.resolve('src/web/public/app.js')]);
+});
+
 function rawHttpGet(
   port: number,
   urlPath: string,

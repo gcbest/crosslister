@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_PRUNE_CLOSED_PHOTOS_DAYS } from './app.ts';
+import { DEFAULT_PRUNE_CLOSED_PHOTOS_DAYS, DEFAULT_PRUNE_LIVE_VIDEOS_DAYS } from './app.ts';
 import {
   DEFAULT_DECISIONS_MIN_CONFIDENCE,
   DEFAULT_GEMINI_DECISIONS_MODEL,
@@ -96,6 +96,8 @@ export interface Config {
   photoJpegQuality: number;
   /** Days after a listing is sold/delisted/cancelled before pruning non-cover photos (0 disables). */
   pruneClosedPhotosDays: number;
+  /** Days after a listing has been made live before removing local video files (0 disables). */
+  pruneLiveVideosDays: number;
   gmail?: GmailConfig;
   ebayApi?: EbayApiConfig;
   alerts: AlertsConfig;
@@ -354,6 +356,7 @@ export function loadConfig(env: Env = process.env): Config {
     photoMaxDimension: number('PHOTO_MAX_DIMENSION', DEFAULT_PHOTO_MAX_DIMENSION, 0, 8000),
     photoJpegQuality: number('PHOTO_JPEG_QUALITY', DEFAULT_PHOTO_JPEG_QUALITY, 1, 100),
     pruneClosedPhotosDays: number('PRUNE_CLOSED_PHOTOS_DAYS', DEFAULT_PRUNE_CLOSED_PHOTOS_DAYS, 0, 3650),
+    pruneLiveVideosDays: number('PRUNE_LIVE_VIDEOS_DAYS', DEFAULT_PRUNE_LIVE_VIDEOS_DAYS, 0, 3650),
     gmail,
     ebayApi,
     alerts,

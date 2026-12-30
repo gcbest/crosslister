@@ -38,6 +38,8 @@ export interface Draft {
   price: number;
   /** Prices that differ from `price` on one site. */
   platformPrices?: Partial<Record<Platform, number>>;
+  /** Available quantity (eBay only; omitted or 1 means single item). */
+  quantity?: number;
   condition: Condition;
   brand?: string;
   categoryHint: string;
@@ -163,6 +165,8 @@ export interface Listing {
   id: string;
   note: string;
   photos: string[];
+  /** Local video file paths attached to this listing (auto-pruned after the listing has been live). */
+  videos?: string[];
   draft: Draft | null;
   /** Recently sold eBay comparable item used when generating the draft, if one was found. */
   comp?: SoldComp;
@@ -174,6 +178,8 @@ export interface Listing {
   initialWeight?: PackageWeight;
   /** User-supplied package dimensions preserved across drafting/importing until applied to `draft`. */
   initialDimensions?: PackageDimensions;
+  /** User-supplied eBay quantity (> 1) preserved across drafting/importing until applied to `draft`. */
+  initialQuantity?: number;
   cancelRequested?: boolean;
   /** Set when the listing was started from a link to an existing listing rather than photos. */
   importFrom?: ImportState;
