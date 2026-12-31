@@ -2458,3 +2458,134 @@ test('publishEbayWithDecisions opens shipping service picker via More options me
   assert.ok(clicked.includes('e820'), 'picked cheapest eligible service USPS Ground Advantage');
   assert.ok(clicked.includes('e825'), 'clicked Save in shipping service modal');
 });
+
+test('publishEbayWithDecisions handles unrelated prelist dialogs, non-dialog Continue, /mys/drafts, and avoids wasted shipping find queries', async () => {
+  const clicked: string[] = [];
+  const findQueries: string[] = [];
+  let stage: 'identify' | 'condition_page' | 'editor' | 'more_menu' | 'service_modal' | 'drafts' = 'identify';
+  const runner: BrowseCommandRunner = async (_bin, args) => {
+    const cmd = args[0]!;
+    const payload = JSON.parse(args[2] ?? '{}') as Record<string, unknown>;
+    if (cmd === 'navigate') {
+      return {
+        code: 0,
+        stdout: JSON.stringify({ tab: 502, url: 'https://www.ebay.com/sl/prelist/identify?title=Swim', title: 'eBay' }),
+        stderr: '',
+      };
+    }
+    if (cmd === 'eval') {
+      const url =
+        stage === 'editor' || stage === 'more_menu' || stage === 'service_modal'
+          ? 'https://www.ebay.com/lstng?draftId=5324999999998&mode=AddItem'
+          : stage === 'drafts'
+            ? 'https://www.ebay.com/mys/drafts'
+            : 'https://www.ebay.com/sl/prelist/identify?title=Swim';
+      return { code: 0, stdout: JSON.stringify({ value: { url, title: 'eBay', bodySnippet: 'Manage drafts' } }), stderr: '' };
+    }
+    if (cmd === 'snapshot') {
+      const find = typeof payload['find'] === 'string' ? payload['find'] : undefined;
+      if (find) findQueries.push(find);
+      if (stage === 'identify') {
+        return {
+          code: 0,
+          stdout: [
+            '- dialog "Cookie preferences"',
+            '  - button "Accept all" [ref=e10]',
+            '- heading "Find a match" [level=1]',
+            '- button "Continue without match" [ref=e237]',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      if (stage === 'condition_page') {
+        return {
+          code: 0,
+          stdout: [
+            '- heading "Select the condition of your item" [level=1]',
+            '- radio "New" [ref=e240 unchecked]',
+            '- radio "Used" [ref=e241 unchecked]',
+            '- button "Continue" [ref=e242]',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      if (stage === 'more_menu') {
+        return {
+          code: 0,
+          stdout: [
+            '- menu "More options"',
+            '  - menuitem "Edit shipping" [ref=e812]',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      if (stage === 'service_modal') {
+        return {
+          code: 0,
+          stdout: [
+            '- dialog "Select a shipping service"',
+            '  - radio "USPS Ground Advantage" [ref=e820 unchecked]',
+            '  - p "$5.99 - $8.95"',
+            '  - button "Done" [ref=e825]',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      return {
+        code: 0,
+        stdout: [
+          '- textbox "Item title" [ref=e149]',
+          '- button "Format Buy It Now" [ref=e640]',
+          '- textbox "Item price" [ref=e641]',
+          '- heading "Shipping" [level=2]',
+          '  - textbox "Enter weight in pounds" [ref=e799]',
+          '  - textbox "Enter weight in ounces" [ref=e800]',
+          '  - textbox "Enter package length in inches" [ref=e801]',
+          '  - textbox "Enter package width in inches" [ref=e802]',
+          '  - textbox "Enter package depth in inches" [ref=e803]',
+          '  - button "More options" [ref=e810]',
+          '- button "Save for later" [ref=e900]',
+        ].join('\n'),
+        stderr: '',
+      };
+    }
+    if (cmd === 'click') {
+      const ref = String(payload['ref'] ?? '');
+      clicked.push(ref);
+      if (ref === 'e237') stage = 'condition_page';
+      else if (ref === 'e242') stage = 'editor';
+      else if (ref === 'e810') stage = 'more_menu';
+      else if (ref === 'e812') stage = 'service_modal';
+      else if (ref === 'e825') stage = 'editor';
+      else if (ref === 'e900') stage = 'drafts';
+      return { code: 0, stdout: JSON.stringify({ clicked: ref }), stderr: '' };
+    }
+    return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+  };
+
+  const item = freshListing({
+    draft: {
+      ...DRAFT,
+      weight: { lbs: 1, oz: 0 },
+      dimensions: { length: 10, width: 8, height: 6 },
+    },
+  });
+
+  const outcome = await publishEbayWithDecisions(item, 'draft', ['/tmp/01.jpg'], {
+    decisions: fakeDecisions(),
+    bin: '/fake/browse',
+    run: runner,
+    includeCoverPhoto: false,
+    settleDelayMs: 0,
+  });
+
+  assert.equal(outcome.outcome, 'done');
+  assert.equal(outcome.result.status, 'draft');
+  assert.ok(clicked.includes('e237'), 'clicked Continue without match despite unrelated dialog');
+  assert.ok(clicked.includes('e242'), 'clicked non-dialog Continue button after picking condition');
+  assert.ok(clicked.includes('e810') && clicked.includes('e812'), 'opened More options > Edit shipping');
+  assert.ok(
+    !findQueries.some((q) => /primary service|shipping service|usps|ups|fedex/i.test(q)),
+    `expected no wasted shipping find queries when More options is already visible, got: ${JSON.stringify(findQueries)}`,
+  );
+});

@@ -1322,8 +1322,8 @@ export async function publishEbayWithDecisions(
       let conditionPicked = false;
       let continueNoMatchClicks = 0;
       let waitedForRender = false;
-      const continueListingPattern = /continue to listing|go to listing/i;
-      const continueNoMatchPattern = /continue without(?: a)? match|list without(?: a)? match/i;
+      const continueListingPattern = /continue to listing|go to listing|start listing/i;
+      const continueNoMatchPattern = /continue without(?: a)? (?:match|selecting)|list without(?: a)? match/i;
 
       for (let step = 0; step < 6 && /\/sl\/prelist\/identify/i.test(meta.url); step++) {
         const catInput = !categoryPicked ? findNode(snap, 'textbox', /enter a category/i) : undefined;
@@ -1364,8 +1364,13 @@ export async function publishEbayWithDecisions(
         }
 
         const dialogNodes = findSectionNodes(snap, 'dialog', /.*/);
+        const dialogHasConditionOrContinue =
+          dialogNodes.length > 0 &&
+          (findAllNodes(dialogNodes, 'radio').length > 0 ||
+            Boolean(findNode(dialogNodes, ['button', 'link'], continueListingPattern)) ||
+            Boolean(findNode(dialogNodes, 'button', /^continue$/i)));
         const hasDialogOrRadios =
-          dialogNodes.length > 0 ||
+          dialogHasConditionOrContinue ||
           findAllNodes(snap, 'radio').length > 0 ||
           Boolean(findNode(snap, ['button', 'link'], continueListingPattern));
 
@@ -1426,7 +1431,8 @@ export async function publishEbayWithDecisions(
             continueListingPattern,
             'Continue to listing',
           )) ??
-          (refreshedDialog.length > 0 ? findNode(refreshedDialog, 'button', /^continue$/i) : undefined);
+          (refreshedDialog.length > 0 ? findNode(refreshedDialog, 'button', /^continue$/i) : undefined) ??
+          (conditionPicked ? findNode(snap, 'button', /^continue$/i) : undefined);
 
         if (continueListing?.ref) {
           await browse.click(tab, { ref: continueListing.ref });
@@ -1645,7 +1651,7 @@ export async function publishEbayWithDecisions(
     }
 
     if (mode === 'draft') {
-      if (/\/sh\/lst\/drafts/i.test(postMeta.url) || /draft\s+saved/i.test(postMeta.bodySnippet)) {
+      if (/\/(?:sh\/lst|mys)\/drafts/i.test(postMeta.url) || /draft\s+saved/i.test(postMeta.bodySnippet)) {
         return {
           outcome: 'done',
           result: {
@@ -2122,7 +2128,8 @@ async function configureEbayShipping(
     const shippingSection = findSectionNodes(snap, ['heading', 'group'], /^shipping$/i);
     const shippingScope = shippingSection.length > 0 ? shippingSection : snap;
     let serviceBtn = shippingScope.find(isServiceButton);
-    if (!serviceBtn) {
+    let moreOptionsBtn = !serviceBtn ? findNode(shippingScope, 'button', /^more options$/i) : undefined;
+    if (!serviceBtn && !moreOptionsBtn) {
       for (const query of [
         'Primary service',
         'shipping service',
@@ -2139,6 +2146,7 @@ async function configureEbayShipping(
     }
 
     let modalOpened = false;
+    let moreMenuControls: string[] | undefined;
     if (serviceBtn?.ref) {
       await browse.click(tab, { ref: serviceBtn.ref });
       await sleep(settleMs);
@@ -2146,7 +2154,6 @@ async function configureEbayShipping(
     } else {
       // eBay's modern /lstng primary service card often exposes a "More options" menu button
       // (between "Cost type" and "Add additional services") whose menu contains "Change service" / "Edit".
-      let moreOptionsBtn = findNode(shippingScope, 'button', /^more options$/i);
       if (!moreOptionsBtn) {
         for (const query of ['More options', 'Add additional services']) {
           const focused = parseSnapshot(await browse.snapshot(tab, { find: query, context: 6, maxItems: 80 }));
@@ -2163,7 +2170,7 @@ async function configureEbayShipping(
         const changeAction = findNode(
           menuScope,
           ['menuitem', 'button', 'link'],
-          /change(?:\s+(?:primary|shipping))?\s+service|edit(?:\s+(?:primary|shipping))?\s+service|select(?:\s+(?:primary|shipping))?\s+service|^change$|^edit$/i,
+          /^(?:change|edit)$|(?:change|edit|select|switch)\s+(?:(?:primary|shipping)\s+)?(?:service|shipping)(?!\s+policy)/i,
         );
         if (changeAction?.ref) {
           await browse.click(tab, { ref: changeAction.ref });
@@ -2172,6 +2179,10 @@ async function configureEbayShipping(
         } else if (collectEbayShippingCandidates(menuScope).length > 0) {
           modalOpened = true;
         } else {
+          moreMenuControls = findAllNodes(menuScope, ['menuitem', 'button', 'link'])
+            .map((n) => `${n.role}:${n.name}`)
+            .filter(Boolean)
+            .slice(0, 10);
           await browse.press(tab, { key: 'Escape' }).catch(() => undefined);
           await sleep(Math.min(settleMs, 400));
         }
@@ -2183,7 +2194,9 @@ async function configureEbayShipping(
         .map((n) => `${n.role}:${n.name}`)
         .filter(Boolean)
         .slice(0, 12);
-      log?.(`ebay shipping: service selector not found (controls=${JSON.stringify(controls)})`);
+      log?.(
+        `ebay shipping: service selector not found (controls=${JSON.stringify(controls)}${moreMenuControls ? `, moreMenu=${JSON.stringify(moreMenuControls)}` : ''})`,
+      );
       return { ok: false, reason: 'eBay shipping service selector not found' };
     }
 
