@@ -468,6 +468,25 @@ async function main(): Promise<void> {
     })()`);
     results.push({ name: 'mobile-cropper 1:1', ok: cropBoxCheck.ok, detail: cropBoxCheck.detail });
     await snap('03-mobile-cropper.png');
+    await cdp.eval(`Array.from(document.querySelectorAll('.crop-aspect-btn')).find(b => b.textContent.trim() === 'Free')?.click();`);
+    await new Promise((r) => setTimeout(r, 150));
+    const freeBoxCheck = await cdp.eval<{ ok: boolean; detail: string }>(`(() => {
+      const box = document.querySelector('.crop-box');
+      const img = document.querySelector('.crop-image');
+      if (!box || !img) return { ok: false, detail: 'missing .crop-box or .crop-image' };
+      const br = box.getBoundingClientRect();
+      const ir = img.getBoundingClientRect();
+      const full =
+        Math.abs(br.width - ir.width) <= 2 &&
+        Math.abs(br.height - ir.height) <= 2 &&
+        Math.abs(br.left - ir.left) <= 2 &&
+        Math.abs(br.top - ir.top) <= 2;
+      return {
+        ok: full,
+        detail: \`\${Math.round(br.width)}x\${Math.round(br.height)}px vs img \${Math.round(ir.width)}x\${Math.round(ir.height)}px\`,
+      };
+    })()`);
+    results.push({ name: 'mobile-cropper Free resets full', ok: freeBoxCheck.ok, detail: freeBoxCheck.detail });
     await cdp.eval(`document.querySelector('.crop-actions .btn-secondary')?.click();`);
     await new Promise((r) => setTimeout(r, 150));
 

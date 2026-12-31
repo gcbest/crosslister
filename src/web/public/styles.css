@@ -2982,11 +2982,13 @@ body.crop-open {
   transition: background-color 150ms ease, border-color 150ms ease;
 }
 
-.crop-aspect-btn:hover:not(:disabled) {
+.crop-aspect-btn:hover:not(:disabled):not(.active) {
   background: rgba(255, 255, 255, 0.16);
 }
 
-.crop-aspect-btn.active {
+.crop-aspect-btn.active,
+.crop-aspect-btn.active:hover:not(:disabled),
+.crop-aspect-btn.active:focus-visible {
   background: var(--accent);
   border-color: var(--accent);
   color: #ffffff;

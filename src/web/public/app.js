@@ -2000,14 +2000,12 @@ function openPhotoCropper({ src, filename, mimeType, title = 'Crop Photo', onSav
   const aspectBtns = [];
   const aspectRow = el('div', { className: 'crop-aspect-row', role: 'group', ariaLabel: 'Aspect ratio' });
 
-  const resetBtn = el('button', { type: 'button', className: 'btn btn-ghost btn-sm', text: 'Reset', disabled: true });
   const cancelBtn = el('button', { type: 'button', className: 'btn btn-secondary btn-sm', text: 'Cancel' });
   const saveBtn = el('button', { type: 'button', className: 'btn btn-primary btn-sm', text: 'Save Crop', disabled: true });
 
   const setSaving = (nextSaving) => {
     saving = nextSaving;
     cancelBtn.disabled = nextSaving;
-    resetBtn.disabled = nextSaving || !naturalWidth;
     saveBtn.disabled = nextSaving || !naturalWidth;
     saveBtn.textContent = nextSaving ? 'Saving…' : 'Save Crop';
     for (const btn of aspectBtns) btn.disabled = nextSaving || !naturalWidth;
@@ -2039,6 +2037,7 @@ function openPhotoCropper({ src, filename, mimeType, title = 'Crop Photo', onSav
   };
 
   const applyAspectPreset = (ratio) => {
+    const prevRatio = activeRatio;
     activeRatio = ratio;
     for (const btn of aspectBtns) {
       const btnRatio = btn.dataset.ratio === '' ? null : Number(btn.dataset.ratio);
@@ -2046,6 +2045,9 @@ function openPhotoCropper({ src, filename, mimeType, title = 'Crop Photo', onSav
     }
     if (!naturalWidth || !naturalHeight) return;
     if (ratio === null) {
+      if (prevRatio !== null) {
+        crop = { x: 0, y: 0, w: 1, h: 1 };
+      }
       renderCropBox();
       return;
     }
@@ -2075,17 +2077,6 @@ function openPhotoCropper({ src, filename, mimeType, title = 'Crop Photo', onSav
     aspectBtns.push(btn);
     aspectRow.append(btn);
   }
-
-  resetBtn.addEventListener('click', () => {
-    if (!naturalWidth || !naturalHeight || saving) return;
-    if (activeRatio === null) {
-      crop = { x: 0, y: 0, w: 1, h: 1 };
-    } else {
-      const fitted = fitAspectBox(1, 1, activeRatio, naturalWidth, naturalHeight);
-      crop = { x: (1 - fitted.w) / 2, y: (1 - fitted.h) / 2, w: fitted.w, h: fitted.h };
-    }
-    renderCropBox();
-  });
 
   const onPointerMove = (event) => {
     if (!drag || event.pointerId !== drag.pointerId || !displayW || !displayH) return;
@@ -2301,10 +2292,7 @@ function openPhotoCropper({ src, filename, mimeType, title = 'Crop Photo', onSav
     stageEl,
     el('div', { className: 'crop-controls' }, [
       aspectRow,
-      el('div', { className: 'crop-actions' }, [
-        resetBtn,
-        el('div', { className: 'row', style: 'gap:8px;margin-left:auto' }, [cancelBtn, saveBtn]),
-      ]),
+      el('div', { className: 'crop-actions' }, [cancelBtn, saveBtn]),
     ]),
   );
   cropOverlay.classList.remove('hidden');
@@ -2323,7 +2311,6 @@ function openPhotoCropper({ src, filename, mimeType, title = 'Crop Photo', onSav
     }
     loadingEl.classList.add('hidden');
     frameEl.classList.remove('hidden');
-    resetBtn.disabled = false;
     saveBtn.disabled = false;
     for (const btn of aspectBtns) btn.disabled = false;
     layoutFrame();
