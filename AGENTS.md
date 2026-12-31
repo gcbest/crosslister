@@ -12,3 +12,8 @@
 - Changes limited to `src/web/public/*` and `assets/icon.svg` (that do not rely on new or changed backend API routes or fields) do **not** require restarting the server and are safe to push even while drafting, publishing, updating, or delisting jobs are active.
 - Run `scripts/launchd.sh reload-ui` (or `npm run reload-ui`) to syntax-check `app.js`, reload the static assets in memory, and notify connected browsers via SSE (`ui_version`) to show the refresh banner.
 - Any changes to `.ts` files or `.env` still follow the idle-check rules under **Restarting the Server** above.
+
+## Verifying Visual UI Changes
+- Before declaring visual changes to `src/web/public/*` done, run `npm run verify-ui` to render the app in headless Chrome against an isolated temp server and sample listing (never touches live data).
+- It checks both mobile (`390x844`) and desktop (`1280x800`) viewports for console errors, horizontal overflow, clipped/overlapping photo tile buttons, crop button bounds, and the photo cropper overlay.
+- Open and visually inspect the generated screenshots in `data/verify-ui/` (e.g., with `read_file`) to confirm layout and polish before reporting the change as ready.

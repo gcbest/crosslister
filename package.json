@@ -13,7 +13,8 @@
     "test": "node --test \"test/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
     "reload-ui": "scripts/launchd.sh reload-ui",
-    "optimize-photos": "node scripts/optimize-photos.ts"
+    "optimize-photos": "node scripts/optimize-photos.ts",
+    "verify-ui": "node scripts/verify-ui.ts"
   },
   "dependencies": {},
   "devDependencies": {
