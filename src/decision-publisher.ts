@@ -2111,29 +2111,82 @@ async function configureEbayShipping(
   // Cheapest eligible shipping service (when exact weight or dimensions were supplied).
   if (hasExactShipping) {
     const servicePattern =
-      /primary\s+(?:shipping\s+)?service|add\s+primary\s+service|select\s+(?:a\s+)?shipping\s+service|change\s+(?:shipping\s+)?service|usps|ups|fedex/i;
+      /primary\s+(?:shipping\s+)?service|add\s+(?:primary\s+)?service|select\s+(?:a\s+)?(?:primary\s+)?(?:shipping\s+)?service|change\s+(?:primary\s+)?(?:shipping\s+)?service|usps|ups|fedex/i;
     const isServiceButton = (node: SnapshotNode) =>
-      node.role === 'button' &&
+      (node.role === 'button' || node.role === 'link' || node.role === 'combobox') &&
       Boolean(node.ref) &&
       !node.disabled &&
       servicePattern.test(node.name) &&
-      !/help|learn more|info|shipping policy/i.test(node.name);
+      !/help|learn more|info|shipping policy|shipping method|additional services|your settings/i.test(node.name);
 
     const shippingSection = findSectionNodes(snap, ['heading', 'group'], /^shipping$/i);
-    let serviceBtn = (shippingSection.length > 0 ? shippingSection : snap).find(isServiceButton);
+    const shippingScope = shippingSection.length > 0 ? shippingSection : snap;
+    let serviceBtn = shippingScope.find(isServiceButton);
     if (!serviceBtn) {
-      for (const query of ['Primary service', 'shipping service', 'USPS']) {
+      for (const query of [
+        'Primary service',
+        'shipping service',
+        'USPS',
+        'UPS',
+        'FedEx',
+        'Add primary service',
+        'Add service',
+      ]) {
         const focused = parseSnapshot(await browse.snapshot(tab, { find: query, context: 6, maxItems: 80 }));
         serviceBtn = focused.find(isServiceButton);
         if (serviceBtn) break;
       }
     }
-    if (!serviceBtn?.ref) {
+
+    let modalOpened = false;
+    if (serviceBtn?.ref) {
+      await browse.click(tab, { ref: serviceBtn.ref });
+      await sleep(settleMs);
+      modalOpened = true;
+    } else {
+      // eBay's modern /lstng primary service card often exposes a "More options" menu button
+      // (between "Cost type" and "Add additional services") whose menu contains "Change service" / "Edit".
+      let moreOptionsBtn = findNode(shippingScope, 'button', /^more options$/i);
+      if (!moreOptionsBtn) {
+        for (const query of ['More options', 'Add additional services']) {
+          const focused = parseSnapshot(await browse.snapshot(tab, { find: query, context: 6, maxItems: 80 }));
+          moreOptionsBtn = findNode(focused, 'button', /^more options$/i);
+          if (moreOptionsBtn) break;
+        }
+      }
+      if (moreOptionsBtn?.ref) {
+        await browse.click(tab, { ref: moreOptionsBtn.ref });
+        await sleep(Math.min(settleMs, 600));
+        const menuSnap = parseSnapshot(await browse.snapshot(tab));
+        const menuNodes = findSectionNodes(menuSnap, ['menu', 'dialog', 'listbox'], /.*/);
+        const menuScope = menuNodes.length > 0 ? menuNodes : menuSnap;
+        const changeAction = findNode(
+          menuScope,
+          ['menuitem', 'button', 'link'],
+          /change(?:\s+(?:primary|shipping))?\s+service|edit(?:\s+(?:primary|shipping))?\s+service|select(?:\s+(?:primary|shipping))?\s+service|^change$|^edit$/i,
+        );
+        if (changeAction?.ref) {
+          await browse.click(tab, { ref: changeAction.ref });
+          await sleep(settleMs);
+          modalOpened = true;
+        } else if (collectEbayShippingCandidates(menuScope).length > 0) {
+          modalOpened = true;
+        } else {
+          await browse.press(tab, { key: 'Escape' }).catch(() => undefined);
+          await sleep(Math.min(settleMs, 400));
+        }
+      }
+    }
+
+    if (!modalOpened) {
+      const controls = findAllNodes(shippingScope, ['button', 'link', 'combobox'])
+        .map((n) => `${n.role}:${n.name}`)
+        .filter(Boolean)
+        .slice(0, 12);
+      log?.(`ebay shipping: service selector not found (controls=${JSON.stringify(controls)})`);
       return { ok: false, reason: 'eBay shipping service selector not found' };
     }
 
-    await browse.click(tab, { ref: serviceBtn.ref });
-    await sleep(settleMs);
     let dialogSnap = parseSnapshot(await browse.snapshot(tab));
     let dialogNodes = findSectionNodes(dialogSnap, ['dialog', 'listbox', 'menu'], /.*/);
     let scope = dialogNodes.length > 0 ? dialogNodes : dialogSnap;

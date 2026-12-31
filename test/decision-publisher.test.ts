@@ -2349,3 +2349,112 @@ test('publishEbayWithDecisions finds truncated Continue without match, handles d
     assert.equal(res.result.url, 'https://www.ebay.com/lstng?draftId=5324118501502&mode=AddItem');
   }
 });
+
+test('publishEbayWithDecisions opens shipping service picker via More options menu and logs controls when missing', async () => {
+  const clicked: string[] = [];
+  let stage: 'editor' | 'more_menu' | 'service_modal' | 'drafts' = 'editor';
+  const runner: BrowseCommandRunner = async (_bin, args) => {
+    const cmd = args[0]!;
+    const payload = JSON.parse(args[2] ?? '{}') as Record<string, unknown>;
+    if (cmd === 'navigate') {
+      return {
+        code: 0,
+        stdout: JSON.stringify({ tab: 501, url: 'https://www.ebay.com/lstng?draftId=5324999999999&mode=AddItem', title: 'eBay' }),
+        stderr: '',
+      };
+    }
+    if (cmd === 'eval') {
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          value:
+            stage === 'drafts'
+              ? { url: 'https://www.ebay.com/sh/lst/drafts', title: 'Drafts', bodySnippet: 'Draft saved' }
+              : { url: 'https://www.ebay.com/lstng?draftId=5324999999999&mode=AddItem', title: 'Complete your listing', bodySnippet: 'Editor' },
+        }),
+        stderr: '',
+      };
+    }
+    if (cmd === 'snapshot') {
+      if (stage === 'drafts') return { code: 0, stdout: '- heading "Drafts" [level=1]', stderr: '' };
+      if (stage === 'more_menu') {
+        return {
+          code: 0,
+          stdout: [
+            '- menu "More options"',
+            '  - menuitem "Change service" [ref=e812]',
+            '  - menuitem "Delete" [ref=e813]',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      if (stage === 'service_modal') {
+        return {
+          code: 0,
+          stdout: [
+            '- dialog "Select a shipping service"',
+            '  - radio "USPS Ground Advantage" [ref=e820 unchecked]',
+            '  - p "$6.71 - $16.30"',
+            '  - radio "UPS Ground Saver" [ref=e821 unchecked]',
+            '  - p "$7.10 - $18.40"',
+            '  - button "Save" [ref=e825]',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      return {
+        code: 0,
+        stdout: [
+          '- textbox "Item title" [ref=e149]',
+          '- button "Format Buy It Now" [ref=e640]',
+          '- textbox "Item price" [ref=e641]',
+          '- heading "Shipping" [level=2]',
+          '  - button "Shipping method Standard shipping: Small to medium items" [ref=e790]',
+          '  - textbox "Enter weight in pounds" [ref=e799]',
+          '  - textbox "Enter weight in ounces" [ref=e800]',
+          '  - textbox "Enter package length in inches" [ref=e801]',
+          '  - textbox "Enter package width in inches" [ref=e802]',
+          '  - textbox "Enter package depth in inches" [ref=e803]',
+          '  - button "Cost type Calculated: Cost varies by buyer location" [ref=e805]',
+          '  - button "More options" [ref=e810]',
+          '  - button "Add additional services" [ref=e811]',
+          '- button "Save for later" [ref=e900]',
+        ].join('\n'),
+        stderr: '',
+      };
+    }
+    if (cmd === 'click') {
+      const ref = String(payload['ref'] ?? '');
+      clicked.push(ref);
+      if (ref === 'e810') stage = 'more_menu';
+      else if (ref === 'e812') stage = 'service_modal';
+      else if (ref === 'e825') stage = 'editor';
+      else if (ref === 'e900') stage = 'drafts';
+      return { code: 0, stdout: JSON.stringify({ clicked: ref }), stderr: '' };
+    }
+    return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+  };
+
+  const item = freshListing({
+    draft: {
+      ...DRAFT,
+      weight: { lbs: 3, oz: 0 },
+      dimensions: { length: 15, width: 12, height: 9 },
+    },
+  });
+
+  const outcome = await publishEbayWithDecisions(item, 'draft', ['/tmp/01.jpg'], {
+    decisions: fakeDecisions(),
+    bin: '/fake/browse',
+    run: runner,
+    includeCoverPhoto: false,
+    settleDelayMs: 0,
+  });
+
+  assert.equal(outcome.outcome, 'done');
+  assert.equal(outcome.result.status, 'draft');
+  assert.ok(clicked.includes('e810'), 'clicked More options on primary service card');
+  assert.ok(clicked.includes('e812'), 'clicked Change service in More options menu');
+  assert.ok(clicked.includes('e820'), 'picked cheapest eligible service USPS Ground Advantage');
+  assert.ok(clicked.includes('e825'), 'clicked Save in shipping service modal');
+});
