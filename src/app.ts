@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { mkdir, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   applyDraftEdits,
@@ -13,7 +13,7 @@ import { cleanTitle, normalizeDescriptionText, parseCondition, parsePrice, parse
 import { channelHelp, draftMessage, isOpen, listingStage, photoList, platformLines } from './messages.ts';
 import type { AlertNotifier } from './notifications.ts';
 import { OpencodeShutdownError } from './opencode.ts';
-import { croppedPhotoFilename, nextPhotoIndex, optimizePhoto, removePhotoThumbnail, savePhotoBuffers, savePhotos } from './photos.ts';
+import { croppedPhotoFilename, nextPhotoIndex, optimizePhoto, photoFilename, removePhotoThumbnail, savePhotoBuffers, savePhotos } from './photos.ts';
 import type { PhotoOptimizeOptions, UploadedPhoto } from './photos.ts';
 import { MAX_VIDEOS_PER_LISTING, nextVideoIndex, saveVideoBuffers } from './videos.ts';
 import type { UploadedVideo } from './videos.ts';
@@ -108,6 +108,24 @@ export interface StoragePatch {
   description?: string;
   /** Uploaded photo to set/replace, `null` to remove the existing photo, or `undefined` to keep it. */
   photo?: UploadedPhoto | null;
+}
+
+export interface CreateFromTemplateOptions {
+  /**
+   * Source photo filenames to copy into the new listing, in order.
+   * Omit to copy all existing photos from the template; pass `[]` to copy none.
+   */
+  keepPhotos?: readonly string[];
+  /** New photos to upload and append after any copied template photos. */
+  photos?: UploadedPhoto[];
+  /** Optional new videos to attach to the new listing. */
+  videos?: UploadedVideo[];
+  /** Optional note for the new listing. */
+  note?: string;
+  /** Target marketplaces for the new listing (defaults to the template's tracked platforms). */
+  platforms?: readonly Platform[];
+  /** Optional overrides for any draft field inherited from the template. */
+  draft?: DraftPatch;
 }
 
 export interface AppDeps {
@@ -641,6 +659,153 @@ export class App {
     await this.#say(`Reading your ${PLATFORM_NAMES[source]} listing, ${how}.${extra}`, id);
     this.#run('link import', () => this.#import(listing.id, extraPhotos));
     return { listing };
+  }
+
+  /**
+   * Creates a new listing in `review` status using an existing listing (open or sold/closed) as a template.
+   * Copies selected template photos into an isolated directory, appends any newly uploaded photos/videos,
+   * and applies optional draft overrides without running AI drafting.
+   */
+  async createListingFromTemplate(
+    sourceListingId: string,
+    options: CreateFromTemplateOptions = {},
+  ): Promise<{ listing?: Listing; error?: string; statusCode?: number }> {
+    const source = this.#deps.store.get(sourceListingId);
+    if (!source) return { error: 'Template listing not found.', statusCode: 404 };
+    if (!source.draft) {
+      return { error: 'This listing does not have a draft yet and cannot be used as a template.', statusCode: 400 };
+    }
+
+    const patched = applyDraftPatch(source.draft, options.draft ?? {});
+    if (patched.errors.length > 0 || !patched.draft) {
+      return { error: patched.errors.join('; ') || 'Invalid draft fields.', statusCode: 400 };
+    }
+    const nextDraft = patched.draft;
+
+    const sourceByName = new Map<string, string>(source.photos.map((file) => [path.basename(file), file]));
+    const requestedKeep =
+      options.keepPhotos === undefined ? source.photos.map((file) => path.basename(file)) : [...options.keepPhotos];
+    const seenKeep = new Set<string>();
+    const filesToCopy: string[] = [];
+    for (const filename of requestedKeep) {
+      if (seenKeep.has(filename)) continue;
+      const matched = sourceByName.get(filename);
+      if (!matched) {
+        return { error: `Unknown template photo "${filename}".`, statusCode: 400 };
+      }
+      seenKeep.add(filename);
+      filesToCopy.push(matched);
+    }
+
+    const newPhotos = options.photos ?? [];
+    if (filesToCopy.length === 0 && newPhotos.length === 0) {
+      return { error: 'Keep at least one template photo or add a new photo.', statusCode: 400 };
+    }
+
+    const fallbackPlatforms = listingPlatforms(source, this.#platforms);
+    const chosen =
+      options.platforms && options.platforms.length > 0
+        ? [...new Set(options.platforms)]
+        : fallbackPlatforms.length > 0
+          ? fallbackPlatforms
+          : [...this.#platforms];
+
+    if (!chosen.includes('ebay') && nextDraft.quantity !== undefined) {
+      delete nextDraft.quantity;
+    }
+
+    const now = new Date().toISOString();
+    const id = `${now.slice(0, 10)}-${randomBytes(4).toString('hex')}`;
+    const directory = path.join(this.#options.dataDir, 'photos', id);
+    await mkdir(directory, { recursive: true });
+
+    const copiedPhotos: string[] = [];
+    const copyFailures: string[] = [];
+    try {
+      for (const sourceFile of filesToCopy) {
+        const base = path.basename(sourceFile);
+        const strippedBase = base.replace(/^\d+-/, '') || base;
+        const ext = path.extname(base).toLowerCase().replace(/^\./, '') || 'jpg';
+        const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : ext === 'gif' ? 'image/gif' : 'image/jpeg';
+        const targetName = photoFilename(copiedPhotos.length, strippedBase, mime);
+        const targetPath = path.join(directory, targetName);
+        try {
+          await copyFile(sourceFile, targetPath);
+          copiedPhotos.push(targetPath);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          this.#deps.log(`Template photo ${base}: ${reason}`);
+          copyFailures.push(`${base}: ${reason}`);
+        }
+      }
+
+      let savedNew: { photos: string[]; failures: string[] } = { photos: [], failures: [] };
+      if (newPhotos.length > 0) {
+        savedNew = await savePhotoBuffers(
+          newPhotos,
+          directory,
+          this.#deps.log,
+          copiedPhotos.length,
+          this.#photoOptimizeOptions(),
+        );
+      }
+
+      const allPhotos = [...copiedPhotos, ...savedNew.photos];
+      if (allPhotos.length === 0) {
+        await rm(directory, { recursive: true, force: true }).catch(() => {});
+        const detail = copyFailures[0] ?? savedNew.failures[0] ?? '';
+        return { error: `No photo could be saved. ${detail}`.trim(), statusCode: 400 };
+      }
+
+      const videoFiles = options.videos?.slice(0, MAX_VIDEOS_PER_LISTING) ?? [];
+      let savedVideos: { videos: string[]; failures: string[] } = { videos: [], failures: [] };
+      if (videoFiles.length > 0) {
+        const videosDir = path.join(directory, 'videos');
+        savedVideos = await saveVideoBuffers(videoFiles, videosDir, this.#deps.log, 0);
+      }
+
+      const cleanNote = (options.note ?? '').trim();
+      const listing: Listing = {
+        id,
+        note: cleanNote,
+        photos: allPhotos,
+        ...(savedVideos.videos.length > 0 ? { videos: savedVideos.videos } : {}),
+        draft: nextDraft,
+        status: 'review',
+        mode: this.#options.publishMode,
+        templateFrom: source.id,
+        platforms: initPlatforms(chosen, now),
+        delistedFrom: [],
+        saleKeys: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      await this.#deps.store.insert(listing);
+
+      const videoSummary =
+        savedVideos.videos.length > 0
+          ? ` and ${savedVideos.videos.length} video${savedVideos.videos.length === 1 ? '' : 's'}`
+          : '';
+      this.#recordUserMessage(
+        `Created from template "${source.draft.title}" (${source.id}) with ${allPhotos.length} photo${allPhotos.length === 1 ? '' : 's'}${videoSummary}`,
+        id,
+      );
+      const photoFailures = [...copyFailures, ...savedNew.failures];
+      if (photoFailures.length > 0) {
+        await this.#say(`Skipped ${photoFailures.length} photo(s):\n${photoFailures.join('\n')}`, id);
+      }
+      if (savedVideos.failures.length > 0) {
+        await this.#say(`Skipped ${savedVideos.failures.length} video(s):\n${savedVideos.failures.join('\n')}`, id);
+      }
+      await this.#say(
+        `Created from template "${source.draft.title}" (${source.id}). Ready to review and publish.`,
+        id,
+      );
+      return { listing };
+    } catch (error) {
+      await rm(directory, { recursive: true, force: true }).catch(() => {});
+      throw error;
+    }
   }
 
   /** Appends uploaded photos to an existing listing (and optionally runs a command such as "update"). */
@@ -1237,111 +1402,12 @@ export class App {
         return;
       }
 
-      const next: Draft = structuredClone(current.draft);
-      const errors: string[] = [];
-
-      if (patch.title !== undefined) {
-        const title = cleanTitle(String(patch.title ?? ''));
-        if (!title) errors.push('Title cannot be empty');
-        else next.title = title;
-      }
-      if (patch.description !== undefined) {
-        next.description = normalizeDescriptionText(String(patch.description ?? ''));
-      }
-      if (patch.price !== undefined) {
-        const price = parsePrice(patch.price);
-        if (price === null) errors.push('Price must be a number above $0');
-        else next.price = price;
-      }
-      if (patch.quantity !== undefined) {
-        if (patch.quantity === null || (typeof patch.quantity === 'string' && patch.quantity.trim() === '')) {
-          delete next.quantity;
-        } else {
-          const quantity = parseQuantity(patch.quantity);
-          if (quantity === null) errors.push('Quantity must be a whole number of at least 1');
-          else if (quantity === 1) delete next.quantity;
-          else next.quantity = quantity;
-        }
-      }
-      if (patch.condition !== undefined) {
-        const condition = parseCondition(patch.condition);
-        if (!condition) errors.push('Condition must be New, Like New, Good, Fair, or Poor');
-        else next.condition = condition;
-      }
-      if (patch.shippingTier !== undefined) {
-        const tier = parseShipping(patch.shippingTier);
-        if (!tier) errors.push('Shipping tier must be small, medium, or heavy');
-        else next.shippingTier = tier;
-      }
-      if (patch.weight !== undefined) {
-        if (isEmptyShippingObject(patch.weight, ['lbs', 'oz'])) {
-          delete next.weight;
-        } else {
-          const weight = parseWeight(patch.weight);
-          if (!weight) errors.push('Weight must be greater than 0 (up to 150 lb)');
-          else next.weight = weight;
-        }
-      }
-      if (patch.dimensions !== undefined) {
-        if (isEmptyShippingObject(patch.dimensions, ['length', 'width', 'height'])) {
-          delete next.dimensions;
-        } else {
-          const dimensions = parseDimensions(patch.dimensions);
-          if (!dimensions) errors.push('Dimensions must include length, width, and height above 0 (in inches)');
-          else next.dimensions = dimensions;
-        }
-      }
-      if (
-        patch.weight !== undefined &&
-        next.weight &&
-        (patch.shippingTier === undefined || parseShipping(patch.shippingTier) === current.draft.shippingTier)
-      ) {
-        next.shippingTier = shippingTierFromWeight(next.weight);
-      }
-      if (patch.categoryHint !== undefined) {
-        const category = String(patch.categoryHint ?? '').trim();
-        if (!category) errors.push('Category cannot be empty');
-        else next.categoryHint = category;
-      }
-      if (patch.brand !== undefined) {
-        const brand = String(patch.brand ?? '').trim();
-        if (!brand) delete next.brand;
-        else next.brand = brand;
-      }
-      if (patch.flaws !== undefined) {
-        const flaws = String(patch.flaws ?? '').trim();
-        if (!flaws) delete next.flaws;
-        else next.flaws = flaws;
-      }
-      if (patch.platformPrices !== undefined) {
-        const prices: Partial<Record<Platform, number>> = { ...next.platformPrices };
-        for (const [site, raw] of Object.entries(patch.platformPrices)) {
-          if (!isPlatform(site)) {
-            errors.push(`Unknown platform "${site}"`);
-            continue;
-          }
-          if (raw === null || raw === '' || raw === undefined) {
-            delete prices[site];
-            continue;
-          }
-          const parsed = parsePrice(raw);
-          if (parsed === null) errors.push(`Price for ${PLATFORM_NAMES[site]} must be above $0`);
-          else if (parsed === next.price) delete prices[site];
-          else prices[site] = parsed;
-        }
-        if (Object.keys(prices).length > 0) next.platformPrices = prices;
-        else delete next.platformPrices;
-      } else if (next.platformPrices) {
-        for (const site of Object.keys(next.platformPrices) as Platform[]) {
-          if (next.platformPrices[site] === next.price) delete next.platformPrices[site];
-        }
-        if (Object.keys(next.platformPrices).length === 0) delete next.platformPrices;
-      }
-
-      if (errors.length > 0) {
-        result = { error: errors.join('; '), statusCode: 400 };
+      const patched = applyDraftPatch(current.draft, patch);
+      if (patched.errors.length > 0 || !patched.draft) {
+        result = { error: patched.errors.join('; ') || 'Invalid draft fields.', statusCode: 400 };
         return;
       }
+      const next = patched.draft;
 
       const updated = await this.#deps.store.update(current.id, (entry) => {
         if (entry.status === 'review' || entry.status === 'listed') entry.draft = next;
@@ -2459,6 +2525,112 @@ function isUpdating(listing: Listing): boolean {
   return listingPlatforms(listing).some(
     (platform) => listing.platforms[platform]?.update?.status === 'queued' || listing.platforms[platform]?.update?.status === 'updating',
   );
+}
+
+function applyDraftPatch(base: Draft, patch: DraftPatch): { draft?: Draft; errors: string[] } {
+  const next: Draft = structuredClone(base);
+  const errors: string[] = [];
+
+  if (patch.title !== undefined) {
+    const title = cleanTitle(String(patch.title ?? ''));
+    if (!title) errors.push('Title cannot be empty');
+    else next.title = title;
+  }
+  if (patch.description !== undefined) {
+    next.description = normalizeDescriptionText(String(patch.description ?? ''));
+  }
+  if (patch.price !== undefined) {
+    const price = parsePrice(patch.price);
+    if (price === null) errors.push('Price must be a number above $0');
+    else next.price = price;
+  }
+  if (patch.quantity !== undefined) {
+    if (patch.quantity === null || (typeof patch.quantity === 'string' && patch.quantity.trim() === '')) {
+      delete next.quantity;
+    } else {
+      const quantity = parseQuantity(patch.quantity);
+      if (quantity === null) errors.push('Quantity must be a whole number of at least 1');
+      else if (quantity === 1) delete next.quantity;
+      else next.quantity = quantity;
+    }
+  }
+  if (patch.condition !== undefined) {
+    const condition = parseCondition(patch.condition);
+    if (!condition) errors.push('Condition must be New, Like New, Good, Fair, or Poor');
+    else next.condition = condition;
+  }
+  if (patch.shippingTier !== undefined) {
+    const tier = parseShipping(patch.shippingTier);
+    if (!tier) errors.push('Shipping tier must be small, medium, or heavy');
+    else next.shippingTier = tier;
+  }
+  if (patch.weight !== undefined) {
+    if (isEmptyShippingObject(patch.weight, ['lbs', 'oz'])) {
+      delete next.weight;
+    } else {
+      const weight = parseWeight(patch.weight);
+      if (!weight) errors.push('Weight must be greater than 0 (up to 150 lb)');
+      else next.weight = weight;
+    }
+  }
+  if (patch.dimensions !== undefined) {
+    if (isEmptyShippingObject(patch.dimensions, ['length', 'width', 'height'])) {
+      delete next.dimensions;
+    } else {
+      const dimensions = parseDimensions(patch.dimensions);
+      if (!dimensions) errors.push('Dimensions must include length, width, and height above 0 (in inches)');
+      else next.dimensions = dimensions;
+    }
+  }
+  if (
+    patch.weight !== undefined &&
+    next.weight &&
+    (patch.shippingTier === undefined || parseShipping(patch.shippingTier) === base.shippingTier)
+  ) {
+    next.shippingTier = shippingTierFromWeight(next.weight);
+  }
+  if (patch.categoryHint !== undefined) {
+    const category = String(patch.categoryHint ?? '').trim();
+    if (!category) errors.push('Category cannot be empty');
+    else next.categoryHint = category;
+  }
+  if (patch.brand !== undefined) {
+    const brand = String(patch.brand ?? '').trim();
+    if (!brand) delete next.brand;
+    else next.brand = brand;
+  }
+  if (patch.flaws !== undefined) {
+    const flaws = String(patch.flaws ?? '').trim();
+    if (!flaws) delete next.flaws;
+    else next.flaws = flaws;
+  }
+  if (patch.platformPrices !== undefined) {
+    const prices: Partial<Record<Platform, number>> = { ...next.platformPrices };
+    for (const [site, raw] of Object.entries(patch.platformPrices)) {
+      if (!isPlatform(site)) {
+        errors.push(`Unknown platform "${site}"`);
+        continue;
+      }
+      if (raw === null || raw === '' || raw === undefined) {
+        delete prices[site];
+        continue;
+      }
+      const parsed = parsePrice(raw);
+      if (parsed === null) errors.push(`Price for ${PLATFORM_NAMES[site]} must be above $0`);
+      else if (parsed === next.price) delete prices[site];
+      else prices[site] = parsed;
+    }
+    if (Object.keys(prices).length > 0) next.platformPrices = prices;
+    else delete next.platformPrices;
+  } else if (next.platformPrices) {
+    for (const site of Object.keys(next.platformPrices) as Platform[]) {
+      if (next.platformPrices[site] === next.price) delete next.platformPrices[site];
+    }
+    if (Object.keys(next.platformPrices).length === 0) delete next.platformPrices;
+  }
+
+  if (errors.length > 0) return { errors };
+  return { draft: next, errors: [] };
 }
 
 function isEmptyShippingObject(value: unknown, keys: readonly string[]): boolean {

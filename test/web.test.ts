@@ -2381,3 +2381,113 @@ test('exposes consolidated active alerts in /api/state, SSE listings events, and
   assert.match(js, /applyAlerts\(snapshot\.alerts/);
   assert.match(js, /Refresh Status/);
 });
+
+test('POST /api/listings/:id/template creates a new listing from an open or sold listing via JSON or multipart', async (t) => {
+  const h = await webHarness(t);
+
+  // Create an initial listing and wait for its draft
+  const jpg1 = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('photo-one')]);
+  const jpg2 = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('photo-two')]);
+  const jpg3 = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('photo-three')]);
+
+  const uploadForm = new FormData();
+  uploadForm.append('note', 'Template source');
+  uploadForm.append('photos', new Blob([jpg1], { type: 'image/jpeg' }), 'one.jpg');
+  uploadForm.append('photos', new Blob([jpg2], { type: 'image/jpeg' }), 'two.jpg');
+  const createRes = await fetch(`${h.baseUrl}/api/listings`, { method: 'POST', body: uploadForm });
+  assert.equal(createRes.status, 201);
+  const { listing: source } = (await createRes.json()) as {
+    listing: { id: string; photos: { filename: string; url: string }[] };
+  };
+  await h.app.idle();
+
+  // 1. JSON request from an open listing
+  const jsonRes = await fetch(`${h.baseUrl}/api/listings/${encodeURIComponent(source.id)}/template`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      draft: { title: 'Cloned From Open', price: 79 },
+      platforms: ['ebay', 'mercari'],
+    }),
+  });
+  assert.equal(jsonRes.status, 201);
+  const { listing: clonedOpen } = (await jsonRes.json()) as {
+    listing: {
+      id: string;
+      status: string;
+      templateFrom?: string;
+      draft: { title: string; price: number };
+      photos: { filename: string; url: string }[];
+    };
+  };
+  assert.notEqual(clonedOpen.id, source.id);
+  assert.equal(clonedOpen.status, 'review');
+  assert.equal(clonedOpen.templateFrom, source.id);
+  assert.equal(clonedOpen.draft.title, 'Cloned From Open');
+  assert.equal(clonedOpen.draft.price, 79);
+  assert.equal(clonedOpen.photos.length, 2);
+
+  // Copied photo is served from the new listing's endpoint
+  const photoRes = await fetch(`${h.baseUrl}${clonedOpen.photos[0]!.url}`);
+  assert.equal(photoRes.status, 200);
+  assert.deepEqual(Buffer.from(await photoRes.arrayBuffer()), jpg1);
+
+  // 2. Mark source sold, then create via multipart keeping 1 photo + uploading 1 new photo
+  await h.store.update(source.id, (entry) => {
+    entry.status = 'sold';
+    entry.soldOn = 'ebay';
+    entry.soldAt = new Date().toISOString();
+  });
+
+  const mpForm = new FormData();
+  mpForm.append('keepPhotos', JSON.stringify([source.photos[1]!.filename]));
+  mpForm.append('platforms', 'ebay');
+  mpForm.append('draft', JSON.stringify({ title: 'Cloned From Sold', price: 89, quantity: 2 }));
+  mpForm.append('photos', new Blob([jpg3], { type: 'image/jpeg' }), 'three.jpg');
+
+  const mpRes = await fetch(`${h.baseUrl}/api/listings/${encodeURIComponent(source.id)}/template`, {
+    method: 'POST',
+    body: mpForm,
+  });
+  assert.equal(mpRes.status, 201);
+  const { listing: clonedSold } = (await mpRes.json()) as {
+    listing: {
+      id: string;
+      status: string;
+      templateFrom?: string;
+      trackedPlatforms: string[];
+      draft: { title: string; price: number; quantity?: number };
+      photos: { filename: string; url: string }[];
+    };
+  };
+  assert.equal(clonedSold.status, 'review');
+  assert.equal(clonedSold.templateFrom, source.id);
+  assert.deepEqual(clonedSold.trackedPlatforms, ['ebay']);
+  assert.equal(clonedSold.draft.title, 'Cloned From Sold');
+  assert.equal(clonedSold.draft.price, 89);
+  assert.equal(clonedSold.draft.quantity, 2);
+  assert.equal(clonedSold.photos.length, 2);
+  assert.deepEqual(Buffer.from(await (await fetch(`${h.baseUrl}${clonedSold.photos[0]!.url}`)).arrayBuffer()), jpg2);
+  assert.deepEqual(Buffer.from(await (await fetch(`${h.baseUrl}${clonedSold.photos[1]!.url}`)).arrayBuffer()), jpg3);
+
+  // 3. Error cases
+  const missingRes = await fetch(`${h.baseUrl}/api/listings/nonexistent/template`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  assert.equal(missingRes.status, 404);
+
+  const emptyPhotosRes = await fetch(`${h.baseUrl}/api/listings/${encodeURIComponent(source.id)}/template`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ keepPhotos: [] }),
+  });
+  assert.equal(emptyPhotosRes.status, 400);
+
+  // 4. Web UI exposes template tab & action
+  const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
+  assert.match(js, /From Template/);
+  assert.match(js, /Use as Template/);
+  assert.match(js, /function renderCreateTemplateForm/);
+});

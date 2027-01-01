@@ -117,6 +117,7 @@ export interface WebListing {
   initialQuantity?: number;
   cancelRequested?: boolean;
   importFrom?: ImportState;
+  templateFrom?: string;
   trackedPlatforms: Platform[];
   managedPlatforms: Platform[];
   platforms: Partial<Record<Platform, WebPlatformState>>;
@@ -296,6 +297,7 @@ export function serializeListing(listing: Listing, preferredPlatforms: readonly 
     ...(listing.initialQuantity ? { initialQuantity: listing.initialQuantity } : {}),
     ...(listing.cancelRequested ? { cancelRequested: true } : {}),
     ...(listing.importFrom ? { importFrom: listing.importFrom } : {}),
+    ...(listing.templateFrom ? { templateFrom: listing.templateFrom } : {}),
     trackedPlatforms: tracked,
     managedPlatforms: managed,
     platforms,
@@ -909,6 +911,48 @@ export class WebServer {
       const outcome = await this.#options.app.updateStorageLocation(listingId, { description: '', photo: null });
       if (outcome.error) throw new HttpError(outcome.statusCode ?? 400, outcome.error);
       return this.#sendJson(req, res, 200, { listing: serializeListing(outcome.listing!, this.#options.app.platforms) });
+    }
+
+    // /api/listings/:id/template
+    const templateMatch = /^\/api\/listings\/([^/]+)\/template$/.exec(pathname);
+    if (templateMatch && method === 'POST') {
+      const listingId = safeDecode(templateMatch[1]!);
+      const contentType = (req.headers['content-type'] ?? '').toLowerCase();
+      let keepPhotos: string[] | undefined;
+      let photos: Awaited<ReturnType<typeof parseMultipartUpload>>['photos'] = [];
+      let videos: Awaited<ReturnType<typeof parseMultipartUpload>>['videos'] = [];
+      let note: string | undefined;
+      let platforms: Platform[] | undefined;
+      let draft: DraftPatch | undefined;
+
+      if (contentType.startsWith('multipart/form-data')) {
+        const parsed = await parseMultipartUpload(req, this.#options.uploadLimits);
+        photos = parsed.photos;
+        videos = parsed.videos;
+        if (Object.hasOwn(parsed.fields, 'note')) note = parsed.fields['note'];
+        platforms = parseRequestedPlatforms(parsed.fields['platforms']);
+        keepPhotos = parseKeepPhotos(parsed.fields['keepPhotos']);
+        draft = parseTemplateDraft(parsed.fields['draft']);
+      } else {
+        const body = await readJsonBody(req);
+        if (typeof body['note'] === 'string') note = body['note'];
+        platforms = parseRequestedPlatforms(body['platforms']);
+        keepPhotos = parseKeepPhotos(body['keepPhotos']);
+        draft = parseTemplateDraft(body['draft']);
+      }
+
+      const outcome = await this.#options.app.createListingFromTemplate(listingId, {
+        ...(keepPhotos !== undefined ? { keepPhotos } : {}),
+        ...(photos.length > 0 ? { photos } : {}),
+        ...(videos.length > 0 ? { videos } : {}),
+        ...(note !== undefined ? { note } : {}),
+        ...(platforms !== undefined ? { platforms } : {}),
+        ...(draft !== undefined ? { draft } : {}),
+      });
+      if (outcome.error) throw new HttpError(outcome.statusCode ?? 400, outcome.error);
+      return this.#sendJson(req, res, 201, {
+        listing: serializeListing(outcome.listing!, this.#options.app.platforms),
+      });
     }
 
     // /api/listings/:id/draft
@@ -1567,6 +1611,38 @@ function parseByteRange(header: string, totalSize: number): { start: number; end
   }
   if (start < 0 || start >= totalSize || end < start) return null;
   return { start, end: Math.min(end, totalSize - 1) };
+}
+
+function parseKeepPhotos(raw: unknown): string[] | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  let list: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      list = JSON.parse(raw);
+    } catch {
+      throw new HttpError(400, 'keepPhotos must be a JSON array of photo filenames.');
+    }
+  }
+  if (!Array.isArray(list) || !list.every((item): item is string => typeof item === 'string')) {
+    throw new HttpError(400, 'keepPhotos must be an array of photo filenames.');
+  }
+  return list;
+}
+
+function parseTemplateDraft(raw: unknown): DraftPatch | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  let parsed: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new HttpError(400, 'draft must be a valid JSON object.');
+    }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new HttpError(400, 'draft must be a JSON object.');
+  }
+  return parsed as DraftPatch;
 }
 
 function safeDecode(segment: string): string {

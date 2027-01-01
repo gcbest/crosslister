@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
 import { test } from 'node:test';
 import { photoFilename } from '../src/photos.ts';
 import type { PublishResult } from '../src/types.ts';
@@ -604,4 +606,112 @@ test('initial quantity survives drafting, comp refinement, updateDraft, and AI r
   await h.app.idle();
   assert.equal(h.listing(mercariOnly.id).initialQuantity, undefined);
   assert.equal(h.listing(mercariOnly.id).draft?.quantity, undefined);
+});
+
+test('createListingFromTemplate creates a fresh review listing from an open or sold listing without re-drafting', async (t) => {
+  const h = await harness(t);
+  let draftCreates = 0;
+  h.drafts.onCreate = async () => {
+    draftCreates += 1;
+    return {
+      ...DRAFT,
+      price: 55,
+      platformPrices: { mercari: 52 },
+      weight: { lbs: 2, oz: 4 },
+      dimensions: { length: 12, width: 8, height: 4 },
+    };
+  };
+
+  // Create and publish an open listing
+  const source = await h.app.createListingFromPhotos(
+    [
+      { name: 'front.jpg', data: Buffer.from('front-img'), contentType: 'image/jpeg' },
+      { name: 'back.jpg', data: Buffer.from('back-img'), contentType: 'image/jpeg' },
+    ],
+    'Original note',
+    ['ebay', 'mercari'],
+  );
+  await h.app.idle();
+  assert.equal(draftCreates, 1);
+
+  await h.app.updateStorageLocation(source.id, { description: 'Shelf A, Bin 2' });
+  await h.command('go', source.id);
+  await h.app.idle();
+  assert.equal(h.listing(source.id).status, 'listed');
+
+  // 1. Create from an OPEN listing with overrides and copied photos
+  const fromOpen = await h.app.createListingFromTemplate(source.id, {
+    draft: { title: 'Patagonia Jacket Large', price: 65 },
+  });
+  assert.equal(fromOpen.error, undefined);
+  assert.ok(fromOpen.listing);
+  assert.equal(draftCreates, 1, 'template creation must not run AI drafting');
+
+  const openClone = h.listing(fromOpen.listing.id);
+  assert.notEqual(openClone.id, source.id);
+  assert.equal(openClone.status, 'review');
+  assert.equal(openClone.templateFrom, source.id);
+  assert.equal(openClone.draft?.title, 'Patagonia Jacket Large');
+  assert.equal(openClone.draft?.price, 65);
+  assert.equal(openClone.draft?.platformPrices?.mercari, 52);
+  assert.deepEqual(openClone.draft?.weight, { lbs: 2, oz: 4 });
+  assert.deepEqual(openClone.draft?.dimensions, { length: 12, width: 8, height: 4 });
+  assert.equal(openClone.storage, undefined, 'storage location is item-specific and not copied');
+  assert.equal(openClone.platforms.ebay?.status, 'pending');
+  assert.equal(openClone.platforms.ebay?.url, undefined);
+  assert.equal(openClone.platforms.mercari?.status, 'pending');
+  assert.equal(openClone.photos.length, 2);
+  assert.notEqual(openClone.photos[0], h.listing(source.id).photos[0], 'photos must be copied to a new directory');
+  assert.equal(await readFile(openClone.photos[0]!, 'utf8'), 'front-img');
+  assert.equal(await readFile(openClone.photos[1]!, 'utf8'), 'back-img');
+
+  // 2. Mark the source listing as SOLD, then create another listing from it keeping 1 photo + adding 1 new photo
+  await h.command('sold ebay', source.id);
+  await h.app.idle();
+  assert.equal(h.listing(source.id).status, 'sold');
+
+  const keepName = path.basename(h.listing(source.id).photos[1]!);
+  const fromSold = await h.app.createListingFromTemplate(source.id, {
+    keepPhotos: [keepName],
+    photos: [{ name: 'new-tag.jpg', data: Buffer.from('new-tag-img'), contentType: 'image/jpeg' }],
+    platforms: ['mercari'],
+    draft: { condition: 'Like New', quantity: 3 },
+  });
+  assert.equal(fromSold.error, undefined);
+  assert.ok(fromSold.listing);
+
+  const soldClone = h.listing(fromSold.listing.id);
+  assert.equal(soldClone.status, 'review');
+  assert.equal(soldClone.templateFrom, source.id);
+  assert.equal(soldClone.soldOn, undefined);
+  assert.equal(soldClone.soldAt, undefined);
+  assert.equal(soldClone.draft?.condition, 'Like New');
+  assert.equal(soldClone.draft?.quantity, undefined, 'quantity is cleared when eBay is not selected');
+  assert.deepEqual(Object.keys(soldClone.platforms), ['mercari']);
+  assert.equal(soldClone.platforms.mercari?.status, 'pending');
+  assert.equal(soldClone.photos.length, 2);
+  assert.equal(await readFile(soldClone.photos[0]!, 'utf8'), 'back-img');
+  assert.equal(await readFile(soldClone.photos[1]!, 'utf8'), 'new-tag-img');
+
+  // 3. Replace all template photos with new photos only
+  const replacedPhotos = await h.app.createListingFromTemplate(source.id, {
+    keepPhotos: [],
+    photos: [{ name: 'fresh.jpg', data: Buffer.from('fresh-img'), contentType: 'image/jpeg' }],
+  });
+  assert.equal(replacedPhotos.error, undefined);
+  assert.equal(replacedPhotos.listing?.photos.length, 1);
+  assert.equal(await readFile(replacedPhotos.listing!.photos[0]!, 'utf8'), 'fresh-img');
+
+  // 4. Validation errors
+  const missing = await h.app.createListingFromTemplate('does-not-exist');
+  assert.equal(missing.statusCode, 404);
+
+  const noPhotos = await h.app.createListingFromTemplate(source.id, { keepPhotos: [] });
+  assert.equal(noPhotos.statusCode, 400);
+
+  const unknownPhoto = await h.app.createListingFromTemplate(source.id, { keepPhotos: ['nope.jpg'] });
+  assert.equal(unknownPhoto.statusCode, 400);
+
+  const badDraft = await h.app.createListingFromTemplate(source.id, { draft: { price: -5 } });
+  assert.equal(badDraft.statusCode, 400);
 });

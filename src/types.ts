@@ -183,6 +183,8 @@ export interface Listing {
   cancelRequested?: boolean;
   /** Set when the listing was started from a link to an existing listing rather than photos. */
   importFrom?: ImportState;
+  /** ID of the existing listing used as a template to create this listing, if any. */
+  templateFrom?: string;
   /** Per-platform state for the marketplaces this listing tracks. Missing keys simply mean not tracked on that site. */
   platforms: Partial<Record<Platform, PlatformState>>;
   soldOn?: Platform;

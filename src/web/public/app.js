@@ -36,7 +36,7 @@ const state = {
   homeTab: 'open', // 'open' | 'sold'
   showDelistedCancelled: false,
   searchQuery: '',
-  createTab: 'photos', // 'photos' | 'link'
+  createTab: 'photos', // 'photos' | 'link' | 'template'
   createFiles: [], // { id, file, previewUrl }
   createVideos: [], // { id, file, previewUrl }
   createPhotoNote: '',
@@ -59,6 +59,14 @@ const state = {
   createLinkReview: false,
   createLinkTargets: null, // Set<string> | null
   createLinkTargetsTouched: false,
+  templateSourceId: null, // string | null
+  templateSearchQuery: '',
+  templateFilter: 'all', // 'all' | 'open' | 'sold'
+  templateKeepPhotos: [], // string[] filenames from source listing
+  templateNewFiles: [], // { id, file, previewUrl }
+  templateNewVideos: [], // { id, file, previewUrl }
+  templatePlatforms: null, // Set<string> | null
+  templateForm: null, // pre-filled draft field values | null
   selectedSitesByListing: new Map(), // Map<string, Set<string>>
   draftDirty: false,
   draftListingId: null,
@@ -789,7 +797,12 @@ function matchesListingSearch(listing, query) {
 
 function route() {
   const hash = location.hash || '#/';
-  if (hash === '#/new') return { name: 'new' };
+  const newMatch = /^#\/new(?:\?(.*))?$/.exec(hash);
+  if (newMatch) {
+    const params = new URLSearchParams(newMatch[1] || '');
+    const templateId = params.get('template') || null;
+    return { name: 'new', templateId };
+  }
   const detail = /^#\/listing\/([^/]+)$/.exec(hash);
   if (detail) return { name: 'detail', id: decodeURIComponent(detail[1]) };
   return { name: 'home' };
@@ -1104,6 +1117,10 @@ function applyListings(nextListings) {
 
   const editingDraft = r.name === 'detail' && state.draftDirty && state.draftListingId === r.id;
   const editingStorage = r.name === 'detail' && state.storageDirty && state.storageListingId === r.id;
+  const editingTemplate = r.name === 'new' && state.createTab === 'template' && Boolean(state.templateSourceId);
+  if (editingTemplate) {
+    return;
+  }
   if (editingDraft || editingStorage) {
     // Do not clobber forms while user is typing or staging a photo
     if (editingDraft && prev && next && JSON.stringify(prev.draft) !== JSON.stringify(next.draft)) {
@@ -3439,6 +3456,13 @@ function render() {
   if (r.name === 'new') {
     state.draftDirty = false;
     state.draftListingId = null;
+    if (r.templateId) {
+      state.createTab = 'template';
+      if (state.templateSourceId !== r.templateId) {
+        const source = state.listings.find((l) => l.id === r.templateId && l.draft);
+        if (source) selectTemplateListing(source);
+      }
+    }
     renderCreateView();
   } else if (r.name === 'detail') {
     renderDetailView(r.id);
@@ -4363,30 +4387,42 @@ function renderCreateView() {
     el('span', { style: 'width:64px' }),
   ]);
 
+  const switchCreateTab = (tab) => {
+    state.createTab = tab;
+    state.photoReorderEnabled = false;
+    if (tab !== 'template' && location.hash.startsWith('#/new?')) {
+      history.replaceState(null, '', '#/new');
+    }
+    renderCreateView();
+  };
+
   const switcher = el('div', { className: 'segmented' }, [
     el('button', {
       type: 'button',
       className: `seg-btn${state.createTab === 'photos' ? ' active' : ''}`,
       text: 'From Photos',
-      onClick: () => {
-        state.createTab = 'photos';
-        state.photoReorderEnabled = false;
-        renderCreateView();
-      },
+      onClick: () => switchCreateTab('photos'),
     }),
     el('button', {
       type: 'button',
       className: `seg-btn${state.createTab === 'link' ? ' active' : ''}`,
       text: 'From Link',
-      onClick: () => {
-        state.createTab = 'link';
-        state.photoReorderEnabled = false;
-        renderCreateView();
-      },
+      onClick: () => switchCreateTab('link'),
+    }),
+    el('button', {
+      type: 'button',
+      className: `seg-btn${state.createTab === 'template' ? ' active' : ''}`,
+      text: 'From Template',
+      onClick: () => switchCreateTab('template'),
     }),
   ]);
 
-  const formCard = state.createTab === 'photos' ? renderCreatePhotosForm() : renderCreateLinkForm();
+  const formCard =
+    state.createTab === 'photos'
+      ? renderCreatePhotosForm()
+      : state.createTab === 'link'
+        ? renderCreateLinkForm()
+        : renderCreateTemplateForm();
   mainContent.replaceChildren(header, switcher, formCard);
 }
 
@@ -5144,6 +5180,823 @@ function renderCreateLinkForm() {
   );
 }
 
+function selectTemplateListing(listing) {
+  if (!listing || !listing.draft) return;
+  clearCreateFiles(state.templateNewFiles);
+  clearCreateFiles(state.templateNewVideos);
+  const draft = listing.draft;
+  const descText = (draft.description || '').trim();
+  const flawsText = (draft.flaws || '').trim();
+  const mergedDesc =
+    descText && flawsText && !descText.toLowerCase().includes(flawsText.toLowerCase())
+      ? `${descText}\n\n${flawsText}`
+      : descText || flawsText;
+  const platformPrices = {};
+  if (draft.platformPrices) {
+    for (const [site, val] of Object.entries(draft.platformPrices)) {
+      if (val !== undefined && val !== null) platformPrices[site] = String(val);
+    }
+  }
+  const preferredPlatforms =
+    listing.trackedPlatforms && listing.trackedPlatforms.length > 0
+      ? listing.trackedPlatforms
+      : state.config?.platforms || orderedAllPlatforms();
+
+  state.templateSourceId = listing.id;
+  state.templateKeepPhotos = (listing.photos || []).map((p) => p.filename);
+  state.templatePlatforms = new Set(preferredPlatforms);
+  state.templateForm = {
+    title: draft.title || '',
+    price: draft.price !== undefined && draft.price !== null ? String(draft.price) : '',
+    platformPrices,
+    quantity: draft.quantity ? String(draft.quantity) : '1',
+    condition: draft.condition || 'Good',
+    shippingTier: draft.shippingTier || 'medium',
+    weightLbs: draft.weight ? String(draft.weight.lbs) : '',
+    weightOz: draft.weight ? String(draft.weight.oz) : '',
+    dimL: draft.dimensions ? String(draft.dimensions.length) : '',
+    dimW: draft.dimensions ? String(draft.dimensions.width) : '',
+    dimH: draft.dimensions ? String(draft.dimensions.height) : '',
+    brand: draft.brand || '',
+    categoryHint: draft.categoryHint || '',
+    description: mergedDesc,
+  };
+}
+
+function clearTemplateState() {
+  clearCreateFiles(state.templateNewFiles);
+  clearCreateFiles(state.templateNewVideos);
+  state.templateSourceId = null;
+  state.templateKeepPhotos = [];
+  state.templatePlatforms = null;
+  state.templateForm = null;
+}
+
+function startFromTemplate(listing) {
+  if (!listing || !listing.draft) return;
+  selectTemplateListing(listing);
+  state.createTab = 'template';
+  state.photoReorderEnabled = false;
+  navigate(`#/new?template=${encodeURIComponent(listing.id)}`);
+}
+
+function addCapturedMediaToTemplate(files) {
+  const photos = [];
+  const videos = [];
+  for (const file of Array.from(files || [])) {
+    if (isVideoFile(file)) videos.push(file);
+    else photos.push(file);
+  }
+  if (photos.length > 0) addFilesToSelection(photos, state.templateNewFiles);
+  if (videos.length > 0) addVideosToSelection(videos, state.templateNewVideos);
+}
+
+function renderTemplatePickerCard() {
+  const eligible = state.listings.filter((l) => Boolean(l.draft));
+  const openCount = eligible.filter((l) => l.open).length;
+  const soldCount = eligible.filter((l) => l.status === 'sold').length;
+
+  const listRegion = el('div', { className: 'template-picker-list' });
+  const searchInput = el('input', {
+    type: 'search',
+    className: 'search-input',
+    placeholder: 'Search open or sold listings…',
+    value: state.templateSearchQuery,
+    'aria-label': 'Search template listings',
+    onInput: () => {
+      state.templateSearchQuery = searchInput.value;
+      populateList();
+    },
+  });
+
+  const makeFilterPill = (key, label) =>
+    el('button', {
+      type: 'button',
+      className: `btn btn-xs ${state.templateFilter === key ? 'btn-primary' : 'btn-secondary'}`,
+      text: label,
+      onClick: () => {
+        state.templateFilter = key;
+        renderCreateView();
+      },
+    });
+
+  const filterRow = el('div', { className: 'template-filter-row' }, [
+    makeFilterPill('all', `All (${eligible.length})`),
+    makeFilterPill('open', `Open (${openCount})`),
+    makeFilterPill('sold', `Sold (${soldCount})`),
+  ]);
+
+  const populateList = () => {
+    const base =
+      state.templateFilter === 'open'
+        ? eligible.filter((l) => l.open)
+        : state.templateFilter === 'sold'
+          ? eligible.filter((l) => l.status === 'sold')
+          : eligible;
+    const query = state.templateSearchQuery.trim();
+    const matches = query ? base.filter((l) => matchesListingSearch(l, query)) : base;
+
+    if (eligible.length === 0) {
+      listRegion.replaceChildren(
+        el('div', { className: 'empty-state' }, [
+          el('p', { className: 'muted', text: 'No listings with a draft yet. Create a listing from photos or a link first.' }),
+        ]),
+      );
+      return;
+    }
+
+    if (matches.length === 0) {
+      listRegion.replaceChildren(
+        el('div', { className: 'empty-state' }, [
+          el('p', { className: 'muted', text: 'No matching listings found.' }),
+        ]),
+      );
+      return;
+    }
+
+    const cards = matches.map((listing) => {
+      const thumb = listing.photos[0];
+      const title = listing.draft?.title || 'Untitled item';
+      const priceText = listing.draft ? formatDraftPrices(listing.draft, listing.trackedPlatforms) : '';
+      const photoCount = listing.photos.length;
+      const metaParts = [
+        priceText,
+        `${photoCount} photo${photoCount === 1 ? '' : 's'}`,
+        listing.draft?.condition || '',
+      ].filter(Boolean);
+
+      return el(
+        'button',
+        {
+          type: 'button',
+          className: 'template-picker-item',
+          onClick: () => {
+            selectTemplateListing(listing);
+            history.replaceState(null, '', `#/new?template=${encodeURIComponent(listing.id)}`);
+            renderCreateView();
+          },
+        },
+        [
+          thumb
+            ? el('img', {
+                className: 'template-picker-thumb',
+                src: thumb.thumbUrl || thumb.url,
+                alt: '',
+                loading: 'lazy',
+                decoding: 'sync',
+              })
+            : el('div', { className: 'template-picker-thumb placeholder', text: 'No\nimg' }),
+          el('div', { className: 'template-picker-body' }, [
+            el('div', { className: 'template-picker-top' }, [
+              el('span', { className: 'template-picker-title', text: title }),
+              el('span', { className: `pill ${statusPillClass(listing.stage)}`, text: stageLabel(listing.stage) }),
+            ]),
+            el('div', { className: 'template-picker-meta muted', text: metaParts.join(' · ') }),
+          ]),
+        ],
+      );
+    });
+    listRegion.replaceChildren(...cards);
+  };
+
+  populateList();
+
+  return el('div', { className: 'card stack' }, [
+    el('div', { className: 'stack-sm' }, [
+      el('strong', { text: 'Choose a Template Listing' }),
+      el('span', {
+        className: 'muted',
+        text: 'Pick any open or sold listing to pre-fill a new listing with its details and photos.',
+      }),
+    ]),
+    filterRow,
+    searchInput,
+    listRegion,
+  ]);
+}
+
+function renderCreateTemplateForm() {
+  const source = state.templateSourceId
+    ? state.listings.find((l) => l.id === state.templateSourceId && l.draft)
+    : null;
+  if (!source) {
+    if (state.templateSourceId) clearTemplateState();
+    return renderTemplatePickerCard();
+  }
+  if (!state.templateForm) {
+    selectTemplateListing(source);
+  }
+
+  const formState = state.templateForm;
+  const allSites = orderedAllPlatforms();
+  if (!state.templatePlatforms) {
+    state.templatePlatforms = new Set(
+      source.trackedPlatforms.length > 0 ? source.trackedPlatforms : state.config?.platforms || allSites,
+    );
+  }
+  const selectedSites = state.templatePlatforms;
+
+  // Keep only filenames that still exist on the source listing
+  const sourcePhotosByName = new Map(source.photos.map((p) => [p.filename, p]));
+  state.templateKeepPhotos = state.templateKeepPhotos.filter((name) => sourcePhotosByName.has(name));
+  const keptPhotos = state.templateKeepPhotos.map((name) => sourcePhotosByName.get(name));
+  const totalPhotoCount = keptPhotos.length + state.templateNewFiles.length;
+
+  // Source banner
+  const sourceThumb = source.photos[0];
+  const sourceBanner = el('div', { className: 'template-source-banner' }, [
+    sourceThumb
+      ? el('img', {
+          className: 'template-picker-thumb',
+          src: sourceThumb.thumbUrl || sourceThumb.url,
+          alt: '',
+        })
+      : el('div', { className: 'template-picker-thumb placeholder', text: 'No\nimg' }),
+    el('div', { className: 'template-source-info' }, [
+      el('div', { className: 'row', style: 'gap:6px' }, [
+        el('span', { className: 'muted', style: 'font-size:12px;font-weight:600', text: 'Using template' }),
+        el('span', { className: `pill ${statusPillClass(source.stage)}`, text: stageLabel(source.stage) }),
+      ]),
+      el('strong', { className: 'template-source-title', text: source.draft.title }),
+    ]),
+    el('button', {
+      type: 'button',
+      className: 'btn btn-secondary btn-xs',
+      text: 'Change',
+      onClick: () => {
+        clearTemplateState();
+        if (location.hash.startsWith('#/new?')) history.replaceState(null, '', '#/new');
+        renderCreateView();
+      },
+    }),
+  ]);
+
+  // Kept template photos grid
+  const keptGrid = el('div', { className: 'photo-grid' });
+  keptPhotos.forEach((photo, index) => {
+    keptGrid.append(
+      el('div', { className: 'photo-tile' }, [
+        el('div', { className: 'photo-tile-img-wrap' }, [
+          el('img', {
+            src: photo.thumbUrl || photo.url,
+            alt: photo.filename,
+            decoding: 'sync',
+            onClick: () =>
+              openLightbox(
+                keptPhotos.map((p, i) => ({
+                  url: p.url,
+                  caption: `${i + 1}. ${p.filename} (from template)`,
+                  alt: p.filename,
+                })),
+                index,
+              ),
+          }),
+          el('span', {
+            className: `photo-badge${index === 0 ? ' cover' : ''}`,
+            text: index === 0 ? '1 Cover' : String(index + 1),
+          }),
+        ]),
+        el('div', { className: 'photo-tile-actions' }, [
+          index > 0
+            ? el('button', {
+                type: 'button',
+                className: 'btn btn-secondary btn-xs',
+                text: 'Cover',
+                onClick: () => {
+                  const [picked] = state.templateKeepPhotos.splice(index, 1);
+                  state.templateKeepPhotos.unshift(picked);
+                  renderCreateView();
+                },
+              })
+            : null,
+          el('button', {
+            type: 'button',
+            className: 'btn btn-danger btn-xs',
+            text: 'Remove',
+            onClick: () => {
+              state.templateKeepPhotos.splice(index, 1);
+              renderCreateView();
+            },
+          }),
+        ]),
+      ]),
+    );
+  });
+
+  // New photo pickers
+  const remainingPhotoSlots = Math.max(0, maxPhotosLimit() - keptPhotos.length);
+  const fileInput = el('input', {
+    type: 'file',
+    accept: 'image/*',
+    multiple: true,
+    onChange: (event) => {
+      addFilesToSelection(event.target.files, state.templateNewFiles);
+      event.target.value = '';
+      renderCreateView();
+    },
+  });
+
+  const takePhotosBtn = el(
+    'button',
+    {
+      type: 'button',
+      className: 'picker-tile primary',
+      onClick: () =>
+        openMultiShotCamera({
+          existingCount: totalPhotoCount,
+          existingVideoCount: state.templateNewVideos.length,
+          maxPhotos: maxPhotosLimit(),
+          maxVideos: maxVideosLimit(),
+          allowVideo: true,
+          initialMode: 'photo',
+          onDone: (files) => {
+            addCapturedMediaToTemplate(files);
+            renderCreateView();
+          },
+        }),
+    },
+    [
+      svgIcon('camera', 'picker-icon'),
+      el('strong', { text: 'Take New Photos' }),
+      el('span', { className: 'muted', text: 'Snap multiple · video ok' }),
+    ],
+  );
+
+  const libraryPicker = el('label', { className: 'picker-tile' }, [
+    fileInput,
+    svgIcon('library', 'picker-icon'),
+    el('strong', { text: 'Add from Library' }),
+    el('span', { className: 'muted', text: 'Pick multiple · HEIC ok' }),
+  ]);
+
+  const newPhotosGrid = el('div', { className: 'photo-grid' });
+  state.templateNewFiles.forEach((item, index) => {
+    const overallIndex = keptPhotos.length + index;
+    newPhotosGrid.append(
+      el('div', { className: 'photo-tile' }, [
+        el('div', { className: 'photo-tile-img-wrap' }, [
+          el('img', {
+            src: item.previewUrl,
+            alt: item.file.name,
+            decoding: 'sync',
+            onClick: () =>
+              openLightbox(
+                state.templateNewFiles.map((f, i) => ({
+                  url: f.previewUrl,
+                  caption: `${keptPhotos.length + i + 1}. ${f.file.name}`,
+                  alt: f.file.name,
+                  ...(isCroppablePhotoName(f.file.name)
+                    ? { onCrop: (idx) => cropLocalPhoto(f, renderCreateView, `${keptPhotos.length + i + 1}. ${f.file.name}`, idx) }
+                    : {}),
+                })),
+                index,
+              ),
+          }),
+          el('span', {
+            className: `photo-badge${overallIndex === 0 ? ' cover' : ''}`,
+            text: overallIndex === 0 ? '1 Cover' : String(overallIndex + 1),
+          }),
+          isCroppablePhotoName(item.file.name)
+            ? createPhotoCropButton({
+                label: `Crop photo ${overallIndex + 1}`,
+                onClick: () => cropLocalPhoto(item, renderCreateView, `${overallIndex + 1}. ${item.file.name}`),
+              })
+            : null,
+        ]),
+        el('div', { className: 'photo-tile-actions' }, [
+          index > 0
+            ? el('button', {
+                type: 'button',
+                className: 'btn btn-secondary btn-xs',
+                text: 'First New',
+                onClick: () => {
+                  const [picked] = state.templateNewFiles.splice(index, 1);
+                  state.templateNewFiles.unshift(picked);
+                  renderCreateView();
+                },
+              })
+            : null,
+          el('button', {
+            type: 'button',
+            className: 'btn btn-danger btn-xs',
+            text: 'Remove',
+            onClick: () => {
+              const [removed] = state.templateNewFiles.splice(index, 1);
+              URL.revokeObjectURL(removed.previewUrl);
+              renderCreateView();
+            },
+          }),
+        ]),
+      ]),
+    );
+  });
+
+  // Optional videos section
+  const videoFileInput = el('input', {
+    type: 'file',
+    accept: 'video/*',
+    multiple: true,
+    className: 'hidden',
+    onChange: (event) => {
+      addVideosToSelection(event.target.files, state.templateNewVideos);
+      event.target.value = '';
+      renderCreateView();
+    },
+  });
+
+  const videoPreviews = el('div', { className: 'video-grid' });
+  state.templateNewVideos.forEach((item, index) => {
+    const vidEl = el('video', {
+      src: item.previewUrl,
+      controls: true,
+      playsInline: true,
+      preload: 'metadata',
+    });
+    vidEl.setAttribute('playsinline', '');
+    videoPreviews.append(
+      el('div', { className: 'video-tile' }, [
+        el('div', { className: 'video-tile-media' }, [vidEl]),
+        el('div', { className: 'video-tile-footer' }, [
+          el('span', { className: 'video-tile-name', text: item.file.name, title: item.file.name }),
+          el('button', {
+            type: 'button',
+            className: 'btn btn-danger btn-xs',
+            text: 'Remove',
+            onClick: () => {
+              const [removed] = state.templateNewVideos.splice(index, 1);
+              URL.revokeObjectURL(removed.previewUrl);
+              renderCreateView();
+            },
+          }),
+        ]),
+      ]),
+    );
+  });
+
+  const videoBlock = el('div', { className: 'video-section stack-sm' }, [
+    el('span', {
+      className: 'muted',
+      text:
+        state.templateNewVideos.length > 0
+          ? `Videos (${state.templateNewVideos.length} of ${maxVideosLimit()})`
+          : 'Optional: add videos',
+    }),
+    el('div', { className: 'video-actions-grid' }, [
+      el(
+        'button',
+        {
+          type: 'button',
+          className: 'btn btn-secondary btn-sm',
+          disabled: state.templateNewVideos.length >= maxVideosLimit(),
+          onClick: () =>
+            openMultiShotCamera({
+              existingCount: totalPhotoCount,
+              existingVideoCount: state.templateNewVideos.length,
+              maxPhotos: maxPhotosLimit(),
+              maxVideos: maxVideosLimit(),
+              allowVideo: true,
+              initialMode: 'video',
+              onDone: (files) => {
+                addCapturedMediaToTemplate(files);
+                renderCreateView();
+              },
+            }),
+        },
+        [svgIcon('video', 'btn-inline-icon'), el('span', { text: 'Record Video' })],
+      ),
+      el('button', {
+        type: 'button',
+        className: 'btn btn-secondary btn-sm',
+        text: '+ Video Library',
+        disabled: state.templateNewVideos.length >= maxVideosLimit(),
+        onClick: () => videoFileInput.click(),
+      }),
+    ]),
+    videoFileInput,
+    state.templateNewVideos.length > 0 ? videoPreviews : null,
+  ]);
+
+  const templatePhotoActions = [];
+  if (source.photos.length > 0 && keptPhotos.length < source.photos.length) {
+    templatePhotoActions.push(
+      el('button', {
+        type: 'button',
+        className: 'btn btn-secondary btn-xs',
+        text: `Restore all (${source.photos.length})`,
+        onClick: () => {
+          state.templateKeepPhotos = source.photos.map((p) => p.filename);
+          renderCreateView();
+        },
+      }),
+    );
+  }
+  if (keptPhotos.length > 0) {
+    templatePhotoActions.push(
+      el('button', {
+        type: 'button',
+        className: 'btn btn-ghost btn-xs',
+        text: 'Clear template photos',
+        onClick: () => {
+          state.templateKeepPhotos = [];
+          renderCreateView();
+        },
+      }),
+    );
+  }
+
+  const photosSection = el('div', { className: 'stack-sm' }, [
+    el('div', { className: 'row-between' }, [
+      el('strong', { style: 'font-size:14px', text: `Photos (${totalPhotoCount})` }),
+      templatePhotoActions.length > 0 ? el('div', { className: 'row', style: 'gap:6px' }, templatePhotoActions) : null,
+    ]),
+    keptPhotos.length > 0
+      ? el('span', {
+          className: 'muted',
+          style: 'font-size:12px',
+          text: `${keptPhotos.length} copied from template${state.templateNewFiles.length > 0 ? ` · ${state.templateNewFiles.length} new` : ''}. Remove any you want to replace.`,
+        })
+      : el('span', {
+          className: 'muted',
+          style: 'font-size:12px',
+          text:
+            state.templateNewFiles.length > 0
+              ? `Using ${state.templateNewFiles.length} new photo${state.templateNewFiles.length === 1 ? '' : 's'} (no template photos kept).`
+              : 'Keep at least one template photo or add new photos below.',
+        }),
+    keptPhotos.length > 0 ? keptGrid : null,
+    remainingPhotoSlots > 0 ? el('div', { className: 'photo-picker-grid' }, [takePhotosBtn, libraryPicker]) : null,
+    state.templateNewFiles.length > 0 ? newPhotosGrid : null,
+  ]);
+
+  // Sites checklist
+  const chosenList = allSites.filter((id) => selectedSites.has(id));
+  const checklist = renderSiteChecklist({
+    platforms: allSites,
+    selected: selectedSites,
+    onChange: () => renderCreateView(),
+    metaForPlatform: (id) => {
+      const spec = platformSpec(id);
+      return spec ? `Up to ${spec.maxPhotos} photos` : null;
+    },
+  });
+
+  // Draft fields
+  const titleCount = el('span', { text: `${formState.title.length}/80` });
+  const titleInput = el('textarea', {
+    className: 'title-textarea',
+    rows: 2,
+    maxlength: 80,
+    required: true,
+    onKeydown: (event) => {
+      if (event.key === 'Enter') event.preventDefault();
+    },
+    onInput: () => {
+      if (/[\r\n]/.test(titleInput.value)) {
+        const start = titleInput.selectionStart;
+        const next = titleInput.value.replace(/[\r\n]+/g, ' ');
+        const diff = titleInput.value.length - next.length;
+        titleInput.value = next;
+        if (typeof start === 'number') {
+          const pos = Math.max(0, start - diff);
+          titleInput.setSelectionRange(pos, pos);
+        }
+      }
+      formState.title = titleInput.value;
+      titleCount.textContent = `${titleInput.value.length}/80`;
+      autoResizeTitle();
+    },
+  });
+  titleInput.value = formState.title;
+  const autoResizeTitle = () => {
+    if (titleInput.scrollHeight === 0) return;
+    titleInput.style.height = 'auto';
+    titleInput.style.height = `${Math.max(44, titleInput.scrollHeight)}px`;
+  };
+  requestAnimationFrame(autoResizeTitle);
+
+  const priceInput = el('input', {
+    type: 'number',
+    step: '0.01',
+    min: '0.01',
+    inputmode: 'decimal',
+    value: formState.price,
+    required: true,
+    onInput: () => {
+      formState.price = priceInput.value;
+    },
+  });
+
+  const conditionSelect = el(
+    'select',
+    {
+      onChange: () => {
+        formState.condition = conditionSelect.value;
+      },
+    },
+    state.config.conditions.map((c) => el('option', { value: c, text: c, selected: c === formState.condition })),
+  );
+
+  const showQuantity = selectedSites.has('ebay');
+  const quantityInput = showQuantity
+    ? el('input', {
+        type: 'number',
+        min: '1',
+        max: '9999',
+        step: '1',
+        inputmode: 'numeric',
+        value: formState.quantity,
+        placeholder: '1',
+        onInput: () => {
+          formState.quantity = quantityInput.value;
+        },
+      })
+    : null;
+
+  const shippingSelect = el(
+    'select',
+    {
+      onChange: () => {
+        formState.shippingTier = shippingSelect.value;
+      },
+    },
+    state.config.shippingTiers.map((tier) =>
+      el('option', { value: tier, text: tier, selected: tier === formState.shippingTier }),
+    ),
+  );
+
+  const shippingInputs = renderShippingInputs({
+    weightLbs: formState.weightLbs,
+    weightOz: formState.weightOz,
+    dimL: formState.dimL,
+    dimW: formState.dimW,
+    dimH: formState.dimH,
+    onInput: (inputs, changedKey) => {
+      formState.weightLbs = inputs.weightLbs.value;
+      formState.weightOz = inputs.weightOz.value;
+      formState.dimL = inputs.dimL.value;
+      formState.dimW = inputs.dimW.value;
+      formState.dimH = inputs.dimH.value;
+      if (changedKey === 'weightLbs' || changedKey === 'weightOz') {
+        const tier = shippingTierForWeight(inputs.weightLbs.value, inputs.weightOz.value);
+        if (tier) {
+          shippingSelect.value = tier;
+          formState.shippingTier = tier;
+        }
+      }
+    },
+  });
+
+  const brandInput = el('input', {
+    type: 'text',
+    value: formState.brand,
+    placeholder: 'Optional',
+    onInput: () => {
+      formState.brand = brandInput.value;
+    },
+  });
+
+  const categoryInput = el('input', {
+    type: 'text',
+    value: formState.categoryHint,
+    required: true,
+    onInput: () => {
+      formState.categoryHint = categoryInput.value;
+    },
+  });
+
+  const descInput = el('textarea', {
+    placeholder: 'Optional (skipped when saving drafts)',
+    onInput: () => {
+      formState.description = descInput.value;
+    },
+  });
+  descInput.value = formState.description;
+
+  const sitePriceInputs = new Map();
+  const sitePriceGrid = el('div', { className: 'grid-2' });
+  const basePriceDisplay = Number(formState.price) > 0 ? formatPrice(Number(formState.price)) : 'base';
+  for (const platform of chosenList) {
+    const val = formState.platformPrices[platform] ?? '';
+    const input = el('input', {
+      type: 'number',
+      step: '0.01',
+      min: '0.01',
+      inputmode: 'decimal',
+      value: val,
+      placeholder: `Same (${basePriceDisplay})`,
+      onInput: () => {
+        formState.platformPrices[platform] = input.value;
+      },
+    });
+    sitePriceInputs.set(platform, input);
+    sitePriceGrid.append(
+      el('label', { className: 'field' }, [el('span', { text: `${platformName(platform)} price ($)` }), input]),
+    );
+  }
+
+  const submitLabel = () => {
+    if (totalPhotoCount === 0) return 'Keep or add at least one photo';
+    if (chosenList.length === 0) return 'Select at least one site';
+    const photosPart = `${totalPhotoCount} photo${totalPhotoCount === 1 ? '' : 's'}`;
+    const sitesPart = chosenList.length === 1 ? platformName(chosenList[0]) : `${chosenList.length} sites`;
+    return `Create Listing (${photosPart} · ${sitesPart})`;
+  };
+
+  const submitBtn = el('button', {
+    type: 'submit',
+    className: 'btn btn-primary btn-block',
+    text: submitLabel(),
+    disabled: totalPhotoCount === 0 || chosenList.length === 0,
+  });
+
+  return el(
+    'form',
+    {
+      className: 'card stack',
+      onSubmit: async (event) => {
+        event.preventDefault();
+        if (totalPhotoCount === 0) return showToast('Keep at least one template photo or add a new photo.', 'error');
+        const platformsToUse = allSites.filter((id) => selectedSites.has(id));
+        if (platformsToUse.length === 0) return showToast('Select at least one site to list on.', 'error');
+        const shipping = readShippingInputs(shippingInputs.inputs);
+        if (shipping.error) return showToast(shipping.error, 'error');
+        const quantityResult = quantityInput ? readQuantityInput(quantityInput) : { quantity: null };
+        if (quantityResult.error) return showToast(quantityResult.error, 'error');
+
+        const platformPrices = {};
+        for (const platform of allSites) {
+          const input = sitePriceInputs.get(platform);
+          const raw = input ? input.value.trim() : '';
+          platformPrices[platform] = raw === '' ? null : Number(raw);
+        }
+
+        const draftPayload = {
+          title: titleInput.value,
+          price: Number(priceInput.value),
+          platformPrices,
+          quantity: quantityInput ? (quantityResult.quantity ?? 1) : 1,
+          condition: conditionSelect.value,
+          shippingTier: shippingSelect.value,
+          weight: shipping.weight,
+          dimensions: shipping.dimensions,
+          brand: brandInput.value,
+          categoryHint: categoryInput.value,
+          flaws: '',
+          description: descInput.value,
+        };
+
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Creating…';
+        try {
+          const fd = new FormData();
+          fd.append('keepPhotos', JSON.stringify(state.templateKeepPhotos));
+          fd.append('platforms', platformsToUse.join(','));
+          fd.append('draft', JSON.stringify(draftPayload));
+          for (const item of state.templateNewFiles) fd.append('photos', item.file, item.file.name);
+          for (const item of state.templateNewVideos) fd.append('videos', item.file, item.file.name);
+          const res = await api(`/api/listings/${encodeURIComponent(source.id)}/template`, {
+            method: 'POST',
+            body: fd,
+          });
+          clearTemplateState();
+          showToast('Listing created from template! Ready to publish.', 'ok');
+          navigate(`#/listing/${encodeURIComponent(res.listing.id)}`);
+        } catch (error) {
+          showToast(error.message, 'error');
+          submitBtn.disabled = false;
+          submitBtn.textContent = submitLabel();
+        }
+      },
+    },
+    [
+      sourceBanner,
+      photosSection,
+      videoBlock,
+      el('div', { className: 'stack-sm' }, [
+        el('span', { className: 'muted', text: 'Sites to list on' }),
+        checklist,
+      ]),
+      el('label', { className: 'field' }, [el('span', {}, ['Title', titleCount]), titleInput]),
+      el('div', { className: 'grid-2' }, [
+        el('label', { className: 'field' }, [el('span', { text: 'Base price ($)' }), priceInput]),
+        el('label', { className: 'field' }, [el('span', { text: 'Condition' }), conditionSelect]),
+      ]),
+      quantityInput
+        ? el('label', { className: 'field' }, [el('span', { text: 'Quantity (eBay only)' }), quantityInput])
+        : null,
+      chosenList.length > 0 ? sitePriceGrid : null,
+      el('div', { className: 'grid-2' }, [
+        el('label', { className: 'field' }, [el('span', { text: 'Brand' }), brandInput]),
+        el('label', { className: 'field' }, [el('span', { text: 'Shipping tier' }), shippingSelect]),
+      ]),
+      shippingInputs.node,
+      el('label', { className: 'field' }, [el('span', { text: 'Category' }), categoryInput]),
+      el('label', { className: 'field' }, [el('span', { text: 'Description' }), descInput]),
+      submitBtn,
+    ],
+  );
+}
+
 // ---- Listing Detail View ------------------------------------------------------------------------
 
 function renderCopyIdButton(id) {
@@ -5252,6 +6105,21 @@ function renderDetailView(listingId) {
       )
     : null;
 
+  const templateSource = listing.templateFrom
+    ? state.listings.find((l) => l.id === listing.templateFrom)
+    : null;
+  const headerTemplateChip = listing.templateFrom
+    ? templateSource
+      ? el('button', {
+          type: 'button',
+          className: 'pill pill-muted template-origin-btn',
+          title: `Created from template: ${templateSource.draft?.title || templateSource.id}`,
+          text: 'From template ↗',
+          onClick: () => navigate(`#/listing/${encodeURIComponent(templateSource.id)}`),
+        })
+      : el('span', { className: 'pill pill-muted', text: 'From template' })
+    : null;
+
   const header = el('div', { className: 'card stack-sm' }, [
     el('div', { className: 'row-between' }, [
       el('button', { type: 'button', className: 'btn btn-secondary btn-sm', text: '← Back', onClick: () => navigate('#/') }),
@@ -5262,6 +6130,7 @@ function renderDetailView(listingId) {
       priceSummary ? el('span', { className: 'price-text', text: priceSummary }) : null,
       quantitySummary ? el('span', { className: 'pill pill-muted', text: quantitySummary }) : null,
       packageSummary ? el('span', { className: 'pill pill-muted', text: packageSummary }) : null,
+      headerTemplateChip,
       renderCopyIdButton(listing.id),
     ]),
     headerStorageChip,
@@ -5732,6 +6601,20 @@ function renderActionsCard(listing) {
   }
   if (manageButtons.length > 0) {
     groups.push({ label: 'Update & Refresh', buttons: manageButtons });
+  }
+
+  // 2b. Reuse / Template (available on any open or sold/closed listing that has a draft)
+  if (listing.draft) {
+    groups.push({
+      label: 'Reuse',
+      buttons: [
+        makeActionButton({
+          title: 'Use as Template',
+          description: 'Create a new listing pre-filled with this item’s details and photos',
+          onClick: () => startFromTemplate(listing),
+        }),
+      ],
+    });
   }
 
   // 3. Close / Take Down actions
