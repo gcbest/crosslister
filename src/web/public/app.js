@@ -81,6 +81,7 @@ const state = {
   eventSource: null,
   networkUnreachable: false,
   bootFailed: false,
+  hasRendered: false,
   busy: false,
   photoDragging: false,
   photoReorderEnabled: false,
@@ -1103,9 +1104,10 @@ function applyListings(nextListings) {
   }
 
   const r = route();
-  const prev = r.name === 'detail' ? state.listings.find((l) => l.id === r.id) : null;
+  const prevListings = state.listings;
+  const prev = r.name === 'detail' ? prevListings.find((l) => l.id === r.id) : null;
   state.listings = nextListings;
-  const next = r.name === 'detail' ? state.listings.find((l) => l.id === r.id) : null;
+  const next = r.name === 'detail' ? nextListings.find((l) => l.id === r.id) : null;
 
   if (r.name === 'detail' && !next) {
     state.draftDirty = false;
@@ -1140,6 +1142,19 @@ function applyListings(nextListings) {
       }
     }
     return;
+  }
+
+  // Avoid tearing down the DOM & re-decoding photos/videos on no-op SSE reconnects
+  if (state.hasRendered) {
+    if (r.name === 'detail' && prev && next && JSON.stringify(prev) === JSON.stringify(next)) {
+      return;
+    }
+    if (r.name === 'home' && JSON.stringify(prevListings) === JSON.stringify(nextListings)) {
+      return;
+    }
+    if (r.name === 'new' && JSON.stringify(prevListings) === JSON.stringify(nextListings)) {
+      return;
+    }
   }
 
   const activeHandle = document.activeElement?.classList?.contains('photo-drag-handle')
@@ -3471,6 +3486,7 @@ function render() {
     state.draftListingId = null;
     renderHomeView();
   }
+  state.hasRendered = true;
 }
 
 function getHomeListingGroups() {
@@ -8169,6 +8185,8 @@ loginForm.addEventListener('submit', async (event) => {
 
 window.addEventListener('hashchange', () => {
   if (activeCameraClose) activeCameraClose(false, true);
+  if (activeCropClose) activeCropClose();
+  if (lightbox && !lightbox.classList.contains('hidden')) closeLightbox();
   state.photoReorderEnabled = false;
   render();
 });
@@ -8248,6 +8266,13 @@ async function boot() {
   } catch (error) {
     if (isNetworkError(error)) {
       showOfflineView();
+      return;
+    }
+    if (appView.classList.contains('hidden') && loginView.classList.contains('hidden')) {
+      showOfflineView();
+      if (offlineMessage && error?.message) {
+        offlineMessage.textContent = error.message;
+      }
       return;
     }
     showToast(error.message || 'Could not reach server.', 'error', 6000);
