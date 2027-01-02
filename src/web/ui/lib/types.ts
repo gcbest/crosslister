@@ -42,6 +42,7 @@ export interface LocalMediaFile {
   previewUrl: string;
 }
 
+export type AppScreen = 'booting' | 'offline' | 'login' | 'app';
 export type SseState = 'connecting' | 'connected' | 'offline';
 export type CameraAspect = 'portrait' | 'square';
 export type CameraMode = 'photo' | 'video';

@@ -3,6 +3,7 @@ import type { NetworkTaggedError } from '../lib/api.ts';
 import { formatSiteList, isCroppablePhotoName, isVideoFile } from '../lib/format.ts';
 import type {
   ActivityEntry,
+  AppScreen,
   CameraAspect,
   HomeTab,
   LocalMediaFile,
@@ -215,10 +216,7 @@ function reconcileListingFields(target: WebListing, next: WebListing): void {
 class AppState {
   clientUiVersion = $state<string | null>(loadClientUiVersion());
   updateAvailable = $state(false);
-  authenticated = $state(false);
-  authRequired = $state(false);
-  loginRequired = $state(false);
-  bootFailed = $state(false);
+  screen = $state<AppScreen>('booting');
   offlineMessage = $state(networkHelpMessage());
   networkUnreachable = $state(false);
   networkBannerText = $state(networkHelpMessage({ short: true }));
@@ -458,24 +456,15 @@ class AppState {
   }
 
   showOfflineView(customMessage?: string): void {
-    this.bootFailed = true;
+    this.screen = 'offline';
     this.offlineMessage = customMessage || networkHelpMessage();
-    this.authenticated = false;
-    this.loginRequired = false;
-  }
-
-  hideOfflineView(): void {
-    this.bootFailed = false;
   }
 
   handleUnauthorized(): void {
     overlays.closeAllOverlays();
     this.closeSse();
-    this.hideOfflineView();
     this.setNetworkBanner(false);
-    this.authenticated = false;
-    this.authRequired = true;
-    this.loginRequired = true;
+    this.screen = 'login';
   }
 
   async api<T = Record<string, unknown>>(path: string, options: RequestInit = {}): Promise<T> {
@@ -486,7 +475,7 @@ class AppState {
         ...options,
       });
     } catch (cause) {
-      if (this.authenticated) this.setNetworkBanner(true);
+      if (this.screen === 'app') this.setNetworkBanner(true);
       const err: NetworkTaggedError = new Error(networkHelpMessage());
       err.isNetworkError = true;
       err.cause = cause;
@@ -575,7 +564,7 @@ class AppState {
           if (status.authRequired && !status.authenticated) this.handleUnauthorized();
         })
         .catch(() => {
-          if (this.authenticated) this.setNetworkBanner(true);
+          if (this.screen === 'app') this.setNetworkBanner(true);
         });
     });
   }
@@ -588,20 +577,18 @@ class AppState {
   }
 
   ensureSseConnectedIfVisible(): void {
-    if (this.bootFailed) {
+    if (this.screen === 'offline') {
       void this.boot();
-    } else if (this.authenticated && (!this.#eventSource || this.#eventSource.readyState === EventSource.CLOSED)) {
+    } else if (this.screen === 'app' && (!this.#eventSource || this.#eventSource.readyState === EventSource.CLOSED)) {
       this.connectSse();
     }
   }
 
   async startAuthenticatedSession(): Promise<void> {
     const snapshot = await this.api<WebStateSnapshot>('/api/state');
-    this.hideOfflineView();
     this.setNetworkBanner(false);
-    this.authenticated = true;
-    this.loginRequired = false;
     this.applySnapshot(snapshot);
+    this.screen = 'app';
     this.connectSse({ afterRev: snapshot.stateRev });
   }
 
@@ -610,7 +597,6 @@ class AppState {
     try {
       const auth = await this.api<{ authRequired: boolean; authenticated: boolean }>('/api/auth/status');
       this.setNetworkBanner(false);
-      this.authRequired = auth.authRequired;
       if (auth.authRequired && !auth.authenticated) {
         this.handleUnauthorized();
         return;
@@ -621,7 +607,7 @@ class AppState {
         this.showOfflineView();
         return;
       }
-      if (!this.authenticated && !this.loginRequired) {
+      if (this.screen === 'booting' || this.screen === 'offline') {
         this.showOfflineView(error instanceof Error ? error.message : undefined);
         return;
       }
@@ -634,13 +620,12 @@ class AppState {
     this.retryingConnection = true;
     try {
       const auth = await this.api<{ authRequired: boolean; authenticated: boolean }>('/api/auth/status');
-      this.authRequired = auth.authRequired;
       if (auth.authRequired && !auth.authenticated) {
         this.handleUnauthorized();
         return;
       }
       this.setNetworkBanner(false);
-      if (!this.authenticated) {
+      if (this.screen !== 'app') {
         await this.startAuthenticatedSession();
       } else {
         const snapshot = await this.api<WebStateSnapshot>('/api/state');
@@ -649,7 +634,7 @@ class AppState {
       }
     } catch (error) {
       if (isNetworkError(error)) {
-        if (this.authenticated) this.setNetworkBanner(true);
+        if (this.screen === 'app') this.setNetworkBanner(true);
         else this.showOfflineView();
       } else {
         overlays.showToast(error instanceof Error ? error.message : 'Could not reach server.', 'error', 5000);

@@ -14,9 +14,9 @@
   import { appState } from './state/app.svelte.ts';
   import { overlays } from './state/overlays.svelte.ts';
 
-  const showOffline = $derived(appState.bootFailed);
-  const showLogin = $derived(!appState.bootFailed && appState.loginRequired);
-  const showApp = $derived(!appState.bootFailed && appState.authenticated);
+  const showOffline = $derived(appState.screen === 'offline');
+  const showLogin = $derived(appState.screen === 'login');
+  const showApp = $derived(appState.screen === 'app');
 
   function onHashChange() {
     overlays.closeAllOverlays();
@@ -24,18 +24,18 @@
   }
 
   function onOffline() {
-    if (appState.bootFailed) {
+    if (appState.screen === 'offline') {
       appState.showOfflineView();
-    } else if (appState.authenticated) {
+    } else if (appState.screen === 'app') {
       appState.sseState = 'offline';
       appState.setNetworkBanner(true);
     }
   }
 
   function onOnline() {
-    if (appState.bootFailed) {
+    if (appState.screen === 'offline') {
       void appState.boot();
-    } else if (appState.authenticated) {
+    } else if (appState.screen === 'app') {
       void appState.retryConnection();
     }
   }

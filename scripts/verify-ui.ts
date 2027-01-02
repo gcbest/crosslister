@@ -350,6 +350,7 @@ async function main(): Promise<void> {
     heartbeatMs: 0,
   });
 
+  let authServer: WebServer | null = null;
   let chromeProc: ReturnType<typeof spawn> | null = null;
   let cdp: CdpClient | null = null;
   const consoleErrors: string[] = [];
@@ -521,6 +522,145 @@ async function main(): Promise<void> {
     await snap('05-desktop-detail-photos.png');
     results.push(...(await checkLayout(cdp, 'desktop-detail-photos')));
 
+    // --- Password-protected login & delayed authenticated reload regression check ---
+    authServer = new WebServer({
+      host: '127.0.0.1',
+      port: 0,
+      password: 'verify-test-password',
+      dataDir: workDir,
+      gmailEnabled: false,
+      app,
+      store,
+      queue,
+      activity,
+      heartbeatMs: 0,
+    });
+    await authServer.start();
+    const authBaseUrl = `http://127.0.0.1:${authServer.port}`;
+
+    await cdp.send('Page.navigate', { url: authBaseUrl });
+    await waitFor(
+      () =>
+        cdp!.eval<boolean>(
+          `(() => { const el = document.getElementById('login-view'); return Boolean(el && !el.classList.contains('hidden')); })()`,
+        ),
+      'auth login view',
+    );
+    const loginViewState = await cdp.eval<{ loginVisible: boolean; appHidden: boolean; offlineHidden: boolean }>(`(() => {
+      const loginEl = document.getElementById('login-view');
+      const appEl = document.getElementById('app-view');
+      const offlineEl = document.getElementById('offline-view');
+      return {
+        loginVisible: Boolean(loginEl && !loginEl.classList.contains('hidden')),
+        appHidden: Boolean(appEl && appEl.classList.contains('hidden')),
+        offlineHidden: Boolean(offlineEl && offlineEl.classList.contains('hidden')),
+      };
+    })()`);
+    results.push({
+      name: 'auth-unauthenticated-login',
+      ok: loginViewState.loginVisible && loginViewState.appHidden && loginViewState.offlineHidden,
+      detail: `login=${loginViewState.loginVisible}, appHidden=${loginViewState.appHidden}, offlineHidden=${loginViewState.offlineHidden}`,
+    });
+
+    await cdp.eval(`(() => {
+      const input = document.getElementById('login-password');
+      input.value = 'verify-test-password';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('login-submit').click();
+    })()`);
+    await waitFor(
+      () =>
+        cdp!.eval<boolean>(
+          `(() => {
+            const appEl = document.getElementById('app-view');
+            const loginEl = document.getElementById('login-view');
+            return Boolean(appEl && !appEl.classList.contains('hidden') && loginEl && loginEl.classList.contains('hidden') && document.body.innerText.includes('Patagonia'));
+          })()`,
+        ),
+      'auth login submit',
+    );
+    results.push({
+      name: 'auth-login-submit',
+      ok: true,
+      detail: 'authenticated into app view with login hidden',
+    });
+
+    const probe = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => {
+        const state = {
+          stateFetchDelayed: false,
+          observerSamples: 0,
+          loginEverVisible: false,
+          offlineEverVisible: false,
+          multiScreenOverlap: false,
+        };
+        window.__bootFlashCheck = state;
+        const origFetch = window.fetch.bind(window);
+        window.fetch = async (...args) => {
+          const rawUrl = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
+          if (rawUrl.includes('/api/state')) {
+            state.stateFetchDelayed = true;
+            await new Promise((resolve) => setTimeout(resolve, 150));
+          }
+          return origFetch(...args);
+        };
+        const sample = () => {
+          const loginEl = document.getElementById('login-view');
+          const offlineEl = document.getElementById('offline-view');
+          const appEl = document.getElementById('app-view');
+          if (loginEl || appEl) state.observerSamples += 1;
+          const loginVisible = Boolean(loginEl && loginEl.classList.contains('login-view') && !loginEl.classList.contains('hidden'));
+          const offlineVisible = Boolean(offlineEl && offlineEl.classList.contains('login-view') && !offlineEl.classList.contains('hidden'));
+          const appVisible = Boolean(appEl && appEl.classList.contains('app-shell') && !appEl.classList.contains('hidden'));
+          if (loginVisible) state.loginEverVisible = true;
+          if (offlineVisible) state.offlineEverVisible = true;
+          if (Number(loginVisible) + Number(offlineVisible) + Number(appVisible) > 1) {
+            state.multiScreenOverlap = true;
+          }
+        };
+        const observer = new MutationObserver(sample);
+        observer.observe(document, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['class'],
+        });
+        sample();
+      })()`,
+    });
+    const probeId = typeof probe['identifier'] === 'string' ? probe['identifier'] : null;
+    try {
+      await cdp.send('Page.reload');
+      await waitFor(
+        () =>
+          cdp!.eval<boolean>(
+            `Boolean(window.__bootFlashCheck?.stateFetchDelayed) && !document.getElementById('app-view')?.classList.contains('hidden') && document.body.innerText.includes('Patagonia')`,
+          ),
+        'authenticated reload with delayed /api/state',
+      );
+      const flashReport = await cdp.eval<{
+        stateFetchDelayed: boolean;
+        observerSamples: number;
+        loginEverVisible: boolean;
+        offlineEverVisible: boolean;
+        multiScreenOverlap: boolean;
+      }>(`window.__bootFlashCheck`);
+      results.push({
+        name: 'auth-reload no login flash',
+        ok:
+          flashReport.stateFetchDelayed &&
+          flashReport.observerSamples > 0 &&
+          !flashReport.loginEverVisible &&
+          !flashReport.offlineEverVisible &&
+          !flashReport.multiScreenOverlap,
+        detail: `delayed=${flashReport.stateFetchDelayed}, samples=${flashReport.observerSamples}, loginFlash=${flashReport.loginEverVisible}, offlineFlash=${flashReport.offlineEverVisible}, overlap=${flashReport.multiScreenOverlap}`,
+      });
+    } finally {
+      if (probeId) {
+        await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: probeId }).catch(() => {});
+      }
+    }
+
     results.push({
       name: 'console/page errors',
       ok: consoleErrors.length === 0,
@@ -537,6 +677,7 @@ async function main(): Promise<void> {
       await exited;
     }
     app.stop();
+    await authServer?.stop().catch(() => {});
     await server.stop().catch(() => {});
     try {
       rmSync(workDir, { recursive: true, force: true });
