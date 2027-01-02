@@ -217,6 +217,7 @@ class AppState {
   updateAvailable = $state(false);
   authenticated = $state(false);
   authRequired = $state(false);
+  loginRequired = $state(false);
   bootFailed = $state(false);
   offlineMessage = $state(networkHelpMessage());
   networkUnreachable = $state(false);
@@ -460,6 +461,7 @@ class AppState {
     this.bootFailed = true;
     this.offlineMessage = customMessage || networkHelpMessage();
     this.authenticated = false;
+    this.loginRequired = false;
   }
 
   hideOfflineView(): void {
@@ -473,6 +475,7 @@ class AppState {
     this.setNetworkBanner(false);
     this.authenticated = false;
     this.authRequired = true;
+    this.loginRequired = true;
   }
 
   async api<T = Record<string, unknown>>(path: string, options: RequestInit = {}): Promise<T> {
@@ -597,6 +600,7 @@ class AppState {
     this.hideOfflineView();
     this.setNetworkBanner(false);
     this.authenticated = true;
+    this.loginRequired = false;
     this.applySnapshot(snapshot);
     this.connectSse({ afterRev: snapshot.stateRev });
   }
@@ -605,7 +609,6 @@ class AppState {
     registerServiceWorker();
     try {
       const auth = await this.api<{ authRequired: boolean; authenticated: boolean }>('/api/auth/status');
-      this.hideOfflineView();
       this.setNetworkBanner(false);
       this.authRequired = auth.authRequired;
       if (auth.authRequired && !auth.authenticated) {
@@ -618,7 +621,7 @@ class AppState {
         this.showOfflineView();
         return;
       }
-      if (!this.authenticated && !this.authRequired) {
+      if (!this.authenticated && !this.loginRequired) {
         this.showOfflineView(error instanceof Error ? error.message : undefined);
         return;
       }

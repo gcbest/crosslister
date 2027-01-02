@@ -15,7 +15,7 @@
   import { overlays } from './state/overlays.svelte.ts';
 
   const showOffline = $derived(appState.bootFailed);
-  const showLogin = $derived(!appState.bootFailed && !appState.authenticated && appState.authRequired);
+  const showLogin = $derived(!appState.bootFailed && appState.loginRequired);
   const showApp = $derived(!appState.bootFailed && appState.authenticated);
 
   function onHashChange() {
