@@ -6,7 +6,6 @@ import { request as httpsRequest } from 'node:https';
 import path from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { runInNewContext } from 'node:vm';
 import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 import { App } from '../src/app.ts';
 import type { AppOptions } from '../src/app.ts';
@@ -18,6 +17,14 @@ import { AuthManager } from '../src/web/auth.ts';
 import { filterListingsByQuery, matchesListingSearch, tokenizeSearchQuery } from '../src/web/search.ts';
 import { discoverUrls, WebServer } from '../src/web/server.ts';
 import type { WebListing } from '../src/web/server.ts';
+import { computeCameraCrop } from '../src/web/ui/lib/camera.ts';
+import {
+  clampLightboxZoomPan,
+  resolveLightboxSwipe,
+  shouldLoadLightboxSlide,
+} from '../src/web/ui/lib/lightbox.ts';
+import { androidIntentUrl, detectDraftLinkInText } from '../src/web/ui/lib/links.ts';
+import { matchesListingSearch as matchesUiListingSearch } from '../src/web/ui/lib/search.ts';
 import { detectImageType } from '../src/web/uploads.ts';
 import type { MultipartLimits } from '../src/web/uploads.ts';
 import {
@@ -570,8 +577,8 @@ test('multi-site selection works for photo upload, link import, and publishing t
   assert.equal(afterLive.stage, 'listed');
 
   const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
-  assert.match(js, /'draft completed': 'Draft Completed'/);
-  assert.match(js, /'drafts completed': 'Drafts Completed'/);
+  assert.match(js, /["'`]draft completed["'`]\s*:\s*["'`]Draft Completed["'`]/);
+  assert.match(js, /["'`]drafts completed["'`]\s*:\s*["'`]Drafts Completed["'`]/);
 
   // 4. Structured link import targets + mode + review work alongside inline edits
   h.browser.calls = [];
@@ -666,53 +673,39 @@ test('Web API exposes the eBay sold comp link on listings and preserves it acros
 test('Web UI ships a swipeable full-size photo lightbox gallery', async (t) => {
   const h = await webHarness(t);
 
-  const html = await (await fetch(`${h.baseUrl}/`)).text();
-  assert.match(html, /id="lightbox"/);
-  assert.match(html, /id="lightbox-stage"/);
-  assert.match(html, /id="lightbox-track"/);
-  assert.match(html, /id="lightbox-prev"/);
-  assert.match(html, /id="lightbox-next"/);
-  assert.match(html, /id="lightbox-counter"/);
-  assert.match(html, /id="lightbox-close"/);
-  assert.match(html, /id="lightbox-caption"/);
-  assert.doesNotMatch(html, /id="lightbox-img"/);
+  const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
+  assert.match(js, /id=["']lightbox["']|id:\s*["']lightbox["']/);
+  assert.match(js, /id=["']lightbox-stage["']|id:\s*["']lightbox-stage["']/);
+  assert.match(js, /id=["']lightbox-track["']|id:\s*["']lightbox-track["']/);
+  assert.match(js, /id=["']lightbox-prev["']|id:\s*["']lightbox-prev["']/);
+  assert.match(js, /id=["']lightbox-next["']|id:\s*["']lightbox-next["']/);
+  assert.match(js, /id=["']lightbox-counter["']|id:\s*["']lightbox-counter["']/);
+  assert.match(js, /id=["']lightbox-close["']|id:\s*["']lightbox-close["']/);
+  assert.match(js, /id=["']lightbox-caption["']|id:\s*["']lightbox-caption["']/);
+  assert.match(js, /id=["']lightbox-zoom-out["']|id:\s*["']lightbox-zoom-out["']/);
+  assert.match(js, /id=["']lightbox-zoom-reset["']|id:\s*["']lightbox-zoom-reset["']/);
+  assert.match(js, /id=["']lightbox-zoom-in["']|id:\s*["']lightbox-zoom-in["']/);
+  assert.doesNotMatch(js, /id=["']lightbox-img["']/);
 
   const css = await (await fetch(`${h.baseUrl}/styles.css`)).text();
-  assert.match(css, /\.lightbox-stage\s*\{[^}]*touch-action:\s*pan-y/);
-  assert.match(css, /\.lightbox-track\s*\{/);
-  assert.match(css, /\.lightbox-track\.is-dragging\s*\{[^}]*transition:\s*none/);
-  assert.match(css, /\.lightbox-slide\s*\{/);
-  assert.match(css, /\.lightbox-nav\s*\{/);
+  assert.match(css, /\.lightbox-stage(?:\.svelte-[a-z0-9]+)?\{[^}]*touch-action:\s*pan-y/);
+  assert.match(css, /\.lightbox-track(?:\.svelte-[a-z0-9]+)?\{/);
+  assert.match(css, /\.lightbox-track\.is-dragging(?:\.svelte-[a-z0-9]+)?\{[^}]*transition:\s*none/);
+  assert.match(css, /\.lightbox-slide(?:\.svelte-[a-z0-9]+)?\{/);
+  assert.match(css, /\.lightbox-nav(?:\.svelte-[a-z0-9]+)?\{/);
   assert.match(css, /body\.lightbox-open\s*\{[^}]*overflow:\s*hidden/);
   assert.match(css, /prefers-reduced-motion/);
+  assert.match(css, /\.lightbox-stage\.is-zoomed(?:\.svelte-[a-z0-9]+)?\{[^}]*touch-action:\s*none/);
 
-  const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
-  assert.match(js, /function resolveLightboxSwipe/);
   assert.match(js, /ArrowLeft/);
   assert.match(js, /ArrowRight/);
-  for (const eventName of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) {
-    assert.match(js, new RegExp(`lightboxStage\\.addEventListener\\(\\s*'${eventName}'`));
+  for (const eventName of ['touchstart', 'touchmove', 'touchend', 'touchcancel', 'wheel', 'dblclick']) {
+    assert.match(js, new RegExp(`addEventListener\\(\\s*["'\`]${eventName}["'\`]`));
   }
-  assert.match(js, /lightboxStage\.addEventListener\('pointerdown'/);
   for (const eventName of ['pointermove', 'pointerup', 'pointercancel']) {
-    assert.match(js, new RegExp(`window\\.addEventListener\\('${eventName}'`));
-    assert.match(js, new RegExp(`window\\.removeEventListener\\('${eventName}'`));
+    assert.match(js, new RegExp(`window\\.addEventListener\\(["'\`]${eventName}["'\`]`));
+    assert.match(js, new RegExp(`window\\.removeEventListener\\(["'\`]${eventName}["'\`]`));
   }
-  // All three gallery call sites pass the whole photo list plus a start index.
-  assert.match(js, /openLightbox\(\s*state\.createFiles\.map\(/);
-  assert.match(js, /openLightbox\(\s*state\.createLinkFiles\.map\(/);
-  assert.match(js, /openLightbox\(\s*listing\.photos\.map\(/);
-  assert.doesNotMatch(js, /openLightbox\(\s*(?:item\.previewUrl|photo\.url)/);
-
-  const swipeFnMatch = /function resolveLightboxSwipe\([^)]*\)\s*\{[\s\S]*?\n\}/.exec(js);
-  assert.ok(swipeFnMatch, 'resolveLightboxSwipe should be defined in app.js');
-  const resolveLightboxSwipe = runInNewContext(`(${swipeFnMatch[0]})`) as (
-    dx: number,
-    elapsedMs: number,
-    stageWidth: number,
-    currentIndex: number,
-    total: number,
-  ) => number;
 
   // Past the distance threshold: left advances, right retreats.
   assert.equal(resolveLightboxSwipe(-80, 400, 375, 2, 5), 3);
@@ -740,31 +733,6 @@ test('Web UI ships a swipeable full-size photo lightbox gallery', async (t) => {
   assert.equal(resolveLightboxSwipe(-36, 1000, 100, 1, 3), 2);
   assert.equal(resolveLightboxSwipe(-35, 1000, 100, 1, 3), 1);
 
-  // Zoom controls, gestures, and pan clamping.
-  assert.match(html, /id="lightbox-zoom-out"/);
-  assert.match(html, /id="lightbox-zoom-reset"/);
-  assert.match(html, /id="lightbox-zoom-in"/);
-  assert.match(css, /\.lightbox-stage\.is-zoomed\s*\{[^}]*touch-action:\s*none/);
-  assert.match(js, /lightboxStage\.addEventListener\(\s*'wheel'/);
-  assert.match(js, /lightboxStage\.addEventListener\('dblclick'/);
-
-  const zoomFnMatch = /function clampLightboxZoomPan\([^)]*\)\s*\{[\s\S]*?\n\}/.exec(js);
-  assert.ok(zoomFnMatch, 'clampLightboxZoomPan should be defined in app.js');
-  const rawClampLightboxZoomPan = runInNewContext(
-    `const LIGHTBOX_ZOOM_MIN = 1; const LIGHTBOX_ZOOM_MAX = 4; (${zoomFnMatch[0]})`,
-  ) as (
-    scale: number,
-    tx: number,
-    ty: number,
-    imgWidth: number,
-    imgHeight: number,
-    stageWidth: number,
-    stageHeight: number,
-  ) => { scale: number; x: number; y: number };
-  const clampLightboxZoomPan = (...args: Parameters<typeof rawClampLightboxZoomPan>) => ({
-    ...rawClampLightboxZoomPan(...args),
-  });
-
   assert.deepEqual(clampLightboxZoomPan(1, 50, -40, 400, 300, 400, 600), { scale: 1, x: 0, y: 0 });
   assert.deepEqual(clampLightboxZoomPan(0.5, 10, 10, 400, 300, 400, 600), { scale: 1, x: 0, y: 0 });
   assert.deepEqual(clampLightboxZoomPan(10, 0, 0, 400, 300, 400, 600), { scale: 4, x: 0, y: 0 });
@@ -776,40 +744,24 @@ test('Web UI ships a swipeable full-size photo lightbox gallery', async (t) => {
 test('Web UI ships multi-shot camera overlay and accepts multi-photo camera uploads', async (t) => {
   const h = await webHarness(t);
 
-  const html = await (await fetch(`${h.baseUrl}/`)).text();
-  assert.match(html, /id="camera-overlay"/);
-
   const css = await (await fetch(`${h.baseUrl}/styles.css`)).text();
   assert.match(css, /\.camera-overlay/);
   assert.match(css, /\.camera-frame/);
-  assert.match(css, /\.camera-stage\.square \.camera-frame/);
+  assert.match(css, /\.camera-stage\.square(?:\.svelte-[a-z0-9]+)? \.camera-frame/);
   assert.match(css, /\.camera-aspect-toggle/);
   assert.match(css, /\.camera-aspect-btn\.active/);
   assert.match(css, /\.camera-shutter/);
   assert.match(css, /\.camera-tray/);
 
   const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
-  assert.match(js, /function openMultiShotCamera/);
-  assert.match(js, /function computeCameraCrop/);
+  assert.match(js, /id=["']camera-overlay["']|id:\s*["']camera-overlay["']/);
   assert.match(js, /camera-aspect-toggle/);
   assert.match(js, /aspect-portrait/);
   assert.match(js, /aspect-square/);
   assert.match(js, /crosslister\.cameraAspect/);
-  assert.match(js, /ctx\.drawImage\(video, crop\.sx, crop\.sy, crop\.sw, crop\.sh, 0, 0, crop\.width, crop\.height\)/);
-  assert.match(js, /navigator\.mediaDevices\.getUserMedia/);
+  assert.match(js, /getUserMedia/);
   assert.match(js, /Take Photos/);
   assert.match(js, /Snap multiple in a row/);
-
-  const cropFnMatch = /function computeCameraCrop\([^)]*\)\s*\{[\s\S]*?\n\}/.exec(js);
-  assert.ok(cropFnMatch, 'computeCameraCrop should be defined in app.js');
-  const rawComputeCameraCrop = runInNewContext(`(${cropFnMatch[0]})`) as (
-    videoWidth: number,
-    videoHeight: number,
-    aspect: string,
-  ) => { sx: number; sy: number; sw: number; sh: number; width: number; height: number };
-  const computeCameraCrop = (videoWidth: number, videoHeight: number, aspect: string) => ({
-    ...rawComputeCameraCrop(videoWidth, videoHeight, aspect),
-  });
 
   assert.deepEqual(computeCameraCrop(1080, 1920, 'portrait'), {
     sx: 0,
@@ -948,7 +900,7 @@ test('Web API supports adding photos while drafting and deleting listings from t
   const css = await (await fetch(`${h.baseUrl}/styles.css`)).text();
   assert.match(css, /\.listing-card-delete/);
   const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
-  assert.match(js, /function openDeleteListingModal/);
+  assert.match(js, /delete-listing/);
   assert.match(js, /Delete from List/);
   assert.match(js, /Drafting in progress — you can still add more photos now\./);
 });
@@ -1141,6 +1093,7 @@ test('keyword search filters listings via API and ships search UI in the Web bun
   // Direct helper parity check
   const allListings = ((await (await fetch(`${h.baseUrl}/api/listings`)).json()) as { listings: WebListing[] }).listings;
   assert.equal(matchesListingSearch(allListings[0]!, 'outerwear $48'), true);
+  assert.equal(matchesUiListingSearch(allListings[0]!, 'outerwear $48'), true);
   assert.deepEqual(
     filterListingsByQuery(allListings, 'heath kitchen').map((item) => item.id),
     ['item-mug'],
@@ -1153,9 +1106,8 @@ test('keyword search filters listings via API and ships search UI in the Web bun
   assert.match(css, /\.search-clear/);
 
   const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
-  assert.match(js, /id: 'listing-search-input'/);
-  assert.match(js, /function matchesListingSearch/);
-  assert.match(js, /function populateHomeListRegion/);
+  assert.match(js, /listing-search-input/);
+  assert.match(js, /home-list-region/);
   assert.match(js, /Clear search/);
 });
 
@@ -1167,10 +1119,8 @@ test('Web UI ships a copy-item-ID button with clipboard fallback', async (t) => 
   assert.match(css, /\.copy-id-btn\.copied/);
 
   const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
-  assert.match(js, /async function copyText/);
-  assert.match(js, /navigator\.clipboard\.writeText/);
-  assert.match(js, /function renderCopyIdButton/);
-  assert.match(js, /renderCopyIdButton\(listing\.id\)/);
+  assert.match(js, /clipboard\.writeText/);
+  assert.match(js, /copy-id-btn/);
   assert.match(js, /Copied ID:/);
 });
 
@@ -1234,10 +1184,26 @@ test('Web API exposes appUrl for draft listings without mutating stored URLs and
   assert.equal(liveDetail.platforms.ebay?.url, liveEbayUrl);
   assert.equal(liveDetail.platforms.ebay?.appUrl, undefined);
 
+  assert.equal(
+    androidIntentUrl('https://www.ebay.com/mys/drafts', 'com.ebay.mobile'),
+    'intent://www.ebay.com/mys/drafts#Intent;scheme=https;package=com.ebay.mobile;S.browser_fallback_url=https%3A%2F%2Fwww.ebay.com%2Fmys%2Fdrafts;end',
+  );
+  assert.equal(
+    detectDraftLinkInText('https://www.ebay.com/lstng?draftId=5303589219600&mode=AddItem')?.appUrl,
+    'https://www.ebay.com/mys/drafts',
+  );
+  assert.equal(
+    detectDraftLinkInText('https://www.mercari.com/sell/draft/abc123/')?.appUrl,
+    'https://www.mercari.com/mypage/listings/draft/',
+  );
+  assert.equal(
+    detectDraftLinkInText('https://www.etsy.com/your/shops/me/listing-editor/edit/4646413735')?.appUrl,
+    'https://www.etsy.com/your/shops/me/listing-editor/edit/4646413735',
+  );
+
   const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
-  assert.match(js, /function renderDraftAppLink/);
-  assert.match(js, /function androidIntentUrl/);
-  assert.match(js, /function detectDraftLinkInText/);
+  assert.match(js, /app-deep-link/);
+  assert.match(js, /intent:\/\//);
 
   const css = await (await fetch(`${h.baseUrl}/styles.css`)).text();
   assert.match(css, /\.app-deep-link/);
@@ -1418,10 +1384,8 @@ test('PUT /api/listings/:id/photos/order reorders photos, broadcasts SSE, enforc
 
   // Web UI assets include drag-and-drop reorder code, toggle control, and styles
   const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
-  assert.match(js, /function attachPhotoGridReorder/);
-  assert.match(js, /function renderPhotoReorderBar/);
-  assert.match(js, /photoReorderEnabled:\s*false/);
-  assert.match(js, /async function reorderListingPhotos/);
+  assert.match(js, /photo-reorder-bar/);
+  assert.match(js, /photo-drag-handle/);
   assert.match(js, /\/photos\/order/);
 
   const css = await (await fetch(`${h.baseUrl}/styles.css`)).text();
@@ -1526,14 +1490,11 @@ test('PUT /api/listings/:id/photos/:filename replaces a photo with a fresh filen
   assert.equal(csrfRes.status, 403);
 
   // Web UI assets include cropper overlay, handlers, and styles
-  const html = await (await fetch(`${h.baseUrl}/`)).text();
-  assert.match(html, /id="crop-overlay"/);
-  assert.match(html, /id="lightbox-crop"/);
-
   const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
-  assert.match(js, /function openPhotoCropper/);
-  assert.match(js, /function cropListingPhoto/);
-  assert.match(js, /function cropLocalPhoto/);
+  assert.match(js, /crop-overlay/);
+  assert.match(js, /lightbox-crop/);
+  assert.match(js, /Crop photo/);
+  assert.match(js, /Save Crop/);
 
   const css = await (await fetch(`${h.baseUrl}/styles.css`)).text();
   assert.match(css, /\.crop-overlay/);
@@ -1551,8 +1512,6 @@ test('WebServer exposes matching uiVersion in HTML, cache-busted asset URLs, /ap
 
   assert.match(html, new RegExp(`href="/styles\\.css\\?v=${htmlVersion}"`));
   assert.match(html, new RegExp(`src="/app\\.js\\?v=${htmlVersion}"`));
-  assert.match(html, /id="update-banner"/);
-  assert.match(html, /id="btn-refresh-app"/);
 
   const stateRes = await fetch(`${h.baseUrl}/api/state`);
   assert.equal(stateRes.status, 200);
@@ -1581,9 +1540,10 @@ test('WebServer exposes matching uiVersion in HTML, cache-busted asset URLs, /ap
   assert.equal(sseSnapshot.uiVersion, htmlVersion);
 
   const js = await (await fetch(`${h.baseUrl}/app.js?v=${htmlVersion}`)).text();
-  assert.match(js, /function checkUiVersion/);
-  assert.match(js, /addEventListener\('ui_version'/);
-  assert.match(js, /window\.location\.reload\(\)/);
+  assert.match(js, /update-banner/);
+  assert.match(js, /btn-refresh-app/);
+  assert.match(js, /addEventListener\(["'`]ui_version["'`]/);
+  assert.match(js, /location\.reload\(\)/);
 
   const css = await (await fetch(`${h.baseUrl}/styles.css?v=${htmlVersion}`)).text();
   assert.match(css, /\.update-banner/);
@@ -1715,13 +1675,13 @@ test('POST /api/sync promotes drafts, syncs prices, exposes statusSyncIntervalMi
         }
       : { status: 'ok', items: [] };
 
-  const html = await (await fetch(`${h.baseUrl}/`)).text();
-  assert.match(html, /id="btn-marketplace-checks"[^>]*>Checks ▾<\/button>/);
-  assert.doesNotMatch(html, /id="btn-sync-status"/);
-  assert.doesNotMatch(html, /id="btn-check-sales"/);
   const appJs = await (await fetch(`${h.baseUrl}/app.js`)).text();
+  assert.match(appJs, /btn-marketplace-checks/);
+  assert.match(appJs, /Checks ▾/);
+  assert.doesNotMatch(appJs, /btn-sync-status/);
+  assert.doesNotMatch(appJs, /btn-check-sales/);
   assert.match(appJs, /\/api\/sync/);
-  assert.match(appJs, /function openMarketplaceChecksModal/);
+  assert.match(appJs, /Marketplace Checks/);
   assert.match(appJs, /Refresh Status & Prices/);
   assert.match(appJs, /Check Sales/);
   assert.match(appJs, /Push Edits/);
@@ -1811,7 +1771,7 @@ test('Web API accepts weight and dimensions on photo upload, link import, and dr
 
   // Verify app.js syntax and shipping UI markers
   const appJs = await (await fetch(`${h.baseUrl}/app.js`)).text();
-  assert.match(appJs, /Package weight & dimensions \(optional\)/);
+  assert.match(appJs, /Package weight (?:&|&amp;) dimensions \(optional\)/);
   assert.match(appJs, /Auto-picks the cheapest shipping option on each site/);
   assert.match(appJs, /Weight \(lbs\)/);
   assert.match(appJs, /Length \(in\)/);
@@ -2029,7 +1989,7 @@ test('static assets and JSON responses negotiate br/gzip compression, cache vers
   assert.equal(jsBr.headers['vary'], 'Accept-Encoding');
   assert.ok(jsBr.headers['etag']);
   const decompressedBr = brotliDecompressSync(jsBr.body).toString('utf8');
-  assert.match(decompressedBr, /function connectSse/);
+  assert.match(decompressedBr, /\/api\/events/);
 
   // 304 on matching ETag
   const js304 = await rawHttpGet(h.server.port, `/app.js?v=${version}`, {
@@ -2122,23 +2082,14 @@ test('Web UI uses thumbnails, sync decoding for Safari reliability, afterRev SSE
   const css = await (await fetch(`${h.baseUrl}/styles.css`)).text();
 
   assert.match(js, /afterRev/);
-  assert.match(js, /addEventListener\('ready'/);
-  assert.match(js, /connectSse\(\{\s*afterRev:\s*snapshot\.stateRev\s*\}\)/);
-  assert.match(js, /cover\.thumbUrl \|\| cover\.url/);
-  assert.match(js, /photo\.thumbUrl \|\| photo\.url/);
-  assert.match(js, /decoding:\s*'sync'/);
-  assert.doesNotMatch(js, /decoding:\s*'async'/);
-  assert.match(js, /dataset:\s*\{\s*src:\s*item\.url\s*\}/);
-  assert.doesNotMatch(css, /\.lightbox-track\s*\{[^}]*will-change:\s*transform/);
-  assert.match(css, /\.lightbox-img\.is-loaded\s*\{[^}]*opacity:\s*1/);
-
-  const fnMatch = /function shouldLoadLightboxSlide\([^)]*\)\s*\{[\s\S]*?\n\}/.exec(js);
-  assert.ok(fnMatch, 'shouldLoadLightboxSlide should be defined in app.js');
-  const shouldLoadLightboxSlide = runInNewContext(`(${fnMatch[0]})`) as (
-    slideIndex: number,
-    currentIndex: number,
-    radius?: number,
-  ) => boolean;
+  assert.match(js, /addEventListener\(["'`]ready["'`]/);
+  assert.match(js, /connectSse\(\{\s*afterRev:\s*[a-zA-Z0-9_$]+\.stateRev\s*\}\)/);
+  assert.match(js, /\.thumbUrl\|\|[^,;]+\.url/);
+  assert.match(js, /decoding["']?\s*[:=]\s*["']sync["']|["']decoding["']\s*,\s*["']sync["']/);
+  assert.doesNotMatch(js, /decoding["']?\s*[:=]\s*["']async["']|["']decoding["']\s*,\s*["']async["']/);
+  assert.match(js, /data-src/);
+  assert.doesNotMatch(css, /\.lightbox-track(?:\.svelte-[a-z0-9]+)?\{[^}]*will-change:\s*transform/);
+  assert.match(css, /\.lightbox-img\.is-loaded(?:\.svelte-[a-z0-9]+)?\{[^}]*opacity:\s*1/);
 
   assert.equal(shouldLoadLightboxSlide(0, 0), true);
   assert.equal(shouldLoadLightboxSlide(1, 0), true);
@@ -2297,24 +2248,16 @@ test('serves offline fallback page, minimal service worker, and in-app network U
   assert.doesNotMatch(swJs, /cache\.add\([^)]*\/api\//);
   assert.doesNotMatch(swJs, /Wi-Fi|cellular/i);
 
-  const html = await (await fetch(`${h.baseUrl}/`)).text();
-  assert.match(html, /id="offline-view"/);
-  assert.match(html, /id="offline-retry"/);
-  assert.match(html, /id="network-banner"/);
-  assert.match(html, /id="btn-retry-connection"/);
-  assert.doesNotMatch(html, /Wi-Fi|cellular/i);
-
   const css = await (await fetch(`${h.baseUrl}/styles.css`)).text();
   assert.match(css, /\.network-banner/);
   assert.match(css, /\.offline-actions/);
 
   const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
-  assert.match(js, /function isNetworkError/);
-  assert.match(js, /function networkHelpMessage/);
-  assert.match(js, /function setNetworkBanner/);
-  assert.match(js, /function showOfflineView/);
-  assert.match(js, /function registerServiceWorker/);
-  assert.match(js, /navigator\.serviceWorker\.register\('\/sw\.js'/);
+  assert.match(js, /offline-view/);
+  assert.match(js, /offline-retry/);
+  assert.match(js, /network-banner/);
+  assert.match(js, /btn-retry-connection/);
+  assert.match(js, /serviceWorker\.register\(["'`]\/sw\.js["'`]/);
   assert.doesNotMatch(js, /home Wi-Fi|cellular/i);
 });
 
@@ -2372,13 +2315,11 @@ test('exposes consolidated active alerts in /api/state, SSE listings events, and
   assert.equal(gmailAlert.kind, 'gmail');
   assert.equal(gmailAlert.detail, 'Bad credentials');
 
-  const html = await (await fetch(`${h.baseUrl}/`)).text();
-  assert.match(html, /id="alert-banner"/);
   const css = await (await fetch(`${h.baseUrl}/styles.css`)).text();
   assert.match(css, /\.alert-banner/);
   const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
-  assert.match(js, /function applyAlerts/);
-  assert.match(js, /applyAlerts\(snapshot\.alerts/);
+  assert.match(js, /alert-banner/);
+  assert.match(js, /reconcileAlerts/);
   assert.match(js, /Refresh Status/);
 });
 
@@ -2489,5 +2430,5 @@ test('POST /api/listings/:id/template creates a new listing from an open or sold
   const js = await (await fetch(`${h.baseUrl}/app.js`)).text();
   assert.match(js, /From Template/);
   assert.match(js, /Use as Template/);
-  assert.match(js, /function renderCreateTemplateForm/);
+  assert.match(js, /Choose a Template Listing/);
 });

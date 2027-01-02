@@ -12,13 +12,20 @@
     "check": "node src/index.ts --check",
     "test": "node --test \"test/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
-    "reload-ui": "scripts/launchd.sh reload-ui",
+    "build:ui": "vite build",
+    "dev:ui": "vite build --watch",
+    "check:ui": "svelte-check --tsconfig ./tsconfig.ui.json",
+    "reload-ui": "npm run build:ui && scripts/launchd.sh reload-ui",
     "optimize-photos": "node scripts/optimize-photos.ts",
-    "verify-ui": "node scripts/verify-ui.ts"
+    "verify-ui": "npm run build:ui && node scripts/verify-ui.ts"
   },
-  "dependencies": {},
   "devDependencies": {
+    "@sveltejs/ts-content-mapper": "0.2.2",
+    "@sveltejs/vite-plugin-svelte": "7.4.0",
     "@types/node": "26.6.11",
-    "typescript": "7.0.2"
+    "svelte": "5.64.0",
+    "svelte-check": "4.8.2",
+    "typescript": "7.1.2",
+    "vite": "8.4.6"
   }
 }

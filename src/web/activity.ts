@@ -3,14 +3,9 @@ import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { JobQueue } from '../queue.ts';
 import type { Logger } from '../types.ts';
+import type { ActivityEntry } from './types.ts';
 
-export interface ActivityEntry {
-  id: string;
-  at: string;
-  role: 'user' | 'bot';
-  listingId?: string;
-  text: string;
-}
+export type { ActivityEntry } from './types.ts';
 
 const MAX_ACTIVITY_ENTRIES = 300;
 

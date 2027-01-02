@@ -341,7 +341,7 @@ test('Web API uploads, streams with HTTP Range, and deletes listing videos, and 
   const appJs = await (await fetch(`${baseUrl}/app.js`)).text();
   assert.match(appJs, /MediaRecorder/);
   assert.match(appJs, /Record Video/);
-  assert.match(appJs, /renderVideosCard/);
+  assert.match(appJs, /videos-card/);
 });
 
 test('OpencodeBrowser.publish stages videos for eBay and omits them for Mercari', async () => {

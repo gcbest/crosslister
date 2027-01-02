@@ -29,25 +29,39 @@ import { parseDimensions, parseWeight } from '../shipping.ts';
 import type { ListingStore } from '../store.ts';
 import { CONDITIONS, SHIPPING_TIERS } from '../types.ts';
 import type {
-  Draft,
-  ImportState,
   Listing,
-  ListingStatus,
   Logger,
   PackageDimensions,
   PackageWeight,
   Platform,
-  PlatformState,
   PublishMode,
-  SoldComp,
 } from '../types.ts';
 import { draftAppUrl } from '../urls.ts';
 import { MAX_VIDEOS_PER_LISTING } from '../videos.ts';
-import type { ActivityEntry, ActivityLog } from './activity.ts';
+import type { ActivityLog } from './activity.ts';
 import { AuthManager, isOriginAllowed } from './auth.ts';
 import { filterListingsByQuery } from './search.ts';
+import type {
+  WebAlert,
+  WebListing,
+  WebPlatformState,
+  WebStateSnapshot,
+  WebStorageLocation,
+  WebStoragePhoto,
+} from './types.ts';
 import { HttpError, parseMultipartUpload, readJsonBody } from './uploads.ts';
 import type { MultipartLimits } from './uploads.ts';
+
+export type {
+  WebAlert,
+  WebListing,
+  WebPhoto,
+  WebPlatformState,
+  WebStateSnapshot,
+  WebStorageLocation,
+  WebStoragePhoto,
+  WebVideo,
+} from './types.ts';
 
 const PUBLIC_DIR = fileURLToPath(new URL('./public', import.meta.url));
 const SSE_HEARTBEAT_MS = 25_000;
@@ -69,98 +83,6 @@ const SAFE_VIDEO_MIME: Record<string, string> = {
   '.3gp': 'video/3gpp',
   '.3g2': 'video/3gpp2',
 };
-
-export interface WebPhoto {
-  index: number;
-  filename: string;
-  url: string;
-  thumbUrl: string;
-}
-
-export interface WebVideo {
-  index: number;
-  filename: string;
-  url: string;
-  contentType: string;
-}
-
-export interface WebStoragePhoto {
-  filename: string;
-  url: string;
-  thumbUrl: string;
-}
-
-export interface WebStorageLocation {
-  description?: string;
-  photo?: WebStoragePhoto;
-  updatedAt: string;
-}
-
-export interface WebPlatformState extends PlatformState {
-  appUrl?: string;
-}
-
-export interface WebListing {
-  id: string;
-  note: string;
-  photos: WebPhoto[];
-  videos: WebVideo[];
-  draft: Draft | null;
-  comp?: SoldComp;
-  storage?: WebStorageLocation;
-  status: ListingStatus;
-  stage: string;
-  open: boolean;
-  mode: PublishMode;
-  initialWeight?: PackageWeight;
-  initialDimensions?: PackageDimensions;
-  initialQuantity?: number;
-  cancelRequested?: boolean;
-  importFrom?: ImportState;
-  templateFrom?: string;
-  trackedPlatforms: Platform[];
-  managedPlatforms: Platform[];
-  platforms: Partial<Record<Platform, WebPlatformState>>;
-  soldOn?: Platform;
-  soldAt?: string;
-  delistedFrom: Platform[];
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface WebAlert {
-  id: string;
-  kind: 'platform' | 'gmail';
-  platform?: Platform;
-  scopes?: string[];
-  title: string;
-  detail?: string;
-  at: string;
-}
-
-export interface WebStateSnapshot {
-  uiVersion: string;
-  stateRev: number;
-  config: {
-    platforms: Platform[];
-    allPlatforms: { id: Platform; name: string; maxPhotos: number; maxVideos: number; appName: string; draftLabel: string; androidPackage: string }[];
-    publishMode: PublishMode;
-    dryRun: boolean;
-    saleCheckIntervalMinutes: number;
-    saleCheckTimes?: readonly string[];
-    statusSyncIntervalMinutes: number;
-    pruneLiveVideosDays: number;
-    maxVideosPerListing: number;
-    gmailEnabled: boolean;
-    authEnabled: boolean;
-    conditions: readonly string[];
-    shippingTiers: readonly string[];
-  };
-  listings: WebListing[];
-  alerts: WebAlert[];
-  queueSize: number;
-  activity: ActivityEntry[];
-}
 
 export interface WebServerTlsOptions {
   certFile: string;
