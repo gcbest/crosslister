@@ -32,6 +32,9 @@
   let drag: CropDrag | null = null;
   let returnFocus: HTMLElement | null = null;
   let activeSession: CropperSession | null = null;
+  let openRaf: number | null = null;
+  let layoutRaf: number | null = null;
+  let focusRaf: number | null = null;
 
   const dimsLabel = $derived.by(() => {
     if (errorText) return 'Error';
@@ -72,7 +75,8 @@
   }
 
   function handleImgLoad() {
-    if (!session || !imgEl) return;
+    const current = session;
+    if (!current || current !== activeSession || !imgEl) return;
     if (!imgEl.naturalWidth || !imgEl.naturalHeight) {
       errorText = 'Could not load photo dimensions.';
       return;
@@ -81,8 +85,20 @@
     naturalHeight = imgEl.naturalHeight;
     ready = true;
     errorText = '';
-    requestAnimationFrame(() => {
+    if (stageEl && stageEl.clientWidth > 0 && stageEl.clientHeight > 0) {
       layoutFrame();
+    } else {
+      if (layoutRaf !== null) cancelAnimationFrame(layoutRaf);
+      layoutRaf = requestAnimationFrame(() => {
+        layoutRaf = null;
+        if (activeSession !== current) return;
+        layoutFrame();
+      });
+    }
+    if (focusRaf !== null) cancelAnimationFrame(focusRaf);
+    focusRaf = requestAnimationFrame(() => {
+      focusRaf = null;
+      if (activeSession !== current) return;
       try {
         saveBtnEl?.focus({ preventScroll: true });
       } catch {
@@ -225,7 +241,8 @@
   }
 
   async function save() {
-    if (!session || saving || !naturalWidth || !naturalHeight || !imgEl) return;
+    const current = session;
+    if (!current || current !== activeSession || saving || !naturalWidth || !naturalHeight || !imgEl) return;
     const sx = Math.max(0, Math.min(naturalWidth - 1, Math.round(crop.x * naturalWidth)));
     const sy = Math.max(0, Math.min(naturalHeight - 1, Math.round(crop.y * naturalHeight)));
     const sw = Math.max(1, Math.min(naturalWidth - sx, Math.round(crop.w * naturalWidth)));
@@ -240,7 +257,7 @@
       if (!ctx) throw new Error('Could not initialize canvas.');
       ctx.drawImage(imgEl, sx, sy, sw, sh, 0, 0, sw, sh);
 
-      const isPng = session.mimeType === 'image/png' || /\.png$/i.test(session.filename || '');
+      const isPng = current.mimeType === 'image/png' || /\.png$/i.test(current.filename || '');
       const outType = isPng ? 'image/png' : 'image/jpeg';
       const outExt = isPng ? 'png' : 'jpg';
       const blob = await new Promise<Blob>((resolve, reject) => {
@@ -250,23 +267,42 @@
           isPng ? undefined : 0.92,
         );
       });
-      const baseName = (session.filename || 'photo').replace(/\.[^.]*$/, '');
+      if (current !== activeSession) return;
+      const baseName = (current.filename || 'photo').replace(/\.[^.]*$/, '');
       const outName = `${baseName || 'photo'}.${outExt}`;
       const file = new File([blob], outName, { type: outType, lastModified: Date.now() });
-      const ok = await session.onSave(file);
+      const ok = await current.onSave(file);
+      if (current !== activeSession) return;
       if (ok !== false) {
         endDrag();
         overlays.closePhotoCropper();
       }
     } catch (error) {
-      overlays.showToast(error instanceof Error ? error.message : 'Could not crop photo.', 'error');
+      if (current === activeSession) {
+        overlays.showToast(error instanceof Error ? error.message : 'Could not crop photo.', 'error');
+      }
     } finally {
-      saving = false;
+      if (current === activeSession) {
+        saving = false;
+      }
     }
   }
 
   function cleanupSession() {
+    if (openRaf !== null) {
+      cancelAnimationFrame(openRaf);
+      openRaf = null;
+    }
+    if (layoutRaf !== null) {
+      cancelAnimationFrame(layoutRaf);
+      layoutRaf = null;
+    }
+    if (focusRaf !== null) {
+      cancelAnimationFrame(focusRaf);
+      focusRaf = null;
+    }
     activeSession = null;
+    saving = false;
     endDrag();
     document.body.classList.remove('crop-open');
     const toRestore = returnFocus;
@@ -300,6 +336,7 @@
     }
     if (current === activeSession) return;
     untrack(() => {
+      if (activeSession) cleanupSession();
       activeSession = current;
       const focused = document.activeElement as HTMLElement | null;
       if (focused && focused !== document.body) returnFocus = focused;
@@ -313,7 +350,9 @@
       displayH = 0;
       crop = { x: 0, y: 0, w: 1, h: 1 };
       document.body.classList.add('crop-open');
-      requestAnimationFrame(() => {
+      openRaf = requestAnimationFrame(() => {
+        openRaf = null;
+        if (activeSession !== current) return;
         if (imgEl && imgEl.complete && imgEl.naturalWidth > 0 && !ready) {
           handleImgLoad();
         }

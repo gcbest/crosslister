@@ -18,13 +18,15 @@
   const mobile = isMobileDevice();
 </script>
 
-{#if mobile}
-  <a {href} class={['app-deep-link', inline && 'app-deep-link-inline']}>{label}</a>
-{:else}
-  <a
-    {href}
-    class={['app-deep-link', inline && 'app-deep-link-inline']}
-    target="_blank"
-    rel="noopener noreferrer">{label}</a
-  >
+{#if href}
+  {#if mobile}
+    <a {href} class={['app-deep-link', inline && 'app-deep-link-inline']}>{label}</a>
+  {:else}
+    <a
+      {href}
+      class={['app-deep-link', inline && 'app-deep-link-inline']}
+      target="_blank"
+      rel="noopener noreferrer">{label}</a
+    >
+  {/if}
 {/if}

@@ -94,7 +94,15 @@
         createState.selectTemplateListing(currentSource, appState.config?.platforms ?? allSites);
       }
       if (!currentSource && createState.templateSourceId) {
+        const hadForm = Boolean(createState.templateForm);
         createState.clearTemplateState();
+        if (location.hash.startsWith('#/new?')) {
+          history.replaceState(null, '', '#/new');
+          appState.route = { name: 'new', templateId: null };
+        }
+        if (hadForm) {
+          overlays.showToast('The template listing was removed.', 'error', 5000);
+        }
       }
       if (currentSource && createState.templateForm && lastResizedSourceId !== currentSourceId) {
         lastResizedSourceId = currentSourceId;
@@ -264,9 +272,10 @@
         `/api/listings/${encodeURIComponent(source.id)}/template`,
         { method: 'POST', body: fd },
       );
+      appState.upsertSingleListing(res.listing);
+      appState.navigate(`#/listing/${encodeURIComponent(res.listing.id)}`);
       createState.clearTemplateState();
       overlays.showToast('Listing created from template! Ready to publish.', 'ok');
-      appState.navigate(`#/listing/${encodeURIComponent(res.listing.id)}`);
     } catch (error) {
       overlays.showToast(error instanceof Error ? error.message : 'Could not create listing.', 'error');
     } finally {
@@ -628,7 +637,12 @@
           min="0.01"
           inputmode="decimal"
           required
-          bind:value={createState.templateForm.price}
+          value={createState.templateForm.price}
+          oninput={(event) => {
+            if (createState.templateForm) {
+              createState.templateForm.price = event.currentTarget.value;
+            }
+          }}
         />
       </label>
       <label class="field">
@@ -651,7 +665,12 @@
           step="1"
           inputmode="numeric"
           placeholder="1"
-          bind:value={createState.templateForm.quantity}
+          value={createState.templateForm.quantity}
+          oninput={(event) => {
+            if (createState.templateForm) {
+              createState.templateForm.quantity = event.currentTarget.value;
+            }
+          }}
         />
       </label>
     {/if}

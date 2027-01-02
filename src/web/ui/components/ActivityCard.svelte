@@ -18,14 +18,21 @@
   );
 
   $effect(() => {
-    const count = entries.length;
-    if (listingId && listEl && count > 0) {
+    const lastId = entries.at(-1)?.id;
+    if (listingId && listEl && lastId) {
       listEl.scrollTop = listEl.scrollHeight;
     }
   });
 </script>
 
-<details class="card activity-card">
+<details
+  class="card activity-card"
+  ontoggle={(event) => {
+    if (listingId && (event.currentTarget as HTMLDetailsElement).open && listEl) {
+      listEl.scrollTop = listEl.scrollHeight;
+    }
+  }}
+>
   <summary class="activity-summary">
     <h3>{listingId ? 'Thread & Activity Log' : 'Recent Activity & Alerts'}</h3>
     <span class="activity-summary-meta">

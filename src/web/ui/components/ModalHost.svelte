@@ -22,13 +22,28 @@
 
   // Reset modal-local form inputs when switching modal payload
   $effect(() => {
-    if (modal?.kind === 'drop-price') {
+    const current = modal;
+    let focusRaf: number | null = null;
+    if (current?.kind === 'drop-price') {
       dropUnit = '$';
       dropTarget = 'all';
       dropAmount = '';
-      requestAnimationFrame(() => dropInputEl?.focus());
-    } else if (modal?.kind === 'mark-live') {
+      focusRaf = requestAnimationFrame(() => {
+        focusRaf = null;
+        if (overlays.modal === current) dropInputEl?.focus();
+      });
+    } else if (current?.kind === 'mark-live') {
       markLiveUrl = '';
+    }
+    return () => {
+      if (focusRaf !== null) cancelAnimationFrame(focusRaf);
+    };
+  });
+
+  // Close listing-scoped modals if the listing disappears via SSE
+  $effect(() => {
+    if (modal && 'listingId' in modal && !listing) {
+      overlays.closeModal();
     }
   });
 
@@ -184,7 +199,8 @@
             <span>{dropUnit === '%' ? 'Percent off' : 'Dollars off'}</span>
             <input
               bind:this={dropInputEl}
-              bind:value={dropAmount}
+              value={dropAmount}
+              oninput={(event) => (dropAmount = event.currentTarget.value)}
               type="number"
               step="0.01"
               min="0.01"

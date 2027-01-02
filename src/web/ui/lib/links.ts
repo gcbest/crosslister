@@ -19,16 +19,29 @@ export function isMobileDevice(): boolean {
   return isIosDevice() || isAndroidDevice();
 }
 
+export function safeHttpUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return parsed.href;
+  } catch {
+    // invalid URL
+  }
+  return null;
+}
+
 export function androidIntentUrl(httpsUrl: string, androidPackage?: string, fallbackUrl?: string): string {
-  if (!androidPackage) return httpsUrl;
+  const safe = safeHttpUrl(httpsUrl);
+  if (!safe) return '';
+  if (!androidPackage) return safe;
   let target: URL;
   try {
-    target = new URL(httpsUrl);
+    target = new URL(safe);
   } catch {
-    return httpsUrl;
+    return safe;
   }
-  if (target.protocol !== 'https:') return httpsUrl;
-  let fallback = httpsUrl;
+  if (target.protocol !== 'https:') return safe;
+  let fallback = safe;
   if (fallbackUrl) {
     try {
       const fb = new URL(fallbackUrl);
@@ -37,18 +50,20 @@ export function androidIntentUrl(httpsUrl: string, androidPackage?: string, fall
       // Keep httpsUrl as fallback
     }
   }
-  return `intent://${target.host}${target.pathname}${target.search}${target.hash}#Intent;scheme=https;package=${androidPackage};S.browser_fallback_url=${encodeURIComponent(fallback)};end`;
+  return `intent://${target.host}${target.pathname}${target.search}#Intent;scheme=https;package=${androidPackage};S.browser_fallback_url=${encodeURIComponent(fallback)};end`;
 }
 
 export function draftAppHref(
   appUrl: string,
   webFallbackUrl?: string,
   androidPackage?: string,
-): string {
+): string | null {
+  const safeApp = safeHttpUrl(appUrl);
+  if (!safeApp) return null;
   if (isAndroidDevice() && androidPackage) {
-    return androidIntentUrl(appUrl, androidPackage, webFallbackUrl || appUrl);
+    return androidIntentUrl(safeApp, androidPackage, safeHttpUrl(webFallbackUrl) || safeApp);
   }
-  return appUrl;
+  return safeApp;
 }
 
 export interface DetectedDraftLink {

@@ -190,6 +190,15 @@ class CreateState {
     this.createLinkMode = 'default';
     this.createLinkReview = false;
   }
+
+  resetAll(): void {
+    this.createTab = 'photos';
+    this.resetPhotosForm();
+    this.resetLinkForm();
+    this.clearTemplateState();
+    this.templateSearchQuery = '';
+    this.templateFilter = 'all';
+  }
 }
 
 export const createState = new CreateState();

@@ -22,10 +22,26 @@
   const trimmedQuery = $derived(appState.searchQuery.trim());
   const getPlatformName = (id: Parameters<typeof appState.platformName>[0]) => appState.platformName(id);
 
-  const items = $derived(
+  const openMatches = $derived(
     trimmedQuery
-      ? baseItems.filter((l) => matchesListingSearch(l, trimmedQuery, getPlatformName))
-      : baseItems,
+      ? openListings.filter((l) => matchesListingSearch(l, trimmedQuery, getPlatformName))
+      : openListings,
+  );
+
+  const closedMatches = $derived(
+    trimmedQuery
+      ? closedListings.filter((l) => matchesListingSearch(l, trimmedQuery, getPlatformName))
+      : closedListings,
+  );
+
+  const soldMatches = $derived(closedMatches.filter((l) => l.status === 'sold'));
+
+  const items = $derived(
+    appState.homeTab === 'open'
+      ? openMatches
+      : appState.showDelistedCancelled
+        ? closedMatches
+        : soldMatches,
   );
 
   const scopeLabel = $derived(
@@ -36,27 +52,10 @@
         : 'sold listing',
   );
 
-  const openMatchesCount = $derived(
-    !trimmedQuery
-      ? 0
-      : appState.homeTab === 'open'
-        ? items.length
-        : openListings.filter((l) => matchesListingSearch(l, trimmedQuery, getPlatformName)).length,
-  );
-
-  const soldMatchesCount = $derived(
-    !trimmedQuery
-      ? 0
-      : soldListings.filter((l) => matchesListingSearch(l, trimmedQuery, getPlatformName)).length,
-  );
-
-  const otherClosedMatchesCount = $derived(
-    !trimmedQuery
-      ? 0
-      : otherClosedListings.filter((l) => matchesListingSearch(l, trimmedQuery, getPlatformName)).length,
-  );
-
-  const totalClosedMatches = $derived(soldMatchesCount + otherClosedMatchesCount);
+  const openMatchesCount = $derived(trimmedQuery ? openMatches.length : 0);
+  const soldMatchesCount = $derived(trimmedQuery ? soldMatches.length : 0);
+  const otherClosedMatchesCount = $derived(trimmedQuery ? closedMatches.length - soldMatches.length : 0);
+  const totalClosedMatches = $derived(trimmedQuery ? closedMatches.length : 0);
 
   function clearSearch() {
     appState.searchQuery = '';

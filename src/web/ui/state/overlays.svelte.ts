@@ -13,6 +13,7 @@ class OverlaysState {
   modal = $state.raw<ModalPayload | null>(null);
 
   lightboxOpen = $state(false);
+  lightboxOpenSeq = $state(0);
   lightboxItems = $state<LightboxItem[]>([]);
   lightboxIndex = $state(0);
 
@@ -39,7 +40,8 @@ class OverlaysState {
   openLightbox(items: LightboxItem[], startIndex = 0): void {
     const valid = items.filter((item) => item && item.url);
     if (valid.length === 0) return;
-    const clamped = Math.min(valid.length - 1, Math.max(0, Math.trunc(startIndex)));
+    const safeIndex = Number.isFinite(startIndex) ? Math.trunc(startIndex) : 0;
+    const clamped = Math.min(valid.length - 1, Math.max(0, safeIndex));
     this.lightboxItems = valid.map((item) => ({
       url: String(item.url),
       caption: item.caption ? String(item.caption) : '',
@@ -47,6 +49,7 @@ class OverlaysState {
       ...(typeof item.onCrop === 'function' ? { onCrop: item.onCrop } : {}),
     }));
     this.lightboxIndex = clamped;
+    this.lightboxOpenSeq += 1;
     this.lightboxOpen = true;
   }
 
@@ -79,6 +82,24 @@ class OverlaysState {
   }
 
   openMultiShotCamera(config: CameraSessionConfig): void {
+    const startMode = config.allowVideo && config.initialMode === 'video' ? 'video' : 'photo';
+    const maxP = config.maxPhotos;
+    const maxV = config.maxVideos;
+    const existP = config.existingCount ?? 0;
+    const existV = config.existingVideoCount ?? 0;
+    if (
+      startMode === 'photo' &&
+      typeof maxP === 'number' &&
+      existP >= maxP &&
+      (!config.allowVideo || (typeof maxV === 'number' && existV >= maxV))
+    ) {
+      this.showToast(`Maximum ${maxP} photos already reached.`, 'error');
+      return;
+    }
+    if (startMode === 'video' && typeof maxV === 'number' && existV >= maxV) {
+      this.showToast(`Maximum ${maxV} videos already reached.`, 'error');
+      return;
+    }
     this.camera = config;
   }
 

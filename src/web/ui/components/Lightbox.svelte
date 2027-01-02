@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import {
     LIGHTBOX_DOUBLE_TAP_DIST_PX,
     LIGHTBOX_DOUBLE_TAP_MS,
@@ -26,9 +26,11 @@
   let isPanning = $state(false);
   let isZoomInteracting = $state(false);
   let loadedUrls = $state<Record<string, boolean>>({});
+  let requestedSlides = $state<Record<string, boolean>>({});
   let dragOffsetPx = $state(0);
 
   const open = $derived(overlays.lightboxOpen);
+  const openSeq = $derived(overlays.lightboxOpenSeq);
   const items = $derived(overlays.lightboxItems);
   const index = $derived(overlays.lightboxIndex);
   const total = $derived(items.length);
@@ -73,7 +75,10 @@
   let suppressTimer: ReturnType<typeof setTimeout> | null = null;
   let pointerCleanup: (() => void) | null = null;
   let returnFocus: HTMLElement | null = null;
-  let wasOpen = false;
+  let lastOpenSeq = 0;
+  let zoomResetSeq = 0;
+  let lastActiveUrl: string | null = null;
+  let lastActiveIndex = -1;
 
   function getActiveImage(): HTMLImageElement | null {
     const slide = trackEl?.children[index];
@@ -110,14 +115,20 @@
   }
 
   function resetZoom({ immediate = false } = {}) {
+    const token = ++zoomResetSeq;
     if (immediate) isZoomInteracting = true;
     zoom = { scale: 1, x: 0, y: 0 };
     pinch = null;
     lastTap = null;
     isPanning = false;
     if (immediate) {
-      requestAnimationFrame(() => {
-        isZoomInteracting = false;
+      void tick().then(() => {
+        if (token !== zoomResetSeq) return;
+        void stageEl?.offsetWidth;
+        requestAnimationFrame(() => {
+          if (token !== zoomResetSeq) return;
+          isZoomInteracting = false;
+        });
       });
     }
   }
@@ -360,43 +371,89 @@
     };
   }
 
-  // Track open/close transitions, body scroll lock, focus restoration, and non-passive stage listeners
+  // Track open/re-open/close transitions, body scroll lock, and focus restoration
   $effect(() => {
-    if (open && !wasOpen) {
-      wasOpen = true;
-      const active = document.activeElement as HTMLElement | null;
-      returnFocus = active && active !== document.body && !lightboxEl?.contains(active) ? active : null;
-      loadedUrls = {};
-      resetZoom({ immediate: true });
-      isDragging = true;
-      dragOffsetPx = 0;
-      document.body.classList.add('lightbox-open');
-      requestAnimationFrame(() => {
-        isDragging = false;
-        try {
-          closeBtnEl?.focus({ preventScroll: true });
-        } catch {
-          closeBtnEl?.focus();
+    const isOpen = open;
+    const seq = openSeq;
+    untrack(() => {
+      if (isOpen && seq !== lastOpenSeq) {
+        const wasAlreadyOpen = lastOpenSeq !== 0;
+        lastOpenSeq = seq;
+        if (!wasAlreadyOpen) {
+          const active = document.activeElement as HTMLElement | null;
+          returnFocus = active && active !== document.body && !lightboxEl?.contains(active) ? active : null;
         }
-      });
-    } else if (!open && wasOpen) {
-      wasOpen = false;
-      detachPointerListeners();
-      drag = null;
-      pinch = null;
-      clearClickSuppression();
-      resetZoom({ immediate: true });
-      document.body.classList.remove('lightbox-open');
-      const toRestore = returnFocus;
-      returnFocus = null;
-      if (toRestore?.isConnected && typeof toRestore.focus === 'function') {
-        try {
-          toRestore.focus({ preventScroll: true });
-        } catch {
-          /* ignore */
+        detachPointerListeners();
+        drag = null;
+        pinch = null;
+        clearClickSuppression();
+        loadedUrls = {};
+        requestedSlides = {};
+        lastActiveIndex = index;
+        lastActiveUrl = current?.url ?? null;
+        resetZoom({ immediate: true });
+        isDragging = true;
+        dragOffsetPx = 0;
+        document.body.classList.add('lightbox-open');
+        requestAnimationFrame(() => {
+          if (!open || overlays.lightboxOpenSeq !== seq) return;
+          isDragging = false;
+          try {
+            closeBtnEl?.focus({ preventScroll: true });
+          } catch {
+            closeBtnEl?.focus();
+          }
+        });
+      } else if (!isOpen && lastOpenSeq !== 0) {
+        lastOpenSeq = 0;
+        lastActiveIndex = -1;
+        lastActiveUrl = null;
+        detachPointerListeners();
+        drag = null;
+        pinch = null;
+        clearClickSuppression();
+        resetZoom({ immediate: true });
+        document.body.classList.remove('lightbox-open');
+        const toRestore = returnFocus;
+        returnFocus = null;
+        if (toRestore?.isConnected && typeof toRestore.focus === 'function') {
+          try {
+            toRestore.focus({ preventScroll: true });
+          } catch {
+            /* ignore */
+          }
         }
       }
-    }
+    });
+  });
+
+  // Monotonically record requested slides so swiping away never unloads already-loaded images
+  $effect(() => {
+    if (!open) return;
+    const curIndex = index;
+    const curItems = items;
+    untrack(() => {
+      for (let i = 0; i < curItems.length; i += 1) {
+        const item = curItems[i];
+        if (!item || !shouldLoadLightboxSlide(i, curIndex)) continue;
+        const key = `${i}-${item.url}`;
+        if (!requestedSlides[key]) requestedSlides[key] = true;
+      }
+    });
+  });
+
+  // Reset zoom if the active slide image URL changes in place (e.g. after cropping)
+  $effect(() => {
+    if (!open) return;
+    const curIndex = index;
+    const curUrl = current?.url ?? null;
+    untrack(() => {
+      if (lastActiveIndex === curIndex && lastActiveUrl && curUrl && curUrl !== lastActiveUrl) {
+        resetZoom({ immediate: true });
+      }
+      lastActiveIndex = curIndex;
+      lastActiveUrl = curUrl;
+    });
   });
 
   $effect(() => {
@@ -406,10 +463,12 @@
     const onTouchStart = (event: TouchEvent) => {
       if (!open) return;
       if (event.touches.length === 2) {
+        const pendingOffset = dragOffsetPx;
         if (drag?.kind === 'touch') endDrag(true);
         const { distance, midX, midY } = getTouchPairMetrics(event.touches);
         const img = getActiveImage();
-        const { cx, cy } = getImageCenter(img);
+        const { cx: rawCx, cy } = getImageCenter(img);
+        const cx = rawCx - pendingOffset;
         const ox = midX - cx;
         const oy = midY - cy;
         pinch = {
@@ -537,8 +596,8 @@
     };
   });
 
-  function markLoaded(url: string) {
-    if (!loadedUrls[url]) loadedUrls[url] = true;
+  function markLoaded(slideKey: string) {
+    if (!loadedUrls[slideKey]) loadedUrls[slideKey] = true;
   }
 </script>
 
@@ -633,7 +692,8 @@
     >
       {#if open}
         {#each items as item, slideIndex (`${slideIndex}-${item.url}`)}
-          {const loadNow = $derived(shouldLoadLightboxSlide(slideIndex, index))}
+          {const slideKey = $derived(`${slideIndex}-${item.url}`)}
+          {const loadNow = $derived(Boolean(requestedSlides[slideKey]) || shouldLoadLightboxSlide(slideIndex, index))}
           {const isActive = $derived(slideIndex === index)}
           {const imgTransform = $derived(
             isActive && zoom.scale > 1.001
@@ -641,7 +701,7 @@
               : '')}
           <div class="lightbox-slide" aria-hidden={isActive ? 'false' : 'true'}>
             <img
-              class={['lightbox-img', Boolean(loadedUrls[item.url]) && 'is-loaded']}
+              class={['lightbox-img', Boolean(loadedUrls[slideKey]) && 'is-loaded']}
               src={loadNow ? item.url : undefined}
               data-src={item.url}
               alt={item.alt || item.caption || 'Listing photo'}
@@ -651,11 +711,11 @@
               {@attach (node: HTMLImageElement) => {
                 if (!loadNow) return;
                 if (node.getAttribute('src') && node.complete && node.naturalWidth > 0) {
-                  untrack(() => markLoaded(item.url));
+                  untrack(() => markLoaded(slideKey));
                 }
               }}
-              onload={() => markLoaded(item.url)}
-              onerror={() => markLoaded(item.url)}
+              onload={() => markLoaded(slideKey)}
+              onerror={() => markLoaded(slideKey)}
             />
           </div>
         {/each}

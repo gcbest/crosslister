@@ -23,12 +23,14 @@ function syncGridBadges(gridEl: HTMLElement, showCoverBadge: boolean): void {
   tiles.forEach((tile, index) => {
     const badge = tile.querySelector('.photo-badge');
     if (!badge) return;
-    if (showCoverBadge && index === 0) {
-      badge.className = 'photo-badge cover';
-      badge.textContent = '1 Cover';
+    const isCover = showCoverBadge && index === 0;
+    const nextText = isCover ? '1 Cover' : String(index + 1);
+    badge.classList.toggle('cover', isCover);
+    const tn = badge.firstChild;
+    if (tn && tn.nodeType === Node.TEXT_NODE) {
+      tn.nodeValue = nextText;
     } else {
-      badge.className = 'photo-badge';
-      badge.textContent = String(index + 1);
+      badge.textContent = nextText;
     }
   });
 }
@@ -82,7 +84,7 @@ export function photoGridReorder(params: PhotoGridReorderParams): Attachment<HTM
     const onPointerDown = (event: PointerEvent) => {
       if (!params.isEnabled()) return;
       if (event.pointerType === 'mouse' && event.button !== 0) return;
-      if (isDragging) return;
+      if (isDragging || activeCleanup) return;
       const target = event.target as Element | null;
       const tile = target?.closest?.('.photo-tile') as HTMLElement | null;
       if (!tile || !gridEl.contains(tile)) return;
@@ -292,10 +294,10 @@ export function photoGridReorder(params: PhotoGridReorderParams): Attachment<HTM
           nextOrder.length === originalOrder.length &&
           nextOrder.some((key, index) => key !== originalOrder[index]);
 
-        params.onDraggingChange?.(false);
         if (changed) {
           params.onReorder(nextOrder, { source: 'drag' });
         }
+        params.onDraggingChange?.(false);
       };
 
       const activateDrag = () => {

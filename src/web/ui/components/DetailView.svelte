@@ -81,83 +81,110 @@
   </div>
 {:else}
   {#key listing.id}
-    <div class="card stack-sm">
-      <div class="row-between">
-        <button type="button" class="btn btn-secondary btn-sm" onclick={() => appState.navigate('#/')}>
-          ← Back
-        </button>
-        <span class={`pill ${statusPillClass(listing.stage)}`}>{stageLabel(listing.stage)}</span>
-      </div>
-      <h2 class="detail-title">{title}</h2>
-      <div class="row">
-        {#if priceSummary}
-          <span class="price-text">{priceSummary}</span>
-        {/if}
-        {#if quantitySummary}
-          <span class="pill pill-muted">{quantitySummary}</span>
-        {/if}
-        {#if packageSummary}
-          <span class="pill pill-muted">{packageSummary}</span>
-        {/if}
-        {#if listing.templateFrom}
-          {#if templateSource}
-            <button
-              type="button"
-              class="pill pill-muted template-origin-btn"
-              title={`Created from template: ${templateSource.draft?.title || templateSource.id}`}
-              onclick={() => appState.navigate(`#/listing/${encodeURIComponent(templateSource.id)}`)}
-            >From template ↗</button>
-          {:else}
-            <span class="pill pill-muted">From template</span>
-          {/if}
-        {/if}
-        <CopyIdButton id={listing.id} />
-      </div>
-      {#if storageChipLabel}
-        <button
-          type="button"
-          class="storage-chip"
-          title="Jump to storage location"
-          onclick={jumpToStorage}
-        >
-          <Icon kind="pin" class="storage-chip-icon" size={14} />
-          <span class="storage-chip-text">{storageChipLabel}</span>
-        </button>
-      {/if}
-      {#if hasCompLink && listing.comp}
-        <div class="comp-inline">
-          <span class="pill pill-accent">eBay Comp</span>
-          <span class="muted">
-            {formatPrice(listing.comp.price)} sold{listing.comp.soldAt ? ` · ${listing.comp.soldAt}` : ''}
-          </span>
-          <a href={listing.comp.url} target="_blank" rel="noopener noreferrer">View comp ↗</a>
+    <div class={['detail-stack', isSold && 'is-sold']}>
+      <div class="card stack-sm detail-header-card">
+        <div class="row-between">
+          <button type="button" class="btn btn-secondary btn-sm" onclick={() => appState.navigate('#/')}>
+            ← Back
+          </button>
+          <span class={`pill ${statusPillClass(listing.stage)}`}>{stageLabel(listing.stage)}</span>
         </div>
+        <h2 class="detail-title">{title}</h2>
+        <div class="row">
+          {#if priceSummary}
+            <span class="price-text">{priceSummary}</span>
+          {/if}
+          {#if quantitySummary}
+            <span class="pill pill-muted">{quantitySummary}</span>
+          {/if}
+          {#if packageSummary}
+            <span class="pill pill-muted">{packageSummary}</span>
+          {/if}
+          {#if listing.templateFrom}
+            {#if templateSource}
+              <button
+                type="button"
+                class="pill pill-muted template-origin-btn"
+                title={`Created from template: ${templateSource.draft?.title || templateSource.id}`}
+                onclick={() => appState.navigate(`#/listing/${encodeURIComponent(templateSource.id)}`)}
+              >From template ↗</button>
+            {:else}
+              <span class="pill pill-muted">From template</span>
+            {/if}
+          {/if}
+          <CopyIdButton id={listing.id} />
+        </div>
+        {#if storageChipLabel}
+          <button
+            type="button"
+            class="storage-chip"
+            title="Jump to storage location"
+            onclick={jumpToStorage}
+          >
+            <Icon kind="pin" class="storage-chip-icon" size={14} />
+            <span class="storage-chip-text">{storageChipLabel}</span>
+          </button>
+        {/if}
+        {#if hasCompLink && listing.comp}
+          <div class="comp-inline">
+            <span class="pill pill-accent">eBay Comp</span>
+            <span class="muted">
+              {formatPrice(listing.comp.price)} sold{listing.comp.soldAt ? ` · ${listing.comp.soldAt}` : ''}
+            </span>
+            <a href={listing.comp.url} target="_blank" rel="noopener noreferrer">View comp ↗</a>
+          </div>
+        {/if}
+      </div>
+
+      <PlatformsCard {listing} />
+      <ActionsCard {listing} />
+      <PhotosCard {listing} />
+      <VideosCard {listing} />
+
+      {#if listing.draft && !isClosed}
+        <DraftEditorCard {listing} />
       {/if}
+
+      <StorageCard {listing} />
+
+      <div class="detail-tail">
+        <CommandCard {listing} />
+        <ActivityCard listingId={listing.id} />
+      </div>
     </div>
-
-    {#if isSold}
-      <StorageCard {listing} />
-    {/if}
-
-    <PlatformsCard {listing} />
-    <ActionsCard {listing} />
-    <PhotosCard {listing} />
-    <VideosCard {listing} />
-
-    {#if listing.draft && !isClosed}
-      <DraftEditorCard {listing} />
-    {/if}
-
-    {#if !isSold}
-      <StorageCard {listing} />
-    {/if}
-
-    <CommandCard {listing} />
-    <ActivityCard listingId={listing.id} />
   {/key}
 {/if}
 
 <style>
+  .detail-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .detail-stack > :global(*) {
+    order: 2;
+  }
+
+  .detail-stack > .detail-header-card {
+    order: 0;
+  }
+
+  .detail-stack.is-sold > :global(#storage-card) {
+    order: 1;
+  }
+
+  .detail-stack:not(.is-sold) > :global(#storage-card) {
+    order: 3;
+  }
+
+  .detail-stack > .detail-tail {
+    order: 4;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
   .detail-title {
     margin: 4px 0 0;
     font-size: 18px;

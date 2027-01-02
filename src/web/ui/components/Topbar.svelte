@@ -4,7 +4,7 @@
   import { overlays } from '../state/overlays.svelte.ts';
 
   let refreshingApp = $state(false);
-  let runningAlertId = $state<string | null>(null);
+  let runningAlerts = $state<Record<string, boolean>>({});
 
   const sseTitle = $derived(
     appState.sseState === 'connected'
@@ -27,13 +27,14 @@
   }
 
   async function handleAlertAction(alert: WebAlert) {
+    if (runningAlerts[alert.id]) return;
     const syncOnly = Array.isArray(alert.scopes) && alert.scopes.length === 1 && alert.scopes[0] === 'status sync';
-    runningAlertId = alert.id;
+    runningAlerts[alert.id] = true;
     try {
       if (syncOnly) await appState.triggerStatusRefresh();
       else await appState.triggerCheckSales();
     } finally {
-      if (runningAlertId === alert.id) runningAlertId = null;
+      delete runningAlerts[alert.id];
     }
   }
 </script>
@@ -119,7 +120,7 @@
                 <button
                   type="button"
                   class="btn btn-secondary btn-sm"
-                  disabled={runningAlertId === alert.id}
+                  disabled={Boolean(runningAlerts[alert.id])}
                   onclick={() => void handleAlertAction(alert)}
                 >{syncOnly ? 'Refresh Status' : 'Check Sales'}</button>
               {/if}

@@ -39,7 +39,9 @@
   let dirty = $state(false);
   let serverChanged = $state(false);
   let lastSyncedJson = '';
+  let editGen = 0;
   let saving = $state(false);
+  let formEl: HTMLFormElement | null = null;
   let titleInputEl: HTMLTextAreaElement | null = null;
 
   const comp = $derived(listing.comp && /^https:\/\//i.test(listing.comp.url) ? listing.comp : null);
@@ -72,9 +74,16 @@
     categoryHint = draft.categoryHint;
     description = mergeDraftDescription(draft);
     const pp: Record<string, string> = {};
+    if (draft.platformPrices) {
+      for (const [p, val] of Object.entries(draft.platformPrices)) {
+        if (val !== undefined && val !== null) pp[p] = String(val);
+      }
+    }
     for (const p of listing.trackedPlatforms) {
-      const val = draft.platformPrices?.[p];
-      pp[p] = val !== undefined ? String(val) : '';
+      if (!Object.hasOwn(pp, p)) {
+        const val = draft.platformPrices?.[p];
+        pp[p] = val !== undefined && val !== null ? String(val) : '';
+      }
     }
     platformPrices = pp;
     shippingValues = {
@@ -93,6 +102,7 @@
 
   $effect(() => {
     const draft = listing.draft;
+    const tracked = [...listing.trackedPlatforms];
     if (!draft) return;
     const serialized = JSON.stringify(draft);
     untrack(() => {
@@ -100,7 +110,14 @@
         loadFromDraft(draft);
         return;
       }
+      for (const p of tracked) {
+        if (!Object.hasOwn(platformPrices, p)) {
+          const val = draft.platformPrices?.[p];
+          platformPrices[p] = val !== undefined && val !== null ? String(val) : '';
+        }
+      }
       if (serialized === lastSyncedJson) return;
+      if (saving) return;
       if (dirty) {
         serverChanged = true;
       } else {
@@ -116,6 +133,7 @@
   });
 
   function markDirty() {
+    editGen += 1;
     dirty = true;
     appState.draftDirty = true;
   }
@@ -153,6 +171,7 @@
 
   async function saveDraft(pushUpdate: boolean) {
     if (saving) return;
+    if (pushUpdate && formEl && !formEl.reportValidity()) return;
     const shipping = parseShippingValues(shippingValues);
     if (shipping.error) {
       overlays.showToast(shipping.error, 'error');
@@ -186,6 +205,7 @@
     };
 
     saving = true;
+    const startGen = editGen;
     try {
       const res = await appState.api<{ listing?: WebListing }>(
         `/api/listings/${encodeURIComponent(listing.id)}/draft`,
@@ -195,14 +215,20 @@
           body: JSON.stringify(payload),
         },
       );
-      dirty = false;
-      serverChanged = false;
-      appState.draftDirty = false;
       if (res.listing) {
         if (res.listing.draft) {
           lastSyncedJson = JSON.stringify(res.listing.draft);
         }
         appState.upsertSingleListing(res.listing);
+      }
+      if (editGen === startGen) {
+        if (res.listing?.draft) {
+          loadFromDraft(res.listing.draft);
+        } else {
+          dirty = false;
+          serverChanged = false;
+          appState.draftDirty = false;
+        }
       }
       if (pushUpdate) {
         await appState.sendCommand(listing.id, 'update');
@@ -226,6 +252,7 @@
   }}
 >
   <form
+    bind:this={formEl}
     class="stack"
     onsubmit={(event) => {
       event.preventDefault();
@@ -280,8 +307,11 @@
           min="0.01"
           inputmode="decimal"
           required
-          bind:value={price}
-          oninput={markDirty}
+          value={price}
+          oninput={(event) => {
+            price = event.currentTarget.value;
+            markDirty();
+          }}
         />
       </label>
       <label class="field">
@@ -304,8 +334,11 @@
           step="1"
           inputmode="numeric"
           placeholder="1"
-          bind:value={quantity}
-          oninput={markDirty}
+          value={quantity}
+          oninput={(event) => {
+            quantity = event.currentTarget.value;
+            markDirty();
+          }}
         />
       </label>
     {/if}

@@ -140,6 +140,7 @@
       for (const item of createState.createFiles) fd.append('photos', item.file, item.file.name);
       for (const item of createState.createVideos) fd.append('videos', item.file, item.file.name);
       const res = await appState.api<{ listing: WebListing }>('/api/listings', { method: 'POST', body: fd });
+      appState.upsertSingleListing(res.listing);
       createState.resetPhotosForm();
       reorderEnabled = false;
       overlays.showToast('Photos uploaded. Drafting started!', 'ok');
@@ -348,7 +349,8 @@
         step="1"
         inputmode="numeric"
         placeholder="1"
-        bind:value={createState.createPhotoQuantity}
+        value={createState.createPhotoQuantity}
+        oninput={(event) => (createState.createPhotoQuantity = event.currentTarget.value)}
       />
     </label>
   {/if}

@@ -18,6 +18,7 @@
   let serverChanged = $state(false);
   let saving = $state(false);
   let lastSyncedJson = '';
+  let editGen = 0;
   let fileInputEl: HTMLInputElement | null = null;
 
   const isSold = $derived(listing.status === 'sold');
@@ -51,6 +52,7 @@
         return;
       }
       if (serialized === lastSyncedJson) return;
+      if (saving) return;
       if (dirty) {
         serverChanged = true;
       } else {
@@ -71,6 +73,7 @@
     revokeStaged();
     stagedFile = { file, previewUrl: URL.createObjectURL(file) };
     removePending = false;
+    editGen += 1;
     dirty = true;
   }
 
@@ -84,6 +87,7 @@
   function handleRemovePhoto() {
     revokeStaged();
     if (savedStorage?.photo) removePending = true;
+    editGen += 1;
     dirty = true;
   }
 
@@ -91,13 +95,15 @@
     event.preventDefault();
     if (saving) return;
     saving = true;
+    const startGen = editGen;
+    const stagedAtSave = stagedFile;
     try {
       const trimmedDesc = description.trim();
       let res: { listing?: WebListing };
-      if (stagedFile) {
+      if (stagedAtSave) {
         const fd = new FormData();
         fd.append('description', trimmedDesc);
-        fd.append('photo', stagedFile.file, stagedFile.file.name);
+        fd.append('photo', stagedAtSave.file, stagedAtSave.file.name);
         res = await appState.api<{ listing?: WebListing }>(
           `/api/listings/${encodeURIComponent(listing.id)}/storage`,
           { method: 'PUT', body: fd },
@@ -115,14 +121,20 @@
           },
         );
       }
-      revokeStaged();
-      removePending = false;
-      dirty = false;
-      serverChanged = false;
+      if (stagedAtSave && stagedFile === stagedAtSave) {
+        revokeStaged();
+      }
       if (res.listing) {
         lastSyncedJson = JSON.stringify(res.listing.storage ?? null);
-        description = res.listing.storage?.description || '';
         appState.upsertSingleListing(res.listing);
+      }
+      if (editGen === startGen) {
+        removePending = false;
+        dirty = false;
+        serverChanged = false;
+        if (res.listing) {
+          description = res.listing.storage?.description || '';
+        }
       }
       overlays.showToast(
         res.listing?.storage ? 'Storage location saved.' : 'Storage location cleared.',
@@ -138,19 +150,22 @@
   async function handleClear() {
     if (saving) return;
     saving = true;
+    const startGen = editGen;
     try {
       const res = await appState.api<{ listing?: WebListing }>(
         `/api/listings/${encodeURIComponent(listing.id)}/storage`,
         { method: 'DELETE' },
       );
-      revokeStaged();
-      removePending = false;
-      dirty = false;
-      serverChanged = false;
-      description = '';
       if (res.listing) {
         lastSyncedJson = JSON.stringify(res.listing.storage ?? null);
         appState.upsertSingleListing(res.listing);
+      }
+      if (editGen === startGen) {
+        revokeStaged();
+        removePending = false;
+        dirty = false;
+        serverChanged = false;
+        description = '';
       }
       overlays.showToast('Storage location cleared.', 'ok');
     } catch (error) {
@@ -281,7 +296,10 @@
         placeholder="e.g. Garage shelf B, clear bin #3"
         autocomplete="off"
         bind:value={description}
-        oninput={() => (dirty = true)}
+        oninput={() => {
+          editGen += 1;
+          dirty = true;
+        }}
       />
       <datalist id={datalistId}>
         {#each suggestions as item (item)}

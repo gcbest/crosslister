@@ -244,6 +244,8 @@ class AppState {
   pendingListingsAfterDrag: WebListing[] | null = null;
 
   #eventSource: EventSource | null = null;
+  #bootPromise: Promise<void> | null = null;
+  #sessionEpoch = 0;
 
   getDetailSectionOpen(key: string, defaultOpen = true): boolean {
     return Object.prototype.hasOwnProperty.call(this.detailSectionOpen, key)
@@ -329,11 +331,10 @@ class AppState {
   }
 
   navigate(hash: string): void {
-    if (location.hash === hash) {
-      this.syncRouteFromHash();
-    } else {
+    if (location.hash !== hash) {
       location.hash = hash;
     }
+    this.syncRouteFromHash();
   }
 
   syncRouteFromHash(): void {
@@ -350,6 +351,8 @@ class AppState {
 
   ensureDeepLinkedTemplate(): void {
     if (this.route.name !== 'new' || !this.route.templateId) return;
+    const hashRoute = parseRoute(location.hash);
+    if (hashRoute.name !== 'new' || hashRoute.templateId !== this.route.templateId) return;
     createState.createTab = 'template';
     const templateId = this.route.templateId;
     if (createState.templateSourceId === templateId) return;
@@ -456,14 +459,30 @@ class AppState {
   }
 
   showOfflineView(customMessage?: string): void {
+    if (this.screen === 'app') {
+      overlays.closeAllOverlays();
+    }
+    this.closeSse();
+    this.setNetworkBanner(false);
     this.screen = 'offline';
     this.offlineMessage = customMessage || networkHelpMessage();
   }
 
   handleUnauthorized(): void {
+    this.#sessionEpoch += 1;
     overlays.closeAllOverlays();
     this.closeSse();
     this.setNetworkBanner(false);
+    this.listings = [];
+    this.alerts = [];
+    this.activity = [];
+    this.queueSize = 0;
+    this.selectedSitesByListing = {};
+    this.draftDirty = false;
+    this.photoDragging = false;
+    this.pendingListingsAfterDrag = null;
+    this.reorderingListingIds = [];
+    createState.resetAll();
     this.screen = 'login';
   }
 
@@ -506,33 +525,39 @@ class AppState {
     this.#eventSource = es;
 
     es.addEventListener('open', () => {
+      if (this.#eventSource !== es) return;
       this.sseState = 'connected';
       this.setNetworkBanner(false);
     });
 
     es.addEventListener('ready', () => {
+      if (this.#eventSource !== es) return;
       this.sseState = 'connected';
       this.setNetworkBanner(false);
     });
 
     es.addEventListener('state', (event) => {
+      if (this.#eventSource !== es) return;
       this.sseState = 'connected';
       this.setNetworkBanner(false);
       this.applySnapshot(JSON.parse(event.data) as WebStateSnapshot);
     });
 
     es.addEventListener('ui_version', (event) => {
+      if (this.#eventSource !== es) return;
       const payload = JSON.parse(event.data) as { uiVersion?: string };
       this.checkUiVersion(payload?.uiVersion);
     });
 
     es.addEventListener('listings', (event) => {
+      if (this.#eventSource !== es) return;
       const payload = JSON.parse(event.data) as { listings?: WebListing[]; alerts?: WebAlert[] };
       if (Array.isArray(payload.alerts)) this.reconcileAlerts(payload.alerts);
       this.reconcileListings(payload.listings || []);
     });
 
     es.addEventListener('activity', (event) => {
+      if (this.#eventSource !== es) return;
       const entry = JSON.parse(event.data) as ActivityEntry;
       if (!this.activity.some((existing) => existing.id === entry.id)) {
         this.activity.push(entry);
@@ -546,24 +571,29 @@ class AppState {
     });
 
     es.addEventListener('activity_sync', (event) => {
+      if (this.#eventSource !== es) return;
       const payload = JSON.parse(event.data) as { activity?: ActivityEntry[] };
       this.activity = Array.isArray(payload.activity) ? payload.activity : [];
     });
 
     es.addEventListener('queue', (event) => {
+      if (this.#eventSource !== es) return;
       const payload = JSON.parse(event.data) as { queueSize?: number };
       this.queueSize = Number(payload.queueSize) || 0;
     });
 
     es.addEventListener('error', () => {
+      if (this.#eventSource !== es) return;
       this.sseState = 'offline';
       void fetch('/api/auth/status', { credentials: 'same-origin' })
         .then((res) => res.json() as Promise<{ authRequired: boolean; authenticated: boolean }>)
         .then((status) => {
+          if (this.#eventSource !== es) return;
           this.setNetworkBanner(false);
           if (status.authRequired && !status.authenticated) this.handleUnauthorized();
         })
         .catch(() => {
+          if (this.#eventSource !== es) return;
           if (this.screen === 'app') this.setNetworkBanner(true);
         });
     });
@@ -584,8 +614,9 @@ class AppState {
     }
   }
 
-  async startAuthenticatedSession(): Promise<void> {
+  async startAuthenticatedSession(epoch = this.#sessionEpoch): Promise<void> {
     const snapshot = await this.api<WebStateSnapshot>('/api/state');
+    if (epoch !== this.#sessionEpoch) return;
     this.setNetworkBanner(false);
     this.applySnapshot(snapshot);
     this.screen = 'app';
@@ -593,46 +624,62 @@ class AppState {
   }
 
   async boot(): Promise<void> {
-    registerServiceWorker();
-    try {
-      const auth = await this.api<{ authRequired: boolean; authenticated: boolean }>('/api/auth/status');
-      this.setNetworkBanner(false);
-      if (auth.authRequired && !auth.authenticated) {
-        this.handleUnauthorized();
-        return;
+    if (this.#bootPromise) return this.#bootPromise;
+    const epoch = ++this.#sessionEpoch;
+    const run = (async () => {
+      registerServiceWorker();
+      try {
+        const auth = await this.api<{ authRequired: boolean; authenticated: boolean }>('/api/auth/status');
+        if (epoch !== this.#sessionEpoch) return;
+        this.setNetworkBanner(false);
+        if (auth.authRequired && !auth.authenticated) {
+          this.handleUnauthorized();
+          return;
+        }
+        await this.startAuthenticatedSession(epoch);
+      } catch (error) {
+        if (epoch !== this.#sessionEpoch) return;
+        if (isNetworkError(error)) {
+          this.showOfflineView();
+          return;
+        }
+        if (this.screen === 'booting' || this.screen === 'offline') {
+          this.showOfflineView(error instanceof Error ? error.message : undefined);
+          return;
+        }
+        overlays.showToast(error instanceof Error ? error.message : 'Could not reach server.', 'error', 6000);
       }
-      await this.startAuthenticatedSession();
-    } catch (error) {
-      if (isNetworkError(error)) {
-        this.showOfflineView();
-        return;
+    })().finally(() => {
+      if (this.#bootPromise === run) {
+        this.#bootPromise = null;
       }
-      if (this.screen === 'booting' || this.screen === 'offline') {
-        this.showOfflineView(error instanceof Error ? error.message : undefined);
-        return;
-      }
-      overlays.showToast(error instanceof Error ? error.message : 'Could not reach server.', 'error', 6000);
-    }
+    });
+    this.#bootPromise = run;
+    return run;
   }
 
   async retryConnection(): Promise<void> {
     if (this.retryingConnection) return;
     this.retryingConnection = true;
+    const epoch = this.#sessionEpoch;
     try {
       const auth = await this.api<{ authRequired: boolean; authenticated: boolean }>('/api/auth/status');
+      if (epoch !== this.#sessionEpoch) return;
       if (auth.authRequired && !auth.authenticated) {
         this.handleUnauthorized();
         return;
       }
       this.setNetworkBanner(false);
       if (this.screen !== 'app') {
-        await this.startAuthenticatedSession();
+        await this.startAuthenticatedSession(epoch);
       } else {
         const snapshot = await this.api<WebStateSnapshot>('/api/state');
+        if (epoch !== this.#sessionEpoch) return;
         this.applySnapshot(snapshot);
         this.connectSse({ afterRev: snapshot.stateRev });
       }
     } catch (error) {
+      if (epoch !== this.#sessionEpoch) return;
       if (isNetworkError(error)) {
         if (this.screen === 'app') this.setNetworkBanner(true);
         else this.showOfflineView();
@@ -645,15 +692,18 @@ class AppState {
   }
 
   async login(password: string): Promise<void> {
+    const epoch = ++this.#sessionEpoch;
     await this.api('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ password }),
     });
-    await this.startAuthenticatedSession();
+    if (epoch !== this.#sessionEpoch) return;
+    await this.startAuthenticatedSession(epoch);
   }
 
   async logout(): Promise<void> {
+    this.#sessionEpoch += 1;
     try {
       await this.api('/api/auth/logout', { method: 'POST' });
     } catch {

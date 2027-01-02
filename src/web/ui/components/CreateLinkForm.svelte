@@ -151,6 +151,7 @@
           }),
         });
       }
+      appState.upsertSingleListing(res.listing);
       createState.resetLinkForm();
       reorderEnabled = false;
       overlays.showToast(
@@ -224,19 +225,22 @@
     </label>
   </div>
 
-  <label class={['field', !chosen.includes('ebay') && 'hidden']}>
-    <span>Quantity (eBay only)</span>
-    <input
-      id="create-link-quantity"
-      type="number"
-      min="1"
-      max="9999"
-      step="1"
-      inputmode="numeric"
-      placeholder="1"
-      bind:value={createState.createLinkQuantity}
-    />
-  </label>
+  {#if chosen.includes('ebay')}
+    <label class="field">
+      <span>Quantity (eBay only)</span>
+      <input
+        id="create-link-quantity"
+        type="number"
+        min="1"
+        max="9999"
+        step="1"
+        inputmode="numeric"
+        placeholder="1"
+        value={createState.createLinkQuantity}
+        oninput={(event) => (createState.createLinkQuantity = event.currentTarget.value)}
+      />
+    </label>
+  {/if}
 
   <ShippingInputs bind:values={createState.createLinkShipping} />
 

@@ -34,8 +34,11 @@
         step="any"
         inputmode="decimal"
         placeholder="0"
-        bind:value={values.weightLbs}
-        oninput={() => notify('weightLbs')}
+        value={values.weightLbs}
+        oninput={(event) => {
+          values.weightLbs = event.currentTarget.value;
+          notify('weightLbs');
+        }}
       />
     </label>
     <label class="field">
@@ -46,8 +49,11 @@
         step="any"
         inputmode="decimal"
         placeholder="0"
-        bind:value={values.weightOz}
-        oninput={() => notify('weightOz')}
+        value={values.weightOz}
+        oninput={(event) => {
+          values.weightOz = event.currentTarget.value;
+          notify('weightOz');
+        }}
       />
     </label>
   </div>
@@ -60,8 +66,11 @@
         step="any"
         inputmode="decimal"
         placeholder="L"
-        bind:value={values.dimL}
-        oninput={() => notify('dimL')}
+        value={values.dimL}
+        oninput={(event) => {
+          values.dimL = event.currentTarget.value;
+          notify('dimL');
+        }}
       />
     </label>
     <label class="field">
@@ -72,8 +81,11 @@
         step="any"
         inputmode="decimal"
         placeholder="W"
-        bind:value={values.dimW}
-        oninput={() => notify('dimW')}
+        value={values.dimW}
+        oninput={(event) => {
+          values.dimW = event.currentTarget.value;
+          notify('dimW');
+        }}
       />
     </label>
     <label class="field">
@@ -84,8 +96,11 @@
         step="any"
         inputmode="decimal"
         placeholder="H"
-        bind:value={values.dimH}
-        oninput={() => notify('dimH')}
+        value={values.dimH}
+        oninput={(event) => {
+          values.dimH = event.currentTarget.value;
+          notify('dimH');
+        }}
       />
     </label>
   </div>

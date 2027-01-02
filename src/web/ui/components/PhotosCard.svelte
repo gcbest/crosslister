@@ -32,6 +32,12 @@
   const reorderActive = $derived(showReorderControls && reorderEnabled);
   const canReorder = $derived(reorderActive && !isSavingOrder);
 
+  $effect(() => {
+    if (!showReorderControls) {
+      reorderEnabled = false;
+    }
+  });
+
   async function handleFileAdd(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
     const files = Array.from(input.files ?? []);

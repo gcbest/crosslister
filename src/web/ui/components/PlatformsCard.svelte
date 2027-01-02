@@ -7,6 +7,7 @@
     platformStatusLabel,
     statusPillClass,
   } from '../lib/format.ts';
+  import { safeHttpUrl } from '../lib/links.ts';
   import type { Platform, WebListing } from '../lib/types.ts';
   import { appState } from '../state/app.svelte.ts';
   import { overlays } from '../state/overlays.svelte.ts';
@@ -169,14 +170,17 @@
           </div>
         {/if}
 
-        {#if pState?.status === 'draft' && pState.appUrl}
+        {#if pState?.status === 'draft' && pState.appUrl && safeHttpUrl(pState.appUrl)}
           <div class="platform-detail">
             <DraftAppLink {platform} appUrl={pState.appUrl} webFallbackUrl={pState.url} />
           </div>
         {:else if pState?.url}
-          <div class="platform-detail">
-            <a href={pState.url} target="_blank" rel="noopener noreferrer">{pState.url}</a>
-          </div>
+          {const safeUrl = $derived(safeHttpUrl(pState.url))}
+          {#if safeUrl}
+            <div class="platform-detail">
+              <a href={safeUrl} target="_blank" rel="noopener noreferrer">{safeUrl}</a>
+            </div>
+          {/if}
         {/if}
 
         {#if pState?.detail && status !== 'queued' && status !== 'publishing'}

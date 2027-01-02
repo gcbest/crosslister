@@ -33,9 +33,11 @@
   let trayEl: HTMLDivElement | null = null;
 
   let activeSession: CameraSessionConfig | null = null;
+  let sessionId = 0;
   let stream: MediaStream | null = null;
   let streamHasAudio = false;
   let streamAttemptId = 0;
+  let detachVideoReadyListeners: (() => void) | null = null;
   let facingMode: 'environment' | 'user' = 'environment';
   let wasLiveBeforeHide = false;
   let pendingCapture: Promise<Blob | null> | null = null;
@@ -47,8 +49,9 @@
   let shotCounter = 0;
   let videoCounter = 0;
   let nextShotId = 0;
-  let closing = false;
   let closed = true;
+
+  let closing = $state(false);
 
   let mode = $state<CameraMode>('photo');
   let aspect = $state<CameraAspect>('portrait');
@@ -138,6 +141,9 @@
   }
 
   function stopStream() {
+    streamAttemptId += 1;
+    detachVideoReadyListeners?.();
+    detachVideoReadyListeners = null;
     if (recordTimer) {
       clearInterval(recordTimer);
       recordTimer = null;
@@ -210,8 +216,10 @@
   }
 
   async function startStream() {
-    const attemptId = ++streamAttemptId;
+    if (closed) return;
+    const sid = sessionId;
     stopStream();
+    const attemptId = ++streamAttemptId;
     liveActive = false;
 
     if (!canUseLiveCamera()) {
@@ -246,7 +254,7 @@
 
     try {
       const result = await requestStreamWithFallback(mode === 'video');
-      if (closed || attemptId !== streamAttemptId) {
+      if (closed || sid !== sessionId || attemptId !== streamAttemptId) {
         for (const track of result.stream.getTracks()) track.stop();
         return;
       }
@@ -264,7 +272,7 @@
 
       try {
         const devices = await navigator.mediaDevices.enumerateDevices();
-        if (closed || attemptId !== streamAttemptId) return;
+        if (closed || sid !== sessionId || attemptId !== streamAttemptId) return;
         hasMultipleCameras = devices.filter((d) => d.kind === 'videoinput').length > 1;
       } catch {
         // ignore
@@ -272,23 +280,35 @@
 
       const v = videoEl;
       if (!v) return;
+      const detach = () => {
+        v.removeEventListener('loadedmetadata', markReady);
+        v.removeEventListener('playing', markReady);
+        v.removeEventListener('resize', markReady);
+        if (detachVideoReadyListeners === detach) detachVideoReadyListeners = null;
+      };
       const markReady = () => {
-        if (closed || attemptId !== streamAttemptId || !stream || !videoEl) return;
+        if (closed || sid !== sessionId || attemptId !== streamAttemptId || !stream || !videoEl) {
+          detach();
+          return;
+        }
         if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
           liveReady = true;
           statusInfo = null;
-          videoEl.removeEventListener('loadedmetadata', markReady);
-          videoEl.removeEventListener('playing', markReady);
-          videoEl.removeEventListener('resize', markReady);
+          detach();
         }
       };
+      detachVideoReadyListeners = detach;
       v.addEventListener('loadedmetadata', markReady);
       v.addEventListener('playing', markReady);
       v.addEventListener('resize', markReady);
       await v.play().catch(() => {});
+      if (closed || sid !== sessionId || attemptId !== streamAttemptId) {
+        detach();
+        return;
+      }
       markReady();
     } catch (error) {
-      if (closed || attemptId !== streamAttemptId) return;
+      if (closed || sid !== sessionId || attemptId !== streamAttemptId) return;
       stopStream();
       liveActive = false;
       const name = error instanceof Error ? error.name : '';
@@ -358,12 +378,14 @@
       }
     }
 
+    const sid = sessionId;
     recordChunks = [];
     recorder = rec;
     recording = true;
     recordStartMs = Date.now();
     recTimeText = '0:00';
     recordTimer = setInterval(() => {
+      if (sid !== sessionId) return;
       recTimeText = formatDuration((Date.now() - recordStartMs) / 1000);
     }, 250);
 
@@ -373,12 +395,18 @@
     });
 
     rec.ondataavailable = (event) => {
+      if (sid !== sessionId) return;
       if (event.data && event.data.size > 0) recordChunks.push(event.data);
     };
     rec.onerror = () => {
+      if (sid !== sessionId) return;
       overlays.showToast('Video recording failed. Try again.', 'error');
     };
     rec.onstop = () => {
+      if (sid !== sessionId) {
+        resolvePending!();
+        return;
+      }
       if (recordTimer) {
         clearInterval(recordTimer);
         recordTimer = null;
@@ -433,11 +461,12 @@
     const height = videoEl.videoHeight;
     if (!width || !height) return;
 
+    const sid = sessionId;
     capturing = true;
     flashActive = true;
     requestAnimationFrame(() => {
       setTimeout(() => {
-        flashActive = false;
+        if (sid === sessionId) flashActive = false;
       }, 40);
     });
     try {
@@ -464,7 +493,7 @@
 
     try {
       const blob = await captureWork;
-      if (closed) return;
+      if (closed || sid !== sessionId) return;
       if (!blob) {
         overlays.showToast('Could not capture photo. Try again.', 'error');
         return;
@@ -475,34 +504,36 @@
       const file = new File([blob], filename, { type: 'image/jpeg', lastModified: Date.now() });
       addCapturedFiles([file], 'photo');
     } finally {
-      pendingCapture = null;
-      capturing = false;
+      if (sid === sessionId) {
+        pendingCapture = null;
+        capturing = false;
+      }
     }
   }
 
   async function close(commit: boolean, force = false) {
     if (closed || closing) return;
+    closing = true;
+    const sid = sessionId;
     if (recording) {
       stopRecording();
       if (pendingRecording) await pendingRecording;
     }
+    if (closed || sid !== sessionId) return;
     if (!commit && !force && shots.length > 0) {
       const n = shots.length;
-      if (!window.confirm(`Discard ${n} item${n === 1 ? '' : 's'} captured?`)) return;
+      if (!window.confirm(`Discard ${n} item${n === 1 ? '' : 's'} captured?`)) {
+        if (sid === sessionId) closing = false;
+        return;
+      }
+      if (closed || sid !== sessionId) return;
     }
-    closing = true;
     if (commit && pendingCapture) await pendingCapture;
+    if (closed || sid !== sessionId) return;
 
     const files = commit ? shots.map((s) => s.file) : [];
     const callback = activeSession?.onDone;
-    for (const shot of shots) URL.revokeObjectURL(shot.previewUrl);
-    shots = [];
-    previewIndex = null;
-    closed = true;
-    closing = false;
-    activeSession = null;
-    stopStream();
-    document.body.classList.remove('camera-open');
+    cleanupSession();
     overlays.closeMultiShotCamera();
 
     if (commit && files.length > 0 && callback) {
@@ -520,6 +551,7 @@
   }
 
   function cleanupSession() {
+    sessionId += 1;
     for (const shot of shots) URL.revokeObjectURL(shot.previewUrl);
     shots = [];
     previewIndex = null;
@@ -527,6 +559,15 @@
     closing = false;
     activeSession = null;
     wasLiveBeforeHide = false;
+    recordChunks = [];
+    pendingCapture = null;
+    pendingRecording = null;
+    liveActive = false;
+    statusInfo = null;
+    hasMultipleCameras = false;
+    capturing = false;
+    flashActive = false;
+    recTimeText = '0:00';
     stopStream();
     document.body.classList.remove('camera-open');
   }
@@ -550,6 +591,7 @@
       return;
     }
 
+    sessionId += 1;
     activeSession = nextConfig;
     closed = false;
     closing = false;
@@ -561,7 +603,7 @@
     mode = startMode;
     aspect = appState.cameraAspect;
     document.body.classList.add('camera-open');
-    requestAnimationFrame(() => void startStream());
+    void startStream();
   }
 
   function handleDocumentKeydown(event: KeyboardEvent) {
@@ -893,7 +935,7 @@
         <button
           type="button"
           class="camera-done-btn"
-          disabled={shots.length === 0 || recording}
+          disabled={shots.length === 0 || recording || closing}
           onclick={() => void close(true, true)}
         >{shots.length > 0 ? `Done (${shots.length})` : 'Done'}</button>
       </div>
