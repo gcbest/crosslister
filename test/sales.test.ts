@@ -928,3 +928,95 @@ test('a successful platform sale check clears stale sync-check and active-check 
   assert.ok(!keys.includes('sync-check:ebay'));
   assert.ok(keys.includes('sync-check:mercari'));
 });
+
+test('status sync checks Chrome seller session for sign-in-blocked items and clears Needs You once signed back in', async (t) => {
+  const h = await harness(t, {}, [
+    // Sign-in blocked on eBay (no URL, pre-form verification gate) — should clear once signed in
+    makeListing({
+      id: 'signin-blocked',
+      platforms: {
+        ebay: platform('needs_human', {
+          attempts: 1,
+          detail: 'eBay verification page (Sign in or Register | eBay)',
+        }),
+        mercari: platform('published', { url: 'https://www.mercari.com/us/item/m22222222222/', platformItemId: 'm22222222222' }),
+      },
+    }),
+    // Non-auth needs_human (e.g. half-done draft with URL) — must NOT be cleared by session check
+    makeListing({
+      id: 'non-auth-needs-human',
+      platforms: {
+        ebay: platform('needs_human', {
+          attempts: 1,
+          url: 'https://www.ebay.com/lstng?draftId=123',
+          detail: 'Missing required item specifics',
+        }),
+        mercari: platform('published', { url: 'https://www.mercari.com/us/item/m33333333333/', platformItemId: 'm33333333333' }),
+      },
+    }),
+  ]);
+
+  h.browser.onActiveListings = () => ({ status: 'ok', items: [] });
+
+  // 1. Still signed out in Chrome -> keeps needs_human and reports it in sync summary
+  h.browser.onCheckSellerSession = () => ({
+    status: 'needs_human',
+    detail: 'eBay verification page (Sign in or Register | eBay)',
+  });
+  h.app.syncStatusNow();
+  await h.app.idle();
+  assert.equal(h.listing('signin-blocked').platforms.ebay?.status, 'needs_human');
+  assert.equal(h.listing('non-auth-needs-human').platforms.ebay?.status, 'needs_human');
+  assert.match(h.posts.items.at(-1)!.text, /still needs sign-in in Chrome/);
+
+  // 2. Signed back in -> clears sign-in-blocked item to pending (attempts=0, detail cleared), leaves non-auth intact
+  h.browser.onCheckSellerSession = () => ({ status: 'signed_in' });
+  h.app.syncStatusNow();
+  await h.app.idle();
+
+  const cleared = h.listing('signin-blocked').platforms.ebay!;
+  assert.equal(cleared.status, 'pending');
+  assert.equal(cleared.attempts, 0);
+  assert.equal(cleared.detail, undefined);
+  assert.equal(cleared.preFormGate, undefined);
+  assert.equal(h.listing('non-auth-needs-human').platforms.ebay?.status, 'needs_human');
+  assert.match(h.posts.items.at(-1)!.text, /1 sign-in block\(s\) cleared/);
+  assert.equal(h.posts.said(/Signed back in to eBay — cleared "Needs You" status/), 1);
+
+  // 3. Once cleared, subsequent sync does not run checkSellerSession again
+  const sessionCallsBefore = h.browser.calls.filter((c) => c === 'session ebay').length;
+  await h.app.syncStatus();
+  const sessionCallsAfter = h.browser.calls.filter((c) => c === 'session ebay').length;
+  assert.equal(sessionCallsAfter, sessionCallsBefore);
+});
+
+test('retrying a needs_human platform clears stale detail immediately while publishing', async (t) => {
+  const h = await harness(t, {}, [
+    makeListing({
+      id: 'retry-clear-detail',
+      platforms: {
+        ebay: platform('needs_human', {
+          attempts: 1,
+          detail: 'eBay verification page (Sign in or Register | eBay)',
+        }),
+        mercari: platform('published', { url: 'https://www.mercari.com/us/item/m44444444444/', platformItemId: 'm44444444444' }),
+      },
+    }),
+  ]);
+
+  let detailWhilePublishing: string | undefined = 'not-checked';
+  let preFormGateWhilePublishing: boolean | undefined;
+  h.browser.onPublish = (listing) => {
+    detailWhilePublishing = listing.platforms.ebay?.detail;
+    preFormGateWhilePublishing = listing.platforms.ebay?.preFormGate;
+    return { status: 'draft', url: 'https://www.ebay.com/mys/drafts' };
+  };
+
+  await h.app.publishListing('retry-clear-detail', { platforms: ['ebay'], mode: 'draft' });
+  await h.app.idle();
+
+  assert.equal(detailWhilePublishing, undefined, 'stale sign-in detail should be cleared before publish runs');
+  assert.equal(preFormGateWhilePublishing, true, 'preFormGate should be preserved for fast direct-publisher retry');
+  assert.equal(h.listing('retry-clear-detail').platforms.ebay?.status, 'draft');
+  assert.equal(h.listing('retry-clear-detail').platforms.ebay?.preFormGate, undefined);
+});

@@ -5,7 +5,7 @@ import { App } from './app.ts';
 import { BrowseClient } from './browse-client.ts';
 import { OpencodeBrowser } from './browser.ts';
 import { ConfigError, loadConfig, loadEnvFile, PROJECT_ROOT } from './config.ts';
-import { createDecisionPublishers } from './decision-publisher.ts';
+import { checkSellerSessionViaBrowse, createDecisionPublishers } from './decision-publisher.ts';
 import { OpencodeDraftWriter } from './draft.ts';
 import { EbayApiClient } from './ebay-api.ts';
 import { findBrowseBin, findEbaySoldCompViaBrowse } from './ebay-comp.ts';
@@ -203,6 +203,11 @@ async function main(): Promise<void> {
           ebay: () => listEbayActiveListingsViaBrowse({ timeoutMs: config.compTimeoutMs, selectorStore, log }),
           mercari: () => listMercariActiveListingsViaBrowse({ timeoutMs: config.compTimeoutMs, selectorStore, log }),
           etsy: () => listEtsyActiveListingsViaBrowse({ timeoutMs: config.compTimeoutMs, selectorStore, log }),
+        },
+        sessionCheckers: {
+          ebay: () => checkSellerSessionViaBrowse('ebay', { log }),
+          mercari: () => checkSellerSessionViaBrowse('mercari', { log }),
+          etsy: () => checkSellerSessionViaBrowse('etsy', { log }),
         },
         ...(ebayApi ? { directDelisters: { ebay: (listing) => ebayApi.delist(listing) } } : {}),
         directPublishers,

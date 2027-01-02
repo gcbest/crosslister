@@ -119,6 +119,8 @@ export interface PlatformState {
   url?: string;
   platformItemId?: string;
   detail?: string;
+  /** True when the last attempt stopped at a login/verification gate before touching the listing form. */
+  preFormGate?: boolean;
   publishedAt?: string;
   delistedAt?: string;
   uploadedPhotoCount?: number;
@@ -208,6 +210,13 @@ export interface PublishResult {
   url?: string;
   platformItemId?: string;
   detail?: string;
+  /** True when the attempt stopped at a login/verification gate before touching the listing form. */
+  preFormGate?: boolean;
+}
+
+export interface SellerSessionResult {
+  status: 'signed_in' | 'needs_human' | 'error';
+  detail?: string;
 }
 
 export interface SalesResult {
@@ -263,6 +272,8 @@ export interface BrowserAgent {
   checkSales(platform: Platform): Promise<SalesResult>;
   /** Lists currently active/for-sale listings on a marketplace. Read-only. */
   listActiveListings(platform: Platform): Promise<ActiveListingsResult>;
+  /** Checks whether the browser is signed in to a marketplace's seller flow (read-only). */
+  checkSellerSession?(platform: Platform): Promise<SellerSessionResult>;
   delist(listing: Listing, platform: Platform): Promise<DelistResult>;
   /** Reads one existing listing. Read-only: changes nothing on the site. */
   importListing(url: string, platform: Platform): Promise<ImportResult>;

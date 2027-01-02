@@ -24,6 +24,7 @@ import type {
   PublishMode,
   PublishResult,
   SalesResult,
+  SellerSessionResult,
   SoldComp,
   UpdateResult,
 } from '../src/types.ts';
@@ -151,6 +152,7 @@ export class FakeBrowser implements BrowserAgent {
   onUpdate: (listing: Listing, on: Platform, newPhotos: string[]) => UpdateResult | Promise<UpdateResult> = () => ({ status: 'updated' });
   onSales: (on: Platform) => SalesResult | Promise<SalesResult> = () => ({ status: 'ok', items: [] });
   onActiveListings: (on: Platform) => ActiveListingsResult | Promise<ActiveListingsResult> = () => ({ status: 'ok', items: [] });
+  onCheckSellerSession?: (on: Platform) => SellerSessionResult | Promise<SellerSessionResult>;
   onDelist: (listing: Listing, on: Platform) => DelistResult | Promise<DelistResult> = () => ({ status: 'delisted' });
   /** By default the listing is live, with the details of DRAFT and two photos. */
   onImport: (url: string, on: Platform) => ImportResult | Promise<ImportResult> = (url, on) => importedListing(url, on);
@@ -169,6 +171,11 @@ export class FakeBrowser implements BrowserAgent {
   }
   listActiveListings(on: Platform): Promise<ActiveListingsResult> {
     return this.#record(`active ${on}`, () => this.onActiveListings(on));
+  }
+  checkSellerSession(on: Platform): Promise<SellerSessionResult> {
+    const handler = this.onCheckSellerSession;
+    if (!handler) return Promise.resolve({ status: 'error', detail: 'no session checker configured' });
+    return this.#record(`session ${on}`, () => handler(on));
   }
   delist(listing: Listing, on: Platform): Promise<DelistResult> {
     return this.#record(`delist ${on} ${listing.id}`, () => this.onDelist(listing, on));

@@ -21,16 +21,38 @@ import {
   weightForCarrierInputs,
 } from './shipping.ts';
 import { priceForPlatform } from './types.ts';
-import type { Draft, Listing, Logger, Platform, PublishMode, PublishResult, ShippingTier } from './types.ts';
+import type {
+  Draft,
+  Listing,
+  Logger,
+  Platform,
+  PublishMode,
+  PublishResult,
+  SellerSessionResult,
+  ShippingTier,
+} from './types.ts';
 import { listingLink } from './urls.ts';
 
 const EBAY_ALLOWED_ORIGINS = ['ebay.com', '*.ebay.com', 'www.ebay.com'];
 const MERCARI_ALLOWED_ORIGINS = ['mercari.com', '*.mercari.com', 'www.mercari.com'];
+const ETSY_ALLOWED_ORIGINS = ['etsy.com', '*.etsy.com', 'www.etsy.com'];
 const EBAY_PRELIST_URL = 'https://www.ebay.com/sl/prelist/home?sr=shListingsCTA';
 const MERCARI_SELL_URL = 'https://www.mercari.com/sell/';
+const ETSY_CREATE_URL = 'https://www.etsy.com/your/shops/me/tools/listings/create';
 
 const UPSELL_OR_GATE_PATTERN =
   /\b(sign in|log in|verify your(?:self| identity)|two-factor|2-step|security code|captcha|robot|pardon our interruption|checking your browser|accept new terms|billing agreement|seller agreement|payout method)\b/i;
+
+const SIGN_IN_GATE_DETAIL_PATTERN =
+  /\b(sign in|log in|login|verification page|verify your(?:self| identity)|two-factor|2-step|security code|captcha|pardon our interruption|checking your browser|security measure)\b/i;
+
+const SIGN_IN_URL_PATTERN = /\/(signin|login|auth|account\/signin|splashui\/captcha|challenge|verify|security)/i;
+const SIGN_IN_TITLE_PATTERN = /\b(sign in|log in|register|verify|captcha|security measure|pardon our interruption)\b/i;
+
+/** True when a `needs_human` detail string describes a login/verification gate rather than a listing-form issue. */
+export function isSignInGateDetail(detail?: string): boolean {
+  return Boolean(detail && SIGN_IN_GATE_DETAIL_PATTERN.test(detail));
+}
 
 export type DirectPublishOutcome =
   | { outcome: 'done'; result: PublishResult }
@@ -123,10 +145,73 @@ function defaultWeightForTier(tier: ShippingTier): { lbs: string; oz: string } {
 function shouldDeferToAgent(listing: Listing, platform: Platform): string | null {
   if (!listing.draft) return 'listing has no draft';
   const state = listing.platforms[platform];
-  if ((state?.attempts ?? 0) > 1 || state?.url || state?.photosDirty) {
+  const preFormOnly = Boolean(
+    !state?.url &&
+      !state?.platformItemId &&
+      (state?.preFormGate || (state?.status === 'needs_human' && isSignInGateDetail(state.detail))),
+  );
+  if ((!preFormOnly && (state?.attempts ?? 0) > 1) || state?.url || state?.photosDirty) {
     return 'earlier attempt or existing draft URL present; deferring duplicate check to browser agent';
   }
   return null;
+}
+
+export interface SellerSessionCheckOptions {
+  bin?: string;
+  run?: BrowseCommandRunner;
+  log?: Logger;
+}
+
+/**
+ * Checks whether the user's Chrome profile is signed in to a marketplace's seller listing page.
+ * Read-only: opens a temporary tab, checks for a sign-in/verification redirect, and always closes the tab.
+ */
+export async function checkSellerSessionViaBrowse(
+  platform: Platform,
+  options: SellerSessionCheckOptions = {},
+): Promise<SellerSessionResult> {
+  const target =
+    platform === 'ebay'
+      ? { url: EBAY_PRELIST_URL, allowedOrigins: EBAY_ALLOWED_ORIGINS, label: 'eBay' }
+      : platform === 'mercari'
+        ? { url: MERCARI_SELL_URL, allowedOrigins: MERCARI_ALLOWED_ORIGINS, label: 'Mercari' }
+        : { url: ETSY_CREATE_URL, allowedOrigins: ETSY_ALLOWED_ORIGINS, label: 'Etsy' };
+
+  let browse: BrowseClient;
+  try {
+    browse = new BrowseClient({ bin: options.bin, run: options.run, log: options.log });
+  } catch (error) {
+    return { status: 'error', detail: error instanceof Error ? error.message : String(error) };
+  }
+
+  const tabGroup = makeBrowseTabGroup(`${platform}-auth`);
+  let tab: number | string | undefined;
+  try {
+    const nav = await browse.navigate({
+      url: target.url,
+      group: tabGroup,
+      allowedOrigins: target.allowedOrigins,
+    });
+    tab = nav.tab;
+    await browse.waitFor(tab, { load: 'settle', timeout: 12_000 }).catch(() => undefined);
+    const meta = await readPageMeta(browse, tab);
+    const gate = detectSecurityGate({ url: meta.url, title: meta.title, bodySnippet: meta.bodySnippet, cards: [] });
+    if (gate) return { status: 'needs_human', detail: gate };
+    if (SIGN_IN_URL_PATTERN.test(meta.url) || SIGN_IN_TITLE_PATTERN.test(meta.title)) {
+      return { status: 'needs_human', detail: `${target.label} sign-in required (${meta.title || meta.url})` };
+    }
+    return { status: 'signed_in' };
+  } catch (error) {
+    if (error instanceof BrowseCliError && error.disconnected) {
+      return { status: 'error', detail: error.message };
+    }
+    return { status: 'error', detail: error instanceof Error ? error.message : String(error) };
+  } finally {
+    if (tab !== undefined) {
+      const closed = await browse.closeGroup(tabGroup).catch(() => false);
+      if (!closed) await browse.closeTabs([tab]).catch(() => undefined);
+    }
+  }
 }
 
 async function sleep(ms: number): Promise<void> {
@@ -238,7 +323,7 @@ export async function publishMercariWithDecisions(
     const gate = await detectGateOrWall(initialMeta, options.decisions, 'Mercari', mode);
     if (gate) {
       keepTabOpen = true;
-      return { outcome: 'done', result: { status: 'needs_human', detail: gate } };
+      return { outcome: 'done', result: { status: 'needs_human', detail: gate, preFormGate: true } };
     }
 
     let snap = parseSnapshot(await browse.snapshot(tab));
@@ -1288,7 +1373,7 @@ export async function publishEbayWithDecisions(
     const gate = await detectGateOrWall(meta, options.decisions, 'eBay', mode);
     if (gate) {
       keepTabOpen = true;
-      return { outcome: 'done', result: { status: 'needs_human', detail: gate } };
+      return { outcome: 'done', result: { status: 'needs_human', detail: gate, preFormGate: true } };
     }
 
     let snap = parseSnapshot(await browse.snapshot(tab));

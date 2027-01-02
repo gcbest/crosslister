@@ -41,6 +41,7 @@ import type {
   PublishMode,
   PublishResult,
   SalesResult,
+  SellerSessionResult,
   SoldComp,
   SoldItem,
   UpdateResult,
@@ -81,6 +82,8 @@ export interface OpencodeBrowserOptions {
   apiActiveListingCheckers?: Partial<Record<Platform, () => Promise<ActiveListingsResult>>>;
   /** Optional direct active-listings readers (e.g. via `browse` CLI) that avoid browser-LLM calls; falls back to LLM on DOM errors. */
   activeListingCheckers?: Partial<Record<Platform, () => Promise<ActiveListingsResult>>>;
+  /** Optional direct seller-session checkers (e.g. via `browse` CLI) used to verify whether Chrome is signed back in. */
+  sessionCheckers?: Partial<Record<Platform, () => Promise<SellerSessionResult>>>;
   /** Optional official API delisters; falls back to browser agent only when returning `{ outcome: 'fallback' }`. */
   directDelisters?: Partial<Record<Platform, DirectDelisterFn>>;
   /** Optional direct publishers (e.g. `browse` CLI + Gemini Decision 2); falls back cleanly to browser agent on unhandled layouts/quota. */
@@ -277,6 +280,19 @@ export class OpencodeBrowser implements BrowserAgent {
       await this.#tryHealSelectors(platform, 'active', parsed.items);
     }
     return parsed;
+  }
+
+  async checkSellerSession(platform: Platform): Promise<SellerSessionResult> {
+    const checker = this.#options.sessionCheckers?.[platform];
+    if (!checker) return { status: 'error', detail: `No seller session checker configured for ${PLATFORM_NAMES[platform]}` };
+    await this.#pace(platform);
+    try {
+      return await checker();
+    } catch (error) {
+      return { status: 'error', detail: error instanceof Error ? error.message : String(error) };
+    } finally {
+      this.#lastSiteRun.set(platform, Date.now());
+    }
   }
 
   async delist(listing: Listing, platform: Platform): Promise<DelistResult> {

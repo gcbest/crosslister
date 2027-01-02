@@ -1,3 +1,4 @@
+import { isSignInGateDetail } from './decision-publisher.ts';
 import { platformLines } from './messages.ts';
 import {
   DEFAULT_PLATFORMS,
@@ -63,6 +64,10 @@ export class Publisher {
         const unfinished = ['pending', 'needs_human', 'error'].includes(state.status);
         const promote = !retry && mode === 'live' && state.status === 'draft';
         if (!unfinished && !promote) continue;
+        if (state.status === 'needs_human' && !state.url && !state.platformItemId && isSignInGateDetail(state.detail)) {
+          state.preFormGate = true;
+        }
+        delete state.detail;
         state.status = 'queued';
         claimed.push(platform);
       }
@@ -86,7 +91,10 @@ export class Publisher {
             if (!state || state.status !== 'queued') return;
             start = current.status === 'publishing' && !current.cancelRequested;
             set(state, start ? 'publishing' : 'pending');
-            if (start) state.attempts += 1;
+            if (start) {
+              delete state.detail;
+              state.attempts += 1;
+            }
           });
           if (!start) return;
           let result: PublishResult;
@@ -218,6 +226,8 @@ function applyResult(listing: Listing, platform: Platform, result: PublishResult
   if (!state) return;
   set(state, result.status);
   state.detail = result.detail;
+  if (result.preFormGate) state.preFormGate = true;
+  else delete state.preFormGate;
   // Keep what an earlier attempt learned: it is how a retry finds the existing draft.
   if (result.url) state.url = result.url;
   if (result.platformItemId) state.platformItemId = result.platformItemId;

@@ -179,7 +179,7 @@
           </div>
         {/if}
 
-        {#if pState?.detail}
+        {#if pState?.detail && status !== 'queued' && status !== 'publishing'}
           <div class="platform-detail">{pState.detail}</div>
         {/if}
         {#if pState?.update}

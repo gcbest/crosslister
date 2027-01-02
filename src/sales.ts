@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { isSignInGateDetail } from './decision-publisher.ts';
 import { formatPrice, listingTitle } from './messages.ts';
 import { externalSaleKey, isSyncEligiblePlatform, matchActiveListings, matchExternalListing, matchSoldItem, saleKey } from './matching.ts';
 import type { AlertNotification, AlertNotifier, AlertSeverity } from './notifications.ts';
@@ -25,6 +26,7 @@ import type {
   Platform,
   Poster,
   SalesResult,
+  SellerSessionResult,
   SoldItem,
 } from './types.ts';
 import { itemIdFromUrl, normalizeItemId, platformUrl } from './urls.ts';
@@ -250,6 +252,7 @@ export class SalesMonitor {
               change.promoted = true;
               state.status = 'published';
               state.detail = undefined;
+              delete state.preFormGate;
               state.publishedAt ??= now;
               state.uploadedPhotoCount ??= Math.min(current.photos.length, getPlatform(platform).maxPhotos);
               if (liveUrl) state.url = liveUrl;
@@ -321,8 +324,54 @@ export class SalesMonitor {
         );
       }
 
+      const signInBlocked = store.all().filter((listing) => isSignInBlockedPlatform(listing, platform));
+      let clearedSignInCount = 0;
+      let stillNeedsSignIn = false;
+      if (signInBlocked.length > 0 && browser.checkSellerSession) {
+        let session: SellerSessionResult;
+        try {
+          session = await queue.run(() => browser.checkSellerSession!(platform));
+        } catch (error) {
+          session = { status: 'error', detail: error instanceof Error ? error.message : String(error) };
+        }
+        log(`status sync ${platform} session: ${session.status}${session.detail ? ` (${session.detail})` : ''}`);
+        if (session.status === 'signed_in') {
+          for (const blocked of signInBlocked) {
+            let cleared = false;
+            let updatedBlocked: Listing | undefined;
+            try {
+              updatedBlocked = await store.update(blocked.id, (current) => {
+                if (!isSignInBlockedPlatform(current, platform)) return;
+                const state = current.platforms[platform];
+                if (!state) return;
+                state.status = 'pending';
+                state.attempts = 0;
+                delete state.detail;
+                delete state.preFormGate;
+                state.updatedAt = now;
+                cleared = true;
+              });
+            } catch (error) {
+              log(`status sync ${platform} ${blocked.id} sign-in clear failed: ${error instanceof Error ? error.message : String(error)}`);
+              continue;
+            }
+            if (cleared && updatedBlocked) {
+              clearedSignInCount += 1;
+              await this.#say(
+                `Signed back in to ${name} — cleared "Needs You" status for "${listingTitle(updatedBlocked)}". Ready to Save Drafts or Publish Live.`,
+                updatedBlocked.id,
+              );
+            }
+          }
+        } else if (session.status === 'needs_human') {
+          stillNeedsSignIn = true;
+        }
+      }
+
       const extras = [
         backfilledCount > 0 ? `${backfilledCount} link(s) updated` : '',
+        clearedSignInCount > 0 ? `${clearedSignInCount} sign-in block(s) cleared` : '',
+        stillNeedsSignIn ? 'still needs sign-in in Chrome' : '',
         plan.ambiguous.length > 0 ? `${plan.ambiguous.length} need review` : '',
       ]
         .filter(Boolean)
@@ -1016,6 +1065,17 @@ export class SalesMonitor {
 function isOnSite(listing: Listing, platform: Platform): boolean {
   const status = listing.platforms[platform]?.status;
   return status === 'published' || status === 'draft';
+}
+
+function isSignInBlockedPlatform(listing: Listing, platform: Platform): boolean {
+  if (['sold', 'delisted', 'cancelled', 'drafting', 'publishing'].includes(listing.status) || !listing.draft) {
+    return false;
+  }
+  const state = listing.platforms[platform];
+  if (!state || state.status !== 'needs_human' || state.delist || state.url || state.platformItemId) {
+    return false;
+  }
+  return Boolean(state.preFormGate || isSignInGateDetail(state.detail));
 }
 
 function mayBeOnSite(listing: Listing, platform: Platform): boolean {

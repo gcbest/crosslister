@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BrowseClient, findNode, findSectionNodes, parseSnapshot, selectRunTabsToClose } from '../src/browse-client.ts';
-import { buildItemDecisionInput, publishEbayWithDecisions, publishMercariWithDecisions } from '../src/decision-publisher.ts';
+import {
+  buildItemDecisionInput,
+  checkSellerSessionViaBrowse,
+  publishEbayWithDecisions,
+  publishMercariWithDecisions,
+} from '../src/decision-publisher.ts';
 import type { BrowseCommandRunner } from '../src/ebay-comp.ts';
 import { DecisionsRateLimitError } from '../src/gemini-decisions.ts';
 import type { BatchDecisionResult, DecisionsClient, PageStateClassification } from '../src/gemini-decisions.ts';
@@ -2588,4 +2593,93 @@ test('publishEbayWithDecisions handles unrelated prelist dialogs, non-dialog Con
     !findQueries.some((q) => /primary service|shipping service|usps|ups|fedex/i.test(q)),
     `expected no wasted shipping find queries when More options is already visible, got: ${JSON.stringify(findQueries)}`,
   );
+});
+
+test('checkSellerSessionViaBrowse detects sign-in redirect vs signed-in prelist page and closes its temp tab', async () => {
+  const makeRunner = (meta: { url: string; title: string; bodySnippet: string }) => {
+    let closedGroup: string | undefined;
+    const runner: BrowseCommandRunner = async (_bin, args) => {
+      const cmd = args[0]!;
+      const payload = JSON.parse(args[2] ?? '{}') as Record<string, unknown>;
+      if (cmd === 'navigate') return { code: 0, stdout: JSON.stringify({ tab: 42 }), stderr: '' };
+      if (cmd === 'wait') return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+      if (cmd === 'eval') return { code: 0, stdout: JSON.stringify({ value: meta }), stderr: '' };
+      if (cmd === 'tabs' && payload['action'] === 'close') {
+        closedGroup = String(payload['group'] ?? '');
+        return { code: 0, stdout: JSON.stringify({ closed: 1 }), stderr: '' };
+      }
+      return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    };
+    return { runner, getClosedGroup: () => closedGroup };
+  };
+
+  const gated = makeRunner({
+    url: 'https://signin.ebay.com/ws/eBayISAPI.dll?SignIn',
+    title: 'Sign in or Register | eBay',
+    bodySnippet: 'Sign in to eBay',
+  });
+  const gatedRes = await checkSellerSessionViaBrowse('ebay', { bin: '/fake/browse', run: gated.runner });
+  assert.equal(gatedRes.status, 'needs_human');
+  assert.match(gatedRes.detail ?? '', /Sign in or Register/);
+  assert.match(gated.getClosedGroup() ?? '', /^cl-ebay-auth-/);
+
+  const signedIn = makeRunner({
+    url: 'https://www.ebay.com/sl/prelist/home?sr=shListingsCTA',
+    title: 'Start your listing | eBay',
+    bodySnippet: 'Tell us what you are selling',
+  });
+  const okRes = await checkSellerSessionViaBrowse('ebay', { bin: '/fake/browse', run: signedIn.runner });
+  assert.equal(okRes.status, 'signed_in');
+  assert.match(signedIn.getClosedGroup() ?? '', /^cl-ebay-auth-/);
+});
+
+test('publishEbayWithDecisions marks initial sign-in gate as preFormGate and does not defer retry to browser agent', async () => {
+  const runner: BrowseCommandRunner = async (_bin, args) => {
+    const cmd = args[0]!;
+    if (cmd === 'navigate') return { code: 0, stdout: JSON.stringify({ tab: 99 }), stderr: '' };
+    if (cmd === 'wait') return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+    if (cmd === 'eval') {
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          value: {
+            url: 'https://signin.ebay.com/ws/eBayISAPI.dll?SignIn',
+            title: 'Sign in or Register | eBay',
+            bodySnippet: 'Sign in to your account',
+          },
+        }),
+        stderr: '',
+      };
+    }
+    return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+  };
+
+  // Attempt 1 hits login gate -> preFormGate: true
+  const first = await publishEbayWithDecisions(freshListing(), 'draft', ['/tmp/01.jpg'], {
+    decisions: fakeDecisions(),
+    bin: '/fake/browse',
+    run: runner,
+    includeCoverPhoto: false,
+    settleDelayMs: 0,
+  });
+  assert.equal(first.outcome, 'done');
+  assert.equal(first.result.status, 'needs_human');
+  assert.equal(first.result.preFormGate, true);
+
+  // Attempt 2 with attempts=2 and preFormGate=true is NOT deferred to browser agent
+  const retryItem = freshListing({
+    platforms: {
+      ebay: platform('publishing', { attempts: 2, preFormGate: true }),
+      mercari: platform('pending'),
+    },
+  });
+  const second = await publishEbayWithDecisions(retryItem, 'draft', ['/tmp/01.jpg'], {
+    decisions: fakeDecisions(),
+    bin: '/fake/browse',
+    run: runner,
+    includeCoverPhoto: false,
+    settleDelayMs: 0,
+  });
+  assert.equal(second.outcome, 'done', 'should run direct publisher instead of deferring to browser agent');
+  assert.equal(second.result.status, 'needs_human');
 });
