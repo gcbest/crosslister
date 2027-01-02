@@ -439,9 +439,23 @@ async function main(): Promise<void> {
     await snap('01-mobile-home.png');
     results.push(...(await checkLayout(cdp, 'mobile-home')));
 
-    // Navigate to sample listing detail view and scroll to the photos card
-    await cdp.eval(`location.hash = '#/listing/${listingId}';`);
+    // Scroll down on home view, open the listing detail page, and verify it starts at the top
+    const scrolledHomeY = await cdp.eval<number>(`(() => {
+      const region = document.getElementById('home-list-region');
+      if (region) region.style.minHeight = '1800px';
+      window.scrollTo(0, 600);
+      return Math.round(window.scrollY);
+    })()`);
+    await cdp.eval(`document.querySelector('.listing-card-main')?.click();`);
     await waitFor(() => cdp!.eval<boolean>(`document.querySelectorAll('.photo-tile').length === 3`), 'detail photo grid');
+    const detailScrollY = await cdp.eval<number>(`Math.round(window.scrollY)`);
+    results.push({
+      name: 'mobile-detail opens at top',
+      ok: scrolledHomeY >= 400 && detailScrollY === 0,
+      detail: `homeScrollY=${scrolledHomeY}, detailScrollY=${detailScrollY}`,
+    });
+
+    // Scroll to the photos card on detail view
     await cdp.eval(`document.getElementById('photos-card')?.scrollIntoView({ block: 'center' });`);
     await new Promise((r) => setTimeout(r, 300));
     await snap('02-mobile-detail-photos.png');

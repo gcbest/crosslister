@@ -17,6 +17,27 @@
   const showOffline = $derived(appState.screen === 'offline');
   const showLogin = $derived(appState.screen === 'login');
   const showApp = $derived(appState.screen === 'app');
+  const hasConfig = $derived(appState.config !== null);
+  const routeKey = $derived(
+    appState.route.name === 'detail'
+      ? `detail:${appState.route.id}`
+      : appState.route.name === 'new'
+        ? `new:${appState.route.templateId ?? ''}`
+        : 'home',
+  );
+
+  let lastRouteKey: string | null = null;
+
+  $effect(() => {
+    if (!showApp || !hasConfig) {
+      lastRouteKey = null;
+      return;
+    }
+    const key = routeKey;
+    if (key === lastRouteKey) return;
+    lastRouteKey = key;
+    window.scrollTo(0, 0);
+  });
 
   function onHashChange() {
     overlays.closeAllOverlays();
