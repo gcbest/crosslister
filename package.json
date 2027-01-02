@@ -7,17 +7,21 @@
   "engines": {
     "node": ">=26"
   },
+  "packageManager": "pnpm@11.21.0",
   "scripts": {
     "start": "node src/index.ts",
     "check": "node src/index.ts --check",
     "test": "node --test \"test/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
+    "ci": "pnpm install --frozen-lockfile",
+    "audit": "pnpm audit",
     "build:ui": "vite build",
+    "build:ui:isolated": "scripts/build-ui-isolated.sh",
     "dev:ui": "vite build --watch",
     "check:ui": "svelte-check --tsconfig ./tsconfig.ui.json",
-    "reload-ui": "npm run build:ui && scripts/launchd.sh reload-ui",
+    "reload-ui": "pnpm run build:ui && scripts/launchd.sh reload-ui",
     "optimize-photos": "node scripts/optimize-photos.ts",
-    "verify-ui": "npm run build:ui && node scripts/verify-ui.ts"
+    "verify-ui": "pnpm run build:ui && node scripts/verify-ui.ts"
   },
   "devDependencies": {
     "@sveltejs/ts-content-mapper": "0.2.2",

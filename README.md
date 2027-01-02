@@ -33,7 +33,7 @@ node src/index.ts
      cloudflared tunnel --url http://127.0.0.1:3000
      ```
 
-Run `npm run check` to verify the setup: configuration, opencode and its agents, OpenCode Browse, Web UI posture, and optional Gmail IMAP. It changes nothing, and exits with 1 if something has to be fixed. Local checks also run at every start and log what they find.
+Run `pnpm run check` to verify the setup: configuration, opencode and its agents, OpenCode Browse, Web UI posture, and optional Gmail IMAP. It changes nothing, and exits with 1 if something has to be fixed. Local checks also run at every start and log what they find.
 
 For a first run, keep `PUBLISH_MODE=draft` and set `AUTO_DELIST_DRY_RUN=true`: detected sales are only reported, while manual `sold`, `delist`, and `retry` actions still work for real.
 
@@ -46,7 +46,7 @@ scripts/launchd.sh reload-ui    # hot-reload Web UI files without restarting
 scripts/launchd.sh uninstall
 ```
 
-Stop any copy running in a terminal first. The log is `data/app.log`. Run `install` again after moving this folder or changing Node, and to restart with a new `.env`. Pure Web UI edits (`src/web/public/*` and `assets/icon.svg`) can be pushed with `reload-ui` (or `npm run reload-ui`) without interrupting active jobs.
+Stop any copy running in a terminal first. The log is `data/app.log`. Run `install` again after moving this folder or changing Node, and to restart with a new `.env`. Pure Web UI edits (`src/web/public/*` and `assets/icon.svg`) can be pushed with `reload-ui` (or `pnpm run reload-ui`) without interrupting active jobs.
 
 ## Using it
 
@@ -96,7 +96,7 @@ Rather than polling Chrome every 20 minutes, you can watch Gmail over IMAP `IDLE
 2. *(Recommended)* Create a Gmail filter that applies a dedicated label (for example `crosslister-sold`) to marketplace sold emails so the app only ever watches that label.
 3. Set `GMAIL_USER`, `GMAIL_APP_PASSWORD`, and optionally `GMAIL_MAILBOX=crosslister-sold` (defaults to `INBOX`) in `.env`.
 4. Keep a slow fallback poll, for example `SALE_CHECK_INTERVAL_MINUTES=60` or fixed daily times like `SALE_CHECK_TIMES=00:00,08:00,16:00`, as a safety net (`SALE_CHECK_INTERVAL_MINUTES=0` with `SALE_CHECK_TIMES` empty turns polling off entirely).
-5. Run `npm run check` to verify the IMAP login and mailbox.
+5. Run `pnpm run check` to verify the IMAP login and mailbox.
 
 The watcher opens the mailbox read-only (`EXAMINE` + `BODY.PEEK`), never marks messages as read, starts from the newest UID on first run so old emails are never replayed, and catches up on emails that arrived while disconnected.
 
@@ -116,8 +116,10 @@ Failed delists are retried every 5 minutes (up to 3 attempts), and a delist cut 
 ## Development
 
 ```sh
-npm ci               # typescript and @types/node, for type checking only
-npm run check        # is everything set up?
-npm run typecheck
-npm test
+pnpm ci                  # pnpm install --frozen-lockfile (devDependencies only)
+pnpm run check           # is everything set up?
+pnpm run typecheck
+pnpm test
+pnpm run audit           # check devDependencies for known vulnerabilities
+pnpm run build:ui:isolated # build UI in a temp dir so node_modules stays out of the repo
 ```
