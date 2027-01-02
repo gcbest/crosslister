@@ -15,6 +15,7 @@
   let dropTarget = $state('all');
   let dropAmount = $state('');
   let dropInputEl = $state<HTMLInputElement | null>(null);
+  let dropFormEl = $state<HTMLFormElement | null>(null);
 
   // Mark Live modal state
   let markLiveUrl = $state('');
@@ -57,10 +58,25 @@
   }
 
   async function submitDrop(andUpdate: boolean) {
+    if (dropFormEl && !dropFormEl.reportValidity()) return;
     if (!listing || !dropAmount.trim()) return;
     const cmd = buildDropCommand(andUpdate);
     overlays.closeModal();
     await appState.sendCommand(listing.id, cmd);
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (
+      event.key === 'Escape' &&
+      modal &&
+      !event.defaultPrevented &&
+      !overlays.lightboxOpen &&
+      !overlays.cropper &&
+      !overlays.camera
+    ) {
+      event.preventDefault();
+      overlays.closeModal();
+    }
   }
 
   async function submitMarkLive(event: SubmitEvent) {
@@ -73,12 +89,15 @@
   }
 </script>
 
+<svelte:window onkeydown={handleWindowKeydown} />
+
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
 <div
   id="modal-backdrop"
   class={['modal-backdrop', !modal && 'hidden']}
   role="dialog"
   aria-modal="true"
+  aria-labelledby="modal-title"
   tabindex="-1"
   onclick={(event) => {
     if (event.target === event.currentTarget) overlays.closeModal();
@@ -138,6 +157,7 @@
           return st === 'published' || st === 'draft';
         }))}
         <form
+          bind:this={dropFormEl}
           class="stack"
           onsubmit={(event) => {
             event.preventDefault();
@@ -234,7 +254,7 @@
           {#if candidateSites.length > 1 || isSold}
             <button
               type="button"
-              class={`btn ${isSold ? 'btn-primary' : 'btn-danger'} btn-block`}
+              class={['btn', isSold ? 'btn-primary' : 'btn-danger', 'btn-block']}
               onclick={() => {
                 const cmd = modal.action;
                 overlays.closeModal();

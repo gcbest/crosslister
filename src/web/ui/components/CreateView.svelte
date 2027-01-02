@@ -8,7 +8,6 @@
 
   function switchTab(tab: CreateTab) {
     createState.createTab = tab;
-    appState.photoReorderEnabled = false;
     if (tab !== 'template' && location.hash.startsWith('#/new?')) {
       history.replaceState(null, '', '#/new');
       appState.route = { name: 'new', templateId: null };

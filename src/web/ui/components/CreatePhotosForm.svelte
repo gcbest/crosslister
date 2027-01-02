@@ -11,7 +11,8 @@
   import SiteChecklist from './SiteChecklist.svelte';
 
   let uploading = $state(false);
-  let videoFileInput = $state<HTMLInputElement | null>(null);
+  let reorderEnabled = $state(false);
+  let videoFileInput: HTMLInputElement | null = null;
   let gridEl = $state<HTMLDivElement | null>(null);
 
   const allSites = $derived(appState.orderedAllPlatforms());
@@ -24,13 +25,7 @@
   const maxVideos = $derived(appState.maxVideosLimit());
   const videoRetentionDays = $derived(appState.config?.pruneLiveVideosDays ?? 3);
   const showReorderControls = $derived(createState.createFiles.length > 1);
-  const canReorder = $derived(showReorderControls && appState.photoReorderEnabled);
-
-  $effect(() => {
-    if (!showReorderControls && appState.photoReorderEnabled) {
-      appState.photoReorderEnabled = false;
-    }
-  });
+  const canReorder = $derived(showReorderControls && reorderEnabled);
 
   const submitLabel = $derived.by(() => {
     if (uploading) return 'Uploading…';
@@ -74,6 +69,7 @@
   function removePhoto(index: number) {
     const [removed] = createState.createFiles.splice(index, 1);
     if (removed) URL.revokeObjectURL(removed.previewUrl);
+    if (createState.createFiles.length <= 1) reorderEnabled = false;
   }
 
   function makeCover(index: number) {
@@ -145,7 +141,7 @@
       for (const item of createState.createVideos) fd.append('videos', item.file, item.file.name);
       const res = await appState.api<{ listing: WebListing }>('/api/listings', { method: 'POST', body: fd });
       createState.resetPhotosForm();
-      appState.photoReorderEnabled = false;
+      reorderEnabled = false;
       overlays.showToast('Photos uploaded. Drafting started!', 'ok');
       appState.navigate(`#/listing/${encodeURIComponent(res.listing.id)}`);
     } catch (error) {
@@ -186,7 +182,7 @@
         <PhotoReorderBar
           active={canReorder}
           showCoverBadge={true}
-          ontoggle={() => (appState.photoReorderEnabled = !appState.photoReorderEnabled)}
+          ontoggle={() => (reorderEnabled = !reorderEnabled)}
         />
       {/if}
 

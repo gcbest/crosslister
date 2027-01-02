@@ -12,7 +12,7 @@
 
   let { listing }: Props = $props();
 
-  let addVideoInputEl = $state<HTMLInputElement | null>(null);
+  let addVideoInputEl: HTMLInputElement | null = null;
 
   const videos = $derived(listing.videos || []);
   const isClosed = $derived(

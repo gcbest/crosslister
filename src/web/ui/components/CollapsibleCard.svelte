@@ -28,12 +28,12 @@
     ontoggle,
   }: Props = $props();
 
-  let detailsEl = $state<HTMLDetailsElement | null>(null);
+  let detailsEl: HTMLDetailsElement | null = null;
   const isOpen = $derived(forceOpen ? true : appState.getDetailSectionOpen(sectionKey, defaultOpen));
 
   function handleToggle() {
     if (!detailsEl) return;
-    if (!forceOpen) {
+    if (!forceOpen && detailsEl.open !== isOpen) {
       appState.setDetailSectionOpen(sectionKey, detailsEl.open);
     }
     ontoggle?.(detailsEl.open);
@@ -43,7 +43,7 @@
 <details
   {id}
   bind:this={detailsEl}
-  class={`card collapsible-card${extraClass ? ` ${extraClass}` : ''}`}
+  class={['card', 'collapsible-card', extraClass || false]}
   open={isOpen}
   ontoggle={handleToggle}
 >

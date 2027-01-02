@@ -27,7 +27,13 @@
   <p class="photo-reorder-hint">{hintText}</p>
   <button
     type="button"
-    class={`btn ${active ? 'btn-primary' : 'btn-secondary'} btn-xs photo-reorder-toggle${active ? ' active' : ''}`}
+    class={[
+      'btn',
+      active ? 'btn-primary' : 'btn-secondary',
+      'btn-xs',
+      'photo-reorder-toggle',
+      active && 'active',
+    ]}
     aria-pressed={active ? 'true' : 'false'}
     title={active ? 'Finish reordering photos' : 'Enable drag-and-drop photo reordering'}
     disabled={saving}

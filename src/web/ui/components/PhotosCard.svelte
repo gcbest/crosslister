@@ -14,7 +14,8 @@
 
   let { listing }: Props = $props();
 
-  let addInputEl = $state<HTMLInputElement | null>(null);
+  let reorderEnabled = $state(false);
+  let addInputEl: HTMLInputElement | null = null;
   let gridEl = $state<HTMLDivElement | null>(null);
 
   const isClosed = $derived(
@@ -28,14 +29,8 @@
   const canManageExisting = $derived(!isClosed && !busy && listing.status !== 'drafting');
   const isSavingOrder = $derived(appState.reorderingListingIds.includes(listing.id));
   const showReorderControls = $derived(canManageExisting && listing.photos.length > 1);
-  const reorderActive = $derived(showReorderControls && appState.photoReorderEnabled);
+  const reorderActive = $derived(showReorderControls && reorderEnabled);
   const canReorder = $derived(reorderActive && !isSavingOrder);
-
-  $effect(() => {
-    if (!showReorderControls && appState.photoReorderEnabled) {
-      appState.photoReorderEnabled = false;
-    }
-  });
 
   async function handleFileAdd(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
@@ -97,7 +92,7 @@
       active={reorderActive}
       showCoverBadge={true}
       saving={isSavingOrder}
-      ontoggle={() => (appState.photoReorderEnabled = !appState.photoReorderEnabled)}
+      ontoggle={() => (reorderEnabled = !reorderEnabled)}
     />
   {/if}
 

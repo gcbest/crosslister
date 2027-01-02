@@ -118,7 +118,7 @@
             type="checkbox"
             class="site-checkbox"
             checked={allChecked}
-            {@attach (node: HTMLInputElement) => { node.indeterminate = someChecked; }}
+            indeterminate={someChecked}
             disabled={busy}
             onchange={(event) => toggleAll((event.currentTarget as HTMLInputElement).checked)}
           />
@@ -239,7 +239,7 @@
       <div class="publish-btn-row">
         <button
           type="button"
-          class={`btn publish-btn ${defaultMode === 'draft' ? 'btn-primary' : 'btn-secondary'}`}
+          class={['btn', 'publish-btn', defaultMode === 'draft' ? 'btn-primary' : 'btn-secondary']}
           disabled={busy || draftTargets.length === 0}
           onclick={() => void appState.publishToSites(listing.id, draftTargets, 'draft')}
         >

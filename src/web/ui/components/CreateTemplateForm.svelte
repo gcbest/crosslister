@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import {
     formatDraftPrices,
     formatPrice,
@@ -58,7 +59,7 @@
   });
 
   const totalPhotoCount = $derived(keptPhotos.length + createState.templateNewFiles.length);
-  const remainingPhotoSlots = $derived(Math.max(0, maxPhotos - keptPhotos.length));
+  const remainingPhotoSlots = $derived(Math.max(0, maxPhotos - totalPhotoCount));
   const selectedSites = $derived<Platform[]>(
     createState.templatePlatforms ??
       (source && source.trackedPlatforms.length > 0
@@ -83,37 +84,26 @@
     return `Create Listing (${photosPart} · ${sitesPart})`;
   });
 
-  let shippingValues = $state<ShippingInputValues>({
-    weightLbs: '',
-    weightOz: '',
-    dimL: '',
-    dimW: '',
-    dimH: '',
-  });
-
-  let syncedSourceId = $state<string | null>(null);
+  let lastResizedSourceId: string | null = null;
 
   $effect(() => {
-    if (source && !createState.templateForm) {
-      createState.selectTemplateListing(source, appState.config?.platforms ?? allSites);
-    }
-    if (!source && createState.templateSourceId) {
-      createState.clearTemplateState();
-    }
-    if (source && createState.templateForm && syncedSourceId !== source.id) {
-      syncedSourceId = source.id;
-      shippingValues = {
-        weightLbs: createState.templateForm.weightLbs,
-        weightOz: createState.templateForm.weightOz,
-        dimL: createState.templateForm.dimL,
-        dimW: createState.templateForm.dimW,
-        dimH: createState.templateForm.dimH,
-      };
-      requestAnimationFrame(autoResizeTitle);
-    }
-    if (!source) {
-      syncedSourceId = null;
-    }
+    const currentSource = source;
+    const currentSourceId = currentSource?.id ?? null;
+    untrack(() => {
+      if (currentSource && !createState.templateForm) {
+        createState.selectTemplateListing(currentSource, appState.config?.platforms ?? allSites);
+      }
+      if (!currentSource && createState.templateSourceId) {
+        createState.clearTemplateState();
+      }
+      if (currentSource && createState.templateForm && lastResizedSourceId !== currentSourceId) {
+        lastResizedSourceId = currentSourceId;
+        requestAnimationFrame(autoResizeTitle);
+      }
+      if (!currentSource) {
+        lastResizedSourceId = null;
+      }
+    });
   });
 
   function autoResizeTitle() {
@@ -155,7 +145,7 @@
 
   function handleNewPhotos(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
-    createState.addFilesToSelection(input.files, createState.templateNewFiles, maxPhotos);
+    createState.addFilesToSelection(input.files, createState.templateNewFiles, maxPhotos, keptPhotos.length);
     input.value = '';
   }
 
@@ -173,7 +163,8 @@
       maxVideos,
       allowVideo: true,
       initialMode,
-      onDone: (files) => createState.addCapturedMediaToTemplate(files, maxPhotos, maxVideos),
+      onDone: (files) =>
+        createState.addCapturedMediaToTemplate(files, maxPhotos, maxVideos, keptPhotos.length),
     });
   }
 
@@ -205,13 +196,8 @@
     );
   }
 
-  function syncShippingField(field: keyof ShippingInputValues, values: ShippingInputValues) {
+  function handleShippingChange(field: keyof ShippingInputValues, values: ShippingInputValues) {
     if (!createState.templateForm) return;
-    createState.templateForm.weightLbs = values.weightLbs;
-    createState.templateForm.weightOz = values.weightOz;
-    createState.templateForm.dimL = values.dimL;
-    createState.templateForm.dimW = values.dimW;
-    createState.templateForm.dimH = values.dimH;
     if (field === 'weightLbs' || field === 'weightOz') {
       const tier = shippingTierForWeight(values.weightLbs, values.weightOz);
       if (tier) createState.templateForm.shippingTier = tier;
@@ -229,7 +215,7 @@
       overlays.showToast('Select at least one site to list on.', 'error');
       return;
     }
-    const shipping = parseShippingValues(shippingValues);
+    const shipping = parseShippingValues(createState.templateForm.shipping);
     if (shipping.error) {
       overlays.showToast(shipping.error, 'error');
       return;
@@ -301,17 +287,17 @@
     <div class="template-filter-row">
       <button
         type="button"
-        class={`btn btn-xs ${createState.templateFilter === 'all' ? 'btn-primary' : 'btn-secondary'}`}
+        class={['btn', 'btn-xs', createState.templateFilter === 'all' ? 'btn-primary' : 'btn-secondary']}
         onclick={() => (createState.templateFilter = 'all')}
       >All ({eligible.length})</button>
       <button
         type="button"
-        class={`btn btn-xs ${createState.templateFilter === 'open' ? 'btn-primary' : 'btn-secondary'}`}
+        class={['btn', 'btn-xs', createState.templateFilter === 'open' ? 'btn-primary' : 'btn-secondary']}
         onclick={() => (createState.templateFilter = 'open')}
       >Open ({openCount})</button>
       <button
         type="button"
-        class={`btn btn-xs ${createState.templateFilter === 'sold' ? 'btn-primary' : 'btn-secondary'}`}
+        class={['btn', 'btn-xs', createState.templateFilter === 'sold' ? 'btn-primary' : 'btn-secondary']}
         onclick={() => (createState.templateFilter = 'sold')}
       >Sold ({soldCount})</button>
     </div>
@@ -708,7 +694,7 @@
       </label>
     </div>
 
-    <ShippingInputs bind:values={shippingValues} onfieldchange={syncShippingField} />
+    <ShippingInputs bind:values={createState.templateForm.shipping} onfieldchange={handleShippingChange} />
 
     <label class="field">
       <span>Category</span>

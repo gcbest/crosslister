@@ -220,11 +220,12 @@ class AppState {
   bootFailed = $state(false);
   offlineMessage = $state(networkHelpMessage());
   networkUnreachable = $state(false);
+  networkBannerText = $state(networkHelpMessage({ short: true }));
   retryingConnection = $state(false);
 
-  config = $state<WebConfig | null>(null);
+  config = $state.raw<WebConfig | null>(null);
   listings = $state<WebListing[]>([]);
-  alerts = $state<WebAlert[]>([]);
+  alerts = $state.raw<WebAlert[]>([]);
   queueSize = $state(0);
   activity = $state<ActivityEntry[]>([]);
   sseState = $state<SseState>('connecting');
@@ -232,7 +233,7 @@ class AppState {
   homeTab = $state<HomeTab>('open');
   showDelistedCancelled = $state(false);
   searchQuery = $state('');
-  route = $state<Route>(parseRoute(typeof location !== 'undefined' ? location.hash : '#/'));
+  route = $state.raw<Route>(parseRoute(typeof location !== 'undefined' ? location.hash : '#/'));
 
   selectedSitesByListing = $state<Record<string, Platform[]>>({});
   detailSectionOpen = $state<Record<string, boolean>>(loadDetailSections());
@@ -240,7 +241,6 @@ class AppState {
 
   draftDirty = $state(false);
   photoDragging = $state(false);
-  photoReorderEnabled = $state(false);
   reorderingListingIds = $state<string[]>([]);
   pendingListingsAfterDrag: WebListing[] | null = null;
 
@@ -340,7 +340,6 @@ class AppState {
   syncRouteFromHash(): void {
     const next = parseRoute(location.hash);
     this.route = next;
-    this.photoReorderEnabled = false;
     if (next.name !== 'detail') {
       this.draftDirty = false;
     }
@@ -352,6 +351,7 @@ class AppState {
 
   ensureDeepLinkedTemplate(): void {
     if (this.route.name !== 'new' || !this.route.templateId) return;
+    createState.createTab = 'template';
     const templateId = this.route.templateId;
     if (createState.templateSourceId === templateId) return;
     const source = this.listings.find((l) => l.id === templateId && l.draft);
@@ -418,7 +418,7 @@ class AppState {
     }
   }
 
-  private upsertSingleListing(updated: WebListing): void {
+  upsertSingleListing(updated: WebListing): void {
     const existing = this.listings.find((l) => l.id === updated.id);
     if (existing) {
       reconcileListingFields(existing, updated);
@@ -452,6 +452,7 @@ class AppState {
     this.networkUnreachable = Boolean(visible);
     if (visible) {
       this.offlineMessage = networkHelpMessage();
+      this.networkBannerText = networkHelpMessage({ short: true });
     }
   }
 
@@ -903,7 +904,6 @@ class AppState {
     if (!listing.draft) return;
     createState.selectTemplateListing(listing, this.config?.platforms ?? this.orderedAllPlatforms());
     createState.createTab = 'template';
-    this.photoReorderEnabled = false;
     this.navigate(`#/new?template=${encodeURIComponent(listing.id)}`);
   }
 

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import CameraOverlay from './components/CameraOverlay.svelte';
   import CreateView from './components/CreateView.svelte';
   import DetailView from './components/DetailView.svelte';
@@ -17,51 +18,44 @@
   const showLogin = $derived(!appState.bootFailed && !appState.authenticated && appState.authRequired);
   const showApp = $derived(!appState.bootFailed && appState.authenticated);
 
-  $effect(() => {
+  function onHashChange() {
+    overlays.closeAllOverlays();
+    appState.syncRouteFromHash();
+  }
+
+  function onOffline() {
+    if (appState.bootFailed) {
+      appState.showOfflineView();
+    } else if (appState.authenticated) {
+      appState.sseState = 'offline';
+      appState.setNetworkBanner(true);
+    }
+  }
+
+  function onOnline() {
+    if (appState.bootFailed) {
+      void appState.boot();
+    } else if (appState.authenticated) {
+      void appState.retryConnection();
+    }
+  }
+
+  function onVisibilityChange() {
+    if (document.visibilityState === 'visible') {
+      appState.ensureSseConnectedIfVisible();
+    }
+  }
+
+  onMount(() => {
     void appState.boot();
-
-    const onHashChange = () => {
-      overlays.closeAllOverlays();
-      appState.syncRouteFromHash();
-    };
-
-    const onOffline = () => {
-      if (appState.bootFailed) {
-        appState.showOfflineView();
-      } else if (appState.authenticated) {
-        appState.sseState = 'offline';
-        appState.setNetworkBanner(true);
-      }
-    };
-
-    const onOnline = () => {
-      if (appState.bootFailed) {
-        void appState.boot();
-      } else if (appState.authenticated) {
-        void appState.retryConnection();
-      }
-    };
-
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        appState.ensureSseConnectedIfVisible();
-      }
-    };
-
-    window.addEventListener('hashchange', onHashChange);
-    window.addEventListener('offline', onOffline);
-    window.addEventListener('online', onOnline);
-    document.addEventListener('visibilitychange', onVisibilityChange);
-
     return () => {
-      window.removeEventListener('hashchange', onHashChange);
-      window.removeEventListener('offline', onOffline);
-      window.removeEventListener('online', onOnline);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
       appState.closeSse();
     };
   });
 </script>
+
+<svelte:window onhashchange={onHashChange} onoffline={onOffline} ononline={onOnline} />
+<svelte:document onvisibilitychange={onVisibilityChange} />
 
 <ToastContainer />
 <OfflineView visible={showOffline} />

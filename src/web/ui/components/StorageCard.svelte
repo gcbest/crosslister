@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import type { WebListing } from '../lib/types.ts';
   import { appState } from '../state/app.svelte.ts';
   import { overlays } from '../state/overlays.svelte.ts';
@@ -16,8 +17,8 @@
   let dirty = $state(false);
   let serverChanged = $state(false);
   let saving = $state(false);
-  let lastSyncedJson = $state('');
-  let fileInputEl = $state<HTMLInputElement | null>(null);
+  let lastSyncedJson = '';
+  let fileInputEl: HTMLInputElement | null = null;
 
   const isSold = $derived(listing.status === 'sold');
   const savedStorage = $derived(listing.storage ?? null);
@@ -44,16 +45,18 @@
 
   $effect(() => {
     const serialized = JSON.stringify(listing.storage ?? null);
-    if (!lastSyncedJson) {
-      loadFromServer();
-      return;
-    }
-    if (serialized === lastSyncedJson) return;
-    if (dirty) {
-      serverChanged = true;
-    } else {
-      loadFromServer();
-    }
+    untrack(() => {
+      if (!lastSyncedJson) {
+        loadFromServer();
+        return;
+      }
+      if (serialized === lastSyncedJson) return;
+      if (dirty) {
+        serverChanged = true;
+      } else {
+        loadFromServer();
+      }
+    });
   });
 
   $effect(() => {
@@ -117,11 +120,9 @@
       dirty = false;
       serverChanged = false;
       if (res.listing) {
-        appState.reconcileListings(
-          appState.listings.map((item) => (item.id === res.listing!.id ? res.listing! : item)),
-        );
         lastSyncedJson = JSON.stringify(res.listing.storage ?? null);
         description = res.listing.storage?.description || '';
+        appState.upsertSingleListing(res.listing);
       }
       overlays.showToast(
         res.listing?.storage ? 'Storage location saved.' : 'Storage location cleared.',
@@ -148,10 +149,8 @@
       serverChanged = false;
       description = '';
       if (res.listing) {
-        appState.reconcileListings(
-          appState.listings.map((item) => (item.id === res.listing!.id ? res.listing! : item)),
-        );
         lastSyncedJson = JSON.stringify(res.listing.storage ?? null);
+        appState.upsertSingleListing(res.listing);
       }
       overlays.showToast('Storage location cleared.', 'ok');
     } catch (error) {

@@ -4,7 +4,7 @@
   import Icon from './Icon.svelte';
   import ListingCard from './ListingCard.svelte';
 
-  let searchInputEl = $state<HTMLInputElement | null>(null);
+  let searchInputEl: HTMLInputElement | null = null;
 
   const openListings = $derived(appState.listings.filter((l) => l.open));
   const closedListings = $derived(appState.listings.filter((l) => !l.open));
@@ -140,8 +140,8 @@
 </div>
 
 <div id="home-list-region" class="stack-sm">
-  {#if trimmedQuery}
-    {#if items.length === 0}
+  {#if items.length === 0}
+    {#if trimmedQuery}
       <div class="card empty-state stack">
         <p>No {scopeLabel}s match "{trimmedQuery}".</p>
         <div class="row" style="justify-content:center;flex-wrap:wrap">
@@ -169,7 +169,11 @@
             {#if openMatchesCount > 0}
               <button
                 type="button"
-                class={`btn ${!appState.showDelistedCancelled && otherClosedMatchesCount > 0 ? 'btn-secondary' : 'btn-primary'} btn-sm`}
+                class={[
+                  'btn',
+                  !appState.showDelistedCancelled && otherClosedMatchesCount > 0 ? 'btn-secondary' : 'btn-primary',
+                  'btn-sm',
+                ]}
                 onclick={() => (appState.homeTab = 'open')}
               >Show {openMatchesCount} match{openMatchesCount === 1 ? '' : 'es'} in Open</button>
             {/if}
@@ -177,7 +181,31 @@
           <button type="button" class="btn btn-secondary btn-sm" onclick={clearSearch}>Clear search</button>
         </div>
       </div>
+    {:else if appState.homeTab === 'open'}
+      <div class="card empty-state stack">
+        <p>No open listings right now. Snap photos or paste an existing listing link to start.</p>
+        <button type="button" class="btn btn-primary" onclick={() => appState.navigate('#/new')}>
+          + New Listing
+        </button>
+      </div>
     {:else}
+      <div class="card empty-state stack">
+        <p>
+          {appState.showDelistedCancelled
+            ? 'No sold, delisted, or cancelled listings yet.'
+            : 'No sold listings yet.'}
+        </p>
+        {#if !appState.showDelistedCancelled && otherClosedListings.length > 0}
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            onclick={() => (appState.showDelistedCancelled = true)}
+          >Show {otherClosedListings.length} delisted / cancelled</button>
+        {/if}
+      </div>
+    {/if}
+  {:else}
+    {#if trimmedQuery}
       <div class="search-meta">
         <span class="muted">
           Showing {items.length} of {baseItems.length} {scopeLabel}{baseItems.length === 1 ? '' : 's'} for "{trimmedQuery}"
@@ -205,37 +233,7 @@
           >+ {openMatchesCount} in Open</button>
         {/if}
       </div>
-      <div class="stack-sm">
-        {#each items as listing (listing.id)}
-          <ListingCard {listing} />
-        {/each}
-      </div>
     {/if}
-  {:else if items.length === 0}
-    {#if appState.homeTab === 'open'}
-      <div class="card empty-state stack">
-        <p>No open listings right now. Snap photos or paste an existing listing link to start.</p>
-        <button type="button" class="btn btn-primary" onclick={() => appState.navigate('#/new')}>
-          + New Listing
-        </button>
-      </div>
-    {:else}
-      <div class="card empty-state stack">
-        <p>
-          {appState.showDelistedCancelled
-            ? 'No sold, delisted, or cancelled listings yet.'
-            : 'No sold listings yet.'}
-        </p>
-        {#if !appState.showDelistedCancelled && otherClosedListings.length > 0}
-          <button
-            type="button"
-            class="btn btn-secondary btn-sm"
-            onclick={() => (appState.showDelistedCancelled = true)}
-          >Show {otherClosedListings.length} delisted / cancelled</button>
-        {/if}
-      </div>
-    {/if}
-  {:else}
     <div class="stack-sm">
       {#each items as listing (listing.id)}
         <ListingCard {listing} />

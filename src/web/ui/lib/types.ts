@@ -100,11 +100,7 @@ export interface TemplateFormFields {
   quantity: string;
   condition: string;
   shippingTier: string;
-  weightLbs: string;
-  weightOz: string;
-  dimL: string;
-  dimW: string;
-  dimH: string;
+  shipping: ShippingInputValues;
   brand: string;
   categoryHint: string;
   description: string;

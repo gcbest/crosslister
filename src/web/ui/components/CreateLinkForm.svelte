@@ -16,6 +16,7 @@
   import SiteChecklist from './SiteChecklist.svelte';
 
   let submitting = $state(false);
+  let reorderEnabled = $state(false);
   let gridEl = $state<HTMLDivElement | null>(null);
 
   const allSites = $derived(appState.orderedAllPlatforms());
@@ -35,13 +36,7 @@
   );
   const maxPhotos = $derived(appState.maxPhotosLimit());
   const showReorderExtra = $derived(createState.createLinkFiles.length > 1);
-  const canReorderExtra = $derived(showReorderExtra && appState.photoReorderEnabled);
-
-  $effect(() => {
-    if (!showReorderExtra && appState.photoReorderEnabled) {
-      appState.photoReorderEnabled = false;
-    }
-  });
+  const canReorderExtra = $derived(showReorderExtra && reorderEnabled);
 
   const submitLabel = $derived.by(() => {
     if (submitting) return 'Starting import…';
@@ -71,6 +66,7 @@
   function removeExtraPhoto(index: number) {
     const [removed] = createState.createLinkFiles.splice(index, 1);
     if (removed) URL.revokeObjectURL(removed.previewUrl);
+    if (createState.createLinkFiles.length <= 1) reorderEnabled = false;
   }
 
   function openExtraLightbox(index: number) {
@@ -156,7 +152,7 @@
         });
       }
       createState.resetLinkForm();
-      appState.photoReorderEnabled = false;
+      reorderEnabled = false;
       overlays.showToast(
         res.duplicate ? 'Already tracking this item — opened existing listing.' : 'Import queued!',
         'ok',
@@ -275,7 +271,7 @@
       <PhotoReorderBar
         active={canReorderExtra}
         showCoverBadge={false}
-        ontoggle={() => (appState.photoReorderEnabled = !appState.photoReorderEnabled)}
+        ontoggle={() => (reorderEnabled = !reorderEnabled)}
       />
     {/if}
 

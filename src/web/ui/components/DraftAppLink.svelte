@@ -19,11 +19,11 @@
 </script>
 
 {#if mobile}
-  <a {href} class={inline ? 'app-deep-link app-deep-link-inline' : 'app-deep-link'}>{label}</a>
+  <a {href} class={['app-deep-link', inline && 'app-deep-link-inline']}>{label}</a>
 {:else}
   <a
     {href}
-    class={inline ? 'app-deep-link app-deep-link-inline' : 'app-deep-link'}
+    class={['app-deep-link', inline && 'app-deep-link-inline']}
     target="_blank"
     rel="noopener noreferrer">{label}</a
   >

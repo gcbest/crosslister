@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { networkHelpMessage } from '../lib/api.ts';
   import type { WebAlert } from '../lib/types.ts';
   import { appState } from '../state/app.svelte.ts';
   import { overlays } from '../state/overlays.svelte.ts';
@@ -16,7 +15,9 @@
   );
 
   const networkText = $derived(
-    appState.networkUnreachable ? networkHelpMessage({ short: true }) : "Can't reach Crosslister. Check your internet connection and try again.",
+    appState.networkUnreachable
+      ? appState.networkBannerText
+      : "Can't reach Crosslister. Check your internet connection and try again.",
   );
 
   function handleRefreshApp() {

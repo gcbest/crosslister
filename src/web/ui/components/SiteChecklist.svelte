@@ -52,7 +52,7 @@
         type="checkbox"
         class="site-checkbox"
         checked={allChecked}
-        {@attach (node: HTMLInputElement) => { node.indeterminate = someChecked; }}
+        indeterminate={someChecked}
         disabled={selectable.length === 0}
         onchange={(event) => toggleAll((event.currentTarget as HTMLInputElement).checked)}
       />

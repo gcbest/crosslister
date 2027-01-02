@@ -217,7 +217,11 @@
           {#each group.buttons as btn (btn.title)}
             <button
               type="button"
-              class={`action-btn${btn.variant === 'warn' ? ' action-btn-warn' : btn.variant === 'danger' ? ' action-btn-danger' : ''}`}
+              class={[
+                'action-btn',
+                btn.variant === 'warn' && 'action-btn-warn',
+                btn.variant === 'danger' && 'action-btn-danger',
+              ]}
               onclick={btn.onclick}
             >
               <span class="action-btn-title">{btn.title}</span>

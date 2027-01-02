@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount, untrack } from 'svelte';
   import {
     canRecordLiveVideo,
     canUseLiveCamera,
@@ -28,8 +29,8 @@
 
   const config = $derived(overlays.camera);
 
-  let videoEl = $state<HTMLVideoElement | null>(null);
-  let trayEl = $state<HTMLDivElement | null>(null);
+  let videoEl: HTMLVideoElement | null = null;
+  let trayEl: HTMLDivElement | null = null;
 
   let activeSession: CameraSessionConfig | null = null;
   let stream: MediaStream | null = null;
@@ -518,83 +519,92 @@
     }
   }
 
+  function cleanupSession() {
+    for (const shot of shots) URL.revokeObjectURL(shot.previewUrl);
+    shots = [];
+    previewIndex = null;
+    closed = true;
+    closing = false;
+    activeSession = null;
+    wasLiveBeforeHide = false;
+    stopStream();
+    document.body.classList.remove('camera-open');
+  }
+
+  function startSession(nextConfig: CameraSessionConfig) {
+    if (activeSession) cleanupSession();
+    const startMode: CameraMode =
+      nextConfig.allowVideo && nextConfig.initialMode === 'video' ? 'video' : 'photo';
+    const maxP = nextConfig.maxPhotos ?? appState.maxPhotosLimit();
+    const maxV = nextConfig.maxVideos ?? appState.maxVideosLimit();
+    const existP = nextConfig.existingCount ?? 0;
+    const existV = nextConfig.existingVideoCount ?? 0;
+    if (startMode === 'photo' && existP >= maxP && (!nextConfig.allowVideo || existV >= maxV)) {
+      overlays.showToast(`Maximum ${maxP} photos already reached.`, 'error');
+      overlays.closeMultiShotCamera();
+      return;
+    }
+    if (startMode === 'video' && existV >= maxV) {
+      overlays.showToast(`Maximum ${maxV} videos already reached.`, 'error');
+      overlays.closeMultiShotCamera();
+      return;
+    }
+
+    activeSession = nextConfig;
+    closed = false;
+    closing = false;
+    facingMode = 'environment';
+    shotCounter = 0;
+    videoCounter = 0;
+    shots = [];
+    previewIndex = null;
+    mode = startMode;
+    aspect = appState.cameraAspect;
+    document.body.classList.add('camera-open');
+    requestAnimationFrame(() => void startStream());
+  }
+
+  function handleDocumentKeydown(event: KeyboardEvent) {
+    if (closed) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      if (previewIndex !== null) previewIndex = null;
+      else void close(false, false);
+    } else if (event.code === 'Space' && previewIndex === null && liveReady) {
+      event.preventDefault();
+      handleShutterClick();
+    }
+  }
+
+  function handleVisibilityChange() {
+    if (closed) return;
+    if (document.visibilityState === 'hidden') {
+      wasLiveBeforeHide = liveActive;
+      stopStream();
+    } else if (document.visibilityState === 'visible' && wasLiveBeforeHide) {
+      wasLiveBeforeHide = false;
+      void startStream();
+    }
+  }
+
   $effect(() => {
     const nextConfig = config;
-    if (nextConfig && nextConfig !== activeSession) {
-      const startMode: CameraMode =
-        nextConfig.allowVideo && nextConfig.initialMode === 'video' ? 'video' : 'photo';
-      const maxP = nextConfig.maxPhotos ?? appState.maxPhotosLimit();
-      const maxV = nextConfig.maxVideos ?? appState.maxVideosLimit();
-      const existP = nextConfig.existingCount ?? 0;
-      const existV = nextConfig.existingVideoCount ?? 0;
-      if (startMode === 'photo' && existP >= maxP && (!nextConfig.allowVideo || existV >= maxV)) {
-        overlays.showToast(`Maximum ${maxP} photos already reached.`, 'error');
-        overlays.closeMultiShotCamera();
-        return;
-      }
-      if (startMode === 'video' && existV >= maxV) {
-        overlays.showToast(`Maximum ${maxV} videos already reached.`, 'error');
-        overlays.closeMultiShotCamera();
-        return;
-      }
-
-      activeSession = nextConfig;
-      closed = false;
-      closing = false;
-      facingMode = 'environment';
-      shotCounter = 0;
-      videoCounter = 0;
-      shots = [];
-      previewIndex = null;
-      mode = startMode;
-      aspect = appState.cameraAspect;
-      document.body.classList.add('camera-open');
-
-      const onKeyDown = (event: KeyboardEvent) => {
-        if (closed) return;
-        if (event.key === 'Escape') {
-          event.preventDefault();
-          if (previewIndex !== null) previewIndex = null;
-          else void close(false, false);
-        } else if (event.code === 'Space' && previewIndex === null && liveReady) {
-          event.preventDefault();
-          handleShutterClick();
-        }
-      };
-
-      const onVisibilityChange = () => {
-        if (closed) return;
-        if (document.visibilityState === 'hidden') {
-          wasLiveBeforeHide = liveActive;
-          stopStream();
-        } else if (document.visibilityState === 'visible' && wasLiveBeforeHide) {
-          wasLiveBeforeHide = false;
-          void startStream();
-        }
-      };
-
-      document.addEventListener('keydown', onKeyDown);
-      document.addEventListener('visibilitychange', onVisibilityChange);
-      requestAnimationFrame(() => void startStream());
-
-      return () => {
-        document.removeEventListener('keydown', onKeyDown);
-        document.removeEventListener('visibilitychange', onVisibilityChange);
-      };
+    if (!nextConfig) {
+      if (activeSession) untrack(() => cleanupSession());
+      return;
     }
+    if (nextConfig === activeSession) return;
+    untrack(() => startSession(nextConfig));
+  });
 
-    if (!nextConfig && activeSession) {
-      for (const shot of shots) URL.revokeObjectURL(shot.previewUrl);
-      shots = [];
-      previewIndex = null;
-      closed = true;
-      closing = false;
-      activeSession = null;
-      stopStream();
-      document.body.classList.remove('camera-open');
-    }
+  onMount(() => {
+    return () => {
+      if (activeSession) cleanupSession();
+    };
   });
 </script>
+
+<svelte:document onkeydown={handleDocumentKeydown} onvisibilitychange={handleVisibilityChange} />
 
 <div
   id="camera-overlay"
@@ -777,7 +787,7 @@
             shot.kind === 'video'
               ? `▶ ${shot.durationSec ? formatDuration(shot.durationSec) : 'VID'}`
               : String(index + 1))}
-          <div class={`camera-thumb${shot.kind === 'video' ? ' camera-thumb-video' : ''}`}>
+          <div class={['camera-thumb', shot.kind === 'video' && 'camera-thumb-video']}>
             {#if shot.kind === 'video'}
               <!-- svelte-ignore a11y_media_has_caption -->
               <video

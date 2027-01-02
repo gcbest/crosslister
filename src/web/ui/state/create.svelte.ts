@@ -51,9 +51,14 @@ class CreateState {
     list.length = 0;
   }
 
-  addFilesToSelection(fileList: FileList | File[] | null, targetArray: LocalMediaFile[], maxPhotos: number): void {
+  addFilesToSelection(
+    fileList: FileList | File[] | null,
+    targetArray: LocalMediaFile[],
+    maxPhotos: number,
+    existingCount = 0,
+  ): void {
     for (const file of Array.from(fileList ?? [])) {
-      if (targetArray.length >= maxPhotos) {
+      if (existingCount + targetArray.length >= maxPhotos) {
         overlays.showToast(`Maximum ${maxPhotos} photos per upload.`, 'error');
         break;
       }
@@ -90,14 +95,19 @@ class CreateState {
     if (videos.length > 0) this.addVideosToSelection(videos, this.createVideos, maxVideos);
   }
 
-  addCapturedMediaToTemplate(files: File[], maxPhotos: number, maxVideos: number): void {
+  addCapturedMediaToTemplate(
+    files: File[],
+    maxPhotos: number,
+    maxVideos: number,
+    existingPhotoCount = 0,
+  ): void {
     const photos: File[] = [];
     const videos: File[] = [];
     for (const file of files) {
       if (isVideoFile(file)) videos.push(file);
       else photos.push(file);
     }
-    if (photos.length > 0) this.addFilesToSelection(photos, this.templateNewFiles, maxPhotos);
+    if (photos.length > 0) this.addFilesToSelection(photos, this.templateNewFiles, maxPhotos, existingPhotoCount);
     if (videos.length > 0) this.addVideosToSelection(videos, this.templateNewVideos, maxVideos);
   }
 
@@ -139,11 +149,13 @@ class CreateState {
       quantity: draft.quantity ? String(draft.quantity) : '1',
       condition: draft.condition || 'Good',
       shippingTier: draft.shippingTier || 'medium',
-      weightLbs: draft.weight ? String(draft.weight.lbs) : '',
-      weightOz: draft.weight ? String(draft.weight.oz) : '',
-      dimL: draft.dimensions ? String(draft.dimensions.length) : '',
-      dimW: draft.dimensions ? String(draft.dimensions.width) : '',
-      dimH: draft.dimensions ? String(draft.dimensions.height) : '',
+      shipping: {
+        weightLbs: draft.weight ? String(draft.weight.lbs) : '',
+        weightOz: draft.weight ? String(draft.weight.oz) : '',
+        dimL: draft.dimensions ? String(draft.dimensions.length) : '',
+        dimW: draft.dimensions ? String(draft.dimensions.width) : '',
+        dimH: draft.dimensions ? String(draft.dimensions.height) : '',
+      },
       brand: draft.brand || '',
       categoryHint: draft.categoryHint || '',
       description: mergeDraftDescription(draft),

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import {
     formatPrice,
     mergeDraftDescription,
@@ -37,9 +38,9 @@
 
   let dirty = $state(false);
   let serverChanged = $state(false);
-  let lastSyncedJson = $state('');
+  let lastSyncedJson = '';
   let saving = $state(false);
-  let titleInputEl = $state<HTMLTextAreaElement | null>(null);
+  let titleInputEl: HTMLTextAreaElement | null = null;
 
   const comp = $derived(listing.comp && /^https:\/\//i.test(listing.comp.url) ? listing.comp : null);
   const compMeta = $derived.by(() => {
@@ -94,16 +95,18 @@
     const draft = listing.draft;
     if (!draft) return;
     const serialized = JSON.stringify(draft);
-    if (!lastSyncedJson) {
-      loadFromDraft(draft);
-      return;
-    }
-    if (serialized === lastSyncedJson) return;
-    if (dirty) {
-      serverChanged = true;
-    } else {
-      loadFromDraft(draft);
-    }
+    untrack(() => {
+      if (!lastSyncedJson) {
+        loadFromDraft(draft);
+        return;
+      }
+      if (serialized === lastSyncedJson) return;
+      if (dirty) {
+        serverChanged = true;
+      } else {
+        loadFromDraft(draft);
+      }
+    });
   });
 
   $effect(() => {
@@ -195,8 +198,11 @@
       dirty = false;
       serverChanged = false;
       appState.draftDirty = false;
-      if (res.listing?.draft) {
-        lastSyncedJson = JSON.stringify(res.listing.draft);
+      if (res.listing) {
+        if (res.listing.draft) {
+          lastSyncedJson = JSON.stringify(res.listing.draft);
+        }
+        appState.upsertSingleListing(res.listing);
       }
       if (pushUpdate) {
         await appState.sendCommand(listing.id, 'update');

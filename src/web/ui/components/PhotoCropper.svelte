@@ -1,13 +1,15 @@
 <script lang="ts">
+  import { onMount, untrack } from 'svelte';
   import { CROP_ASPECT_PRESETS, clamp01, fitAspectBox } from '../lib/cropper.ts';
+  import type { CropperSession } from '../lib/types.ts';
   import { overlays } from '../state/overlays.svelte.ts';
 
   const session = $derived(overlays.cropper);
   const HANDLE_DIRS = ['nw', 'ne', 'sw', 'se', 'n', 's', 'w', 'e'] as const;
 
-  let stageEl = $state<HTMLDivElement | null>(null);
+  let stageEl: HTMLDivElement | null = null;
   let imgEl = $state<HTMLImageElement | null>(null);
-  let saveBtnEl = $state<HTMLButtonElement | null>(null);
+  let saveBtnEl: HTMLButtonElement | null = null;
 
   let ready = $state(false);
   let errorText = $state('');
@@ -29,7 +31,7 @@
 
   let drag: CropDrag | null = null;
   let returnFocus: HTMLElement | null = null;
-  let activeSrc = '';
+  let activeSession: CropperSession | null = null;
 
   const dimsLabel = $derived.by(() => {
     if (errorText) return 'Error';
@@ -263,59 +265,71 @@
     }
   }
 
-  $effect(() => {
-    const current = session;
-    if (current) {
-      if (activeSrc !== current.src) {
-        activeSrc = current.src;
-        const focused = document.activeElement as HTMLElement | null;
-        if (focused && focused !== document.body) returnFocus = focused;
-        ready = false;
-        errorText = '';
-        saving = false;
-        activeRatio = null;
-        naturalWidth = 0;
-        naturalHeight = 0;
-        displayW = 0;
-        displayH = 0;
-        crop = { x: 0, y: 0, w: 1, h: 1 };
-        document.body.classList.add('crop-open');
-        requestAnimationFrame(() => {
-          if (imgEl && imgEl.complete && imgEl.naturalWidth > 0 && !ready) {
-            handleImgLoad();
-          }
-        });
-      }
-
-      const onKeydown = (event: KeyboardEvent) => {
-        if (event.key === 'Escape' && !saving) {
-          event.preventDefault();
-          close();
-        }
-      };
-      const onResize = () => layoutFrame();
-      document.addEventListener('keydown', onKeydown);
-      window.addEventListener('resize', onResize);
-      return () => {
-        document.removeEventListener('keydown', onKeydown);
-        window.removeEventListener('resize', onResize);
-      };
-    } else if (activeSrc) {
-      activeSrc = '';
-      endDrag();
-      document.body.classList.remove('crop-open');
-      const toRestore = returnFocus;
-      returnFocus = null;
-      if (toRestore?.isConnected && typeof toRestore.focus === 'function') {
-        try {
-          toRestore.focus({ preventScroll: true });
-        } catch {
-          /* ignore */
-        }
+  function cleanupSession() {
+    activeSession = null;
+    endDrag();
+    document.body.classList.remove('crop-open');
+    const toRestore = returnFocus;
+    returnFocus = null;
+    if (toRestore?.isConnected && typeof toRestore.focus === 'function') {
+      try {
+        toRestore.focus({ preventScroll: true });
+      } catch {
+        /* ignore */
       }
     }
+  }
+
+  function handleDocumentKeydown(event: KeyboardEvent) {
+    if (!session || saving) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      close();
+    }
+  }
+
+  function handleWindowResize() {
+    if (session) layoutFrame();
+  }
+
+  $effect(() => {
+    const current = session;
+    if (!current) {
+      if (activeSession) untrack(() => cleanupSession());
+      return;
+    }
+    if (current === activeSession) return;
+    untrack(() => {
+      activeSession = current;
+      const focused = document.activeElement as HTMLElement | null;
+      if (focused && focused !== document.body) returnFocus = focused;
+      ready = false;
+      errorText = '';
+      saving = false;
+      activeRatio = null;
+      naturalWidth = 0;
+      naturalHeight = 0;
+      displayW = 0;
+      displayH = 0;
+      crop = { x: 0, y: 0, w: 1, h: 1 };
+      document.body.classList.add('crop-open');
+      requestAnimationFrame(() => {
+        if (imgEl && imgEl.complete && imgEl.naturalWidth > 0 && !ready) {
+          handleImgLoad();
+        }
+      });
+    });
+  });
+
+  onMount(() => {
+    return () => {
+      if (activeSession) cleanupSession();
+    };
   });
 </script>
+
+<svelte:document onkeydown={handleDocumentKeydown} />
+<svelte:window onresize={handleWindowResize} />
 
 <div
   id="crop-overlay"

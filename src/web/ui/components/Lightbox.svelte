@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import {
     LIGHTBOX_DOUBLE_TAP_DIST_PX,
     LIGHTBOX_DOUBLE_TAP_MS,
@@ -15,10 +16,10 @@
   import { overlays } from '../state/overlays.svelte.ts';
   import Icon from './Icon.svelte';
 
-  let lightboxEl = $state<HTMLDivElement | null>(null);
+  let lightboxEl: HTMLDivElement | null = null;
   let stageEl = $state<HTMLDivElement | null>(null);
-  let trackEl = $state<HTMLDivElement | null>(null);
-  let closeBtnEl = $state<HTMLButtonElement | null>(null);
+  let trackEl: HTMLDivElement | null = null;
+  let closeBtnEl: HTMLButtonElement | null = null;
 
   let zoom = $state({ scale: 1, x: 0, y: 0 });
   let isDragging = $state(false);
@@ -399,14 +400,6 @@
   });
 
   $effect(() => {
-    if (!open) return;
-    document.addEventListener('keydown', handleKeydown);
-    return () => {
-      document.removeEventListener('keydown', handleKeydown);
-    };
-  });
-
-  $effect(() => {
     const el = stageEl;
     if (!el) return;
 
@@ -549,6 +542,8 @@
   }
 </script>
 
+<svelte:document onkeydown={handleKeydown} />
+
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
 <div
   id="lightbox"
@@ -654,8 +649,9 @@
               decoding="sync"
               style:transform={imgTransform}
               {@attach (node: HTMLImageElement) => {
+                if (!loadNow) return;
                 if (node.getAttribute('src') && node.complete && node.naturalWidth > 0) {
-                  markLoaded(item.url);
+                  untrack(() => markLoaded(item.url));
                 }
               }}
               onload={() => markLoaded(item.url)}

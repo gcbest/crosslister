@@ -10,14 +10,14 @@ let nextToastId = 0;
 
 class OverlaysState {
   toasts = $state<ToastItem[]>([]);
-  modal = $state<ModalPayload | null>(null);
+  modal = $state.raw<ModalPayload | null>(null);
 
   lightboxOpen = $state(false);
   lightboxItems = $state<LightboxItem[]>([]);
   lightboxIndex = $state(0);
 
-  cropper = $state<CropperSession | null>(null);
-  camera = $state<CameraSessionConfig | null>(null);
+  cropper = $state.raw<CropperSession | null>(null);
+  camera = $state.raw<CameraSessionConfig | null>(null);
 
   showToast(message: string, kind: ToastItem['kind'] = 'info', durationMs = 3600): void {
     const id = ++nextToastId;
