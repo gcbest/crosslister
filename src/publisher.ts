@@ -1,5 +1,6 @@
 import { isSignInGateDetail } from './decision-publisher.ts';
 import { platformLines } from './messages.ts';
+import type { AlertNotification, AlertNotifier } from './notifications.ts';
 import {
   DEFAULT_PLATFORMS,
   formatPlatformList,
@@ -7,6 +8,7 @@ import {
   listingPlatforms,
   managedPlatforms,
   otherPlatforms,
+  PLATFORM_NAMES,
 } from './platforms.ts';
 import type { JobQueue } from './queue.ts';
 import type { ListingStore } from './store.ts';
@@ -30,6 +32,8 @@ export interface PublisherDeps {
   log: Logger;
   /** Preferred platform order for publishing and reporting. */
   platforms?: readonly Platform[];
+  /** Optional out-of-band notifier (desktop/email/webhook) for sign-in gates during publish/update. */
+  notify?: AlertNotifier;
   /** Called when an item turned out to be sold or delisted while it was being published. */
   delistOwed: (listingId: string) => Promise<void>;
 }
@@ -105,7 +109,20 @@ export class Publisher {
             result = { status: 'error', detail: error instanceof Error ? error.message : String(error) };
           }
           log(`publish ${platform} ${listingId}: ${result.status}${result.detail ? ` (${result.detail})` : ''}`);
-          await store.update(listingId, (current) => applyResult(current, platform, result, photoCount));
+          const updated = await store.update(listingId, (current) => applyResult(current, platform, result, photoCount));
+          if (result.status === 'needs_human' && (result.preFormGate || isSignInGateDetail(result.detail))) {
+            const name = PLATFORM_NAMES[platform];
+            const itemTitle = updated.draft?.title || updated.note || updated.id;
+            const detail = result.detail ? `: ${result.detail}` : '';
+            await this.#notify({
+              key: `publish:${updated.id}:${platform}`,
+              severity: 'urgent',
+              title: `${name} publish needs sign-in`,
+              body: `"${itemTitle}"\n${name} needs you to sign in in Chrome${detail}`,
+              platform,
+              listingId: updated.id,
+            });
+          }
         })
         .catch(async (error: unknown) => {
           log(`publish ${platform} ${listingId} did not run: ${String(error)}`);
@@ -194,7 +211,20 @@ export class Publisher {
           }
           outcomes.set(platform, result.status);
           log(`update ${platform} ${listingId}: ${result.status}${result.detail ? ` (${result.detail})` : ''}`);
-          await store.update(listingId, (current) => applyUpdateResult(current, platform, result, photoCount));
+          const updated = await store.update(listingId, (current) => applyUpdateResult(current, platform, result, photoCount));
+          if (result.status === 'needs_human' && isSignInGateDetail(result.detail)) {
+            const name = PLATFORM_NAMES[platform];
+            const itemTitle = updated.draft?.title || updated.note || updated.id;
+            const detail = result.detail ? `: ${result.detail}` : '';
+            await this.#notify({
+              key: `update:${updated.id}:${platform}`,
+              severity: 'urgent',
+              title: `${name} update needs sign-in`,
+              body: `"${itemTitle}"\n${name} needs you to sign in in Chrome${detail}`,
+              platform,
+              listingId: updated.id,
+            });
+          }
         })
         .catch(async (error: unknown) => {
           log(`update ${platform} ${listingId} did not run: ${String(error)}`);
@@ -212,6 +242,15 @@ export class Publisher {
     });
     if (listingPlatforms(listing, this.#platforms).some((platform) => listing.platforms[platform]?.delist)) {
       await this.#deps.delistOwed(listingId);
+    }
+  }
+
+  async #notify(alert: AlertNotification): Promise<void> {
+    if (!this.#deps.notify) return;
+    try {
+      await this.#deps.notify(alert);
+    } catch (error) {
+      this.#deps.log(`Alert notify failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 }

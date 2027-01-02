@@ -1,5 +1,12 @@
 <script lang="ts">
   import { listingDisplayTitle } from '../lib/format.ts';
+  import {
+    getCurrentPushEndpoint,
+    getPushSupport,
+    subscribeBrowserPush,
+    unsubscribeBrowserPush,
+  } from '../lib/push.ts';
+  import type { PushSupportState } from '../lib/push.ts';
   import { appState } from '../state/app.svelte.ts';
   import { overlays } from '../state/overlays.svelte.ts';
 
@@ -20,10 +27,18 @@
   // Mark Live modal state
   let markLiveUrl = $state('');
 
+  // Phone Push modal state (inside Marketplace Checks)
+  let pushSupport = $state<PushSupportState>('unsupported');
+  let pushPermission = $state<NotificationPermission>('default');
+  let pushEndpoint = $state<string | null>(null);
+  let pushChecking = $state(false);
+  let pushBusy = $state(false);
+
   // Reset modal-local form inputs when switching modal payload
   $effect(() => {
     const current = modal;
     let focusRaf: number | null = null;
+    let cancelled = false;
     if (current?.kind === 'drop-price') {
       dropUnit = '$';
       dropTarget = 'all';
@@ -34,11 +49,88 @@
       });
     } else if (current?.kind === 'mark-live') {
       markLiveUrl = '';
+    } else if (current?.kind === 'marketplace-checks') {
+      pushSupport = getPushSupport();
+      pushPermission = typeof Notification !== 'undefined' ? Notification.permission : 'default';
+      pushEndpoint = null;
+      if (pushSupport === 'supported') {
+        pushChecking = true;
+        void getCurrentPushEndpoint().then((ep) => {
+          if (cancelled) return;
+          pushEndpoint = ep;
+          pushChecking = false;
+        });
+      } else {
+        pushChecking = false;
+      }
     }
     return () => {
+      cancelled = true;
       if (focusRaf !== null) cancelAnimationFrame(focusRaf);
     };
   });
+
+  async function enablePushAlerts() {
+    const publicKey = appState.config?.webPushPublicKey;
+    if (!publicKey || pushBusy) return;
+    pushBusy = true;
+    try {
+      const sub = await subscribeBrowserPush(publicKey);
+      await appState.api('/api/push/subscribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(sub),
+      });
+      pushEndpoint = sub.endpoint;
+      pushPermission = typeof Notification !== 'undefined' ? Notification.permission : 'granted';
+      overlays.showToast('Push alerts enabled on this device.', 'ok');
+    } catch (err) {
+      pushPermission = typeof Notification !== 'undefined' ? Notification.permission : pushPermission;
+      overlays.showToast(err instanceof Error ? err.message : 'Could not enable push alerts.', 'error');
+    } finally {
+      pushBusy = false;
+    }
+  }
+
+  async function sendTestPush() {
+    if (pushBusy || !pushEndpoint) return;
+    pushBusy = true;
+    try {
+      await appState.api('/api/push/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ endpoint: pushEndpoint }),
+      });
+      overlays.showToast('Test push notification sent.', 'ok');
+    } catch (err) {
+      overlays.showToast(err instanceof Error ? err.message : 'Could not send test push.', 'error');
+    } finally {
+      pushBusy = false;
+    }
+  }
+
+  async function disablePushAlerts() {
+    if (pushBusy) return;
+    pushBusy = true;
+    try {
+      const ep = (await unsubscribeBrowserPush()) ?? pushEndpoint;
+      if (ep) {
+        await appState.api('/api/push/unsubscribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ endpoint: ep }),
+        }).catch(() => {
+          // Local subscription is already removed.
+        });
+      }
+      pushEndpoint = null;
+      overlays.showToast('Push alerts disabled on this device.', 'info');
+    } catch (err) {
+      overlays.showToast(err instanceof Error ? err.message : 'Could not disable push alerts.', 'error');
+    } finally {
+      pushBusy = false;
+    }
+  }
 
   // Close listing-scoped modals if the listing disappears via SSE
   $effect(() => {
@@ -163,6 +255,64 @@
           </div>
           {#if scheduleText}
             <p class="muted" style="margin:0;font-size:12.5px">{scheduleText}</p>
+          {/if}
+
+          {#if appState.config?.webPushPublicKey}
+            <div class="push-alerts-section">
+              <div class="push-alerts-header">
+                <span class="action-btn-title">Phone Push Alerts</span>
+                {#if pushEndpoint}
+                  <span class="push-status-pill">On</span>
+                {/if}
+              </div>
+              {#if pushChecking}
+                <p class="muted" style="margin:0;font-size:12.5px">Checking push status…</p>
+              {:else if pushSupport === 'ios-install-required'}
+                <p class="muted" style="margin:0;font-size:12.5px">
+                  On iPhone/iPad, tap Share → Add to Home Screen, then open the installed app to enable push alerts.
+                </p>
+              {:else if pushSupport === 'insecure'}
+                <p class="muted" style="margin:0;font-size:12.5px">
+                  Push alerts require HTTPS (open Crosslister over HTTPS or localhost).
+                </p>
+              {:else if pushSupport === 'unsupported'}
+                <p class="muted" style="margin:0;font-size:12.5px">
+                  Push notifications are not supported in this browser.
+                </p>
+              {:else if pushPermission === 'denied'}
+                <p class="muted" style="margin:0;font-size:12.5px">
+                  Notifications are blocked for this site. Allow them in your browser or OS settings, then reopen this menu.
+                </p>
+              {:else if pushEndpoint}
+                <p class="muted" style="margin:0;font-size:12.5px">
+                  This device will receive push alerts when a site needs sign-in or a sale needs attention.
+                </p>
+                <div class="modal-actions">
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                    disabled={pushBusy}
+                    onclick={() => void sendTestPush()}
+                  >Send Test</button>
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    disabled={pushBusy}
+                    onclick={() => void disablePushAlerts()}
+                  >Disable</button>
+                </div>
+              {:else}
+                <button
+                  type="button"
+                  class="action-btn"
+                  disabled={pushBusy}
+                  onclick={() => void enablePushAlerts()}
+                >
+                  <span class="action-btn-title">{pushBusy ? 'Enabling…' : 'Enable Push Alerts'}</span>
+                  <span class="action-btn-desc">Get notified on this device when eBay, Mercari, or Etsy needs sign-in on your computer</span>
+                </button>
+              {/if}
+            </div>
           {/if}
         </div>
 
@@ -396,5 +546,29 @@
   .modal-header h2 {
     margin: 0;
     font-size: 17px;
+  }
+
+  .push-alerts-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+  }
+
+  .push-alerts-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .push-status-pill {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--ok-bg, rgba(22, 163, 74, 0.14));
+    color: var(--ok, #16a34a);
   }
 </style>

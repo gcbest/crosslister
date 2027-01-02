@@ -40,6 +40,7 @@ import { draftAppUrl } from '../urls.ts';
 import { MAX_VIDEOS_PER_LISTING } from '../videos.ts';
 import type { ActivityLog } from './activity.ts';
 import { AuthManager, isOriginAllowed } from './auth.ts';
+import type { WebPushManager } from './push.ts';
 import { filterListingsByQuery } from './search.ts';
 import type {
   WebAlert,
@@ -99,6 +100,7 @@ export interface WebServerOptions {
   publicDir?: string;
   iconFile?: string;
   gmailEnabled: boolean;
+  webPush?: WebPushManager;
   app: App;
   store: ListingStore;
   queue: JobQueue;
@@ -526,6 +528,7 @@ export class WebServer {
         maxVideosPerListing: MAX_VIDEOS_PER_LISTING,
         gmailEnabled: this.#options.gmailEnabled,
         authEnabled: this.#auth.enabled,
+        ...(this.#options.webPush ? { webPushPublicKey: this.#options.webPush.publicKey } : {}),
         conditions: CONDITIONS,
         shippingTiers: SHIPPING_TIERS,
       },
@@ -639,6 +642,38 @@ export class WebServer {
     if (pathname === '/api/sync' && method === 'POST') {
       this.#options.app.syncStatusNow();
       return this.#sendJson(req, res, 202, { ok: true });
+    }
+
+    if (pathname === '/api/push/subscribe' && method === 'POST') {
+      if (!this.#options.webPush) throw new HttpError(503, 'Web push is not enabled on this server.');
+      const body = await readJsonBody(req);
+      const userAgent = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined;
+      try {
+        const count = await this.#options.webPush.subscribe(body, userAgent);
+        return this.#sendJson(req, res, 200, { ok: true, count });
+      } catch (error) {
+        throw new HttpError(400, error instanceof Error ? error.message : 'Invalid push subscription.');
+      }
+    }
+
+    if (pathname === '/api/push/unsubscribe' && method === 'POST') {
+      if (!this.#options.webPush) throw new HttpError(503, 'Web push is not enabled on this server.');
+      const body = await readJsonBody(req);
+      const endpoint = typeof body['endpoint'] === 'string' ? body['endpoint'].trim() : '';
+      if (!endpoint) throw new HttpError(400, 'endpoint is required.');
+      const count = await this.#options.webPush.unsubscribe(endpoint);
+      return this.#sendJson(req, res, 200, { ok: true, count });
+    }
+
+    if (pathname === '/api/push/test' && method === 'POST') {
+      if (!this.#options.webPush) throw new HttpError(503, 'Web push is not enabled on this server.');
+      const body = await readJsonBody(req);
+      const endpoint = typeof body['endpoint'] === 'string' && body['endpoint'].trim() ? body['endpoint'].trim() : undefined;
+      const result = await this.#options.webPush.sendTest(endpoint);
+      if (result.sent === 0 && result.failed === 0 && result.removed === 0) {
+        throw new HttpError(404, 'No active push subscription found for this device.');
+      }
+      return this.#sendJson(req, res, 200, { ok: result.sent > 0, ...result });
     }
 
     if (pathname === '/api/listings' && method === 'GET') {

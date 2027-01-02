@@ -165,12 +165,16 @@ test('WEB_TLS_* config resolves cert/key paths and validates incomplete or malfo
   );
 });
 
-test('alerts config defaults to Gmail email when Gmail is set and validates email/webhook overrides', () => {
-  assert.deepEqual(loadConfig({}).alerts, {});
+test('alerts config defaults to desktop on macOS and Gmail email when Gmail is set and validates overrides', () => {
+  const defaultDesktop = process.platform === 'darwin' ? { desktop: true } : {};
+  assert.deepEqual(loadConfig({}).alerts, defaultDesktop);
+  assert.deepEqual(loadConfig({ ALERT_DESKTOP_ENABLED: 'false' }).alerts, {});
+  assert.deepEqual(loadConfig({ ALERT_DESKTOP_ENABLED: 'true' }).alerts, { desktop: true });
 
   const gmailEnv = { GMAIL_USER: 'seller@gmail.com', GMAIL_APP_PASSWORD: 'abcd efgh' };
   const autoEmail = loadConfig(gmailEnv);
   assert.deepEqual(autoEmail.alerts, {
+    ...defaultDesktop,
     email: {
       user: 'seller@gmail.com',
       appPassword: 'abcdefgh',
@@ -180,11 +184,12 @@ test('alerts config defaults to Gmail email when Gmail is set and validates emai
     },
   });
 
-  const disabledEmail = loadConfig({ ...gmailEnv, ALERT_EMAIL_ENABLED: 'false' });
+  const disabledEmail = loadConfig({ ...gmailEnv, ALERT_EMAIL_ENABLED: 'false', ALERT_DESKTOP_ENABLED: 'false' });
   assert.deepEqual(disabledEmail.alerts, {});
 
   const withWebhook = loadConfig({
     ...gmailEnv,
+    ALERT_DESKTOP_ENABLED: 'false',
     ALERT_EMAIL_TO: 'alerts@example.com',
     ALERT_SMTP_HOST: 'smtp.example.com',
     ALERT_SMTP_PORT: '1465',

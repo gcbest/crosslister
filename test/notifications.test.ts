@@ -4,6 +4,8 @@ import {
   buildAlertEmailMessage,
   createAlertNotifier,
   formatAlertSubject,
+  formatDesktopNotification,
+  sendMacNotification,
   sendSmtpEmail,
   sendWebhookAlert,
 } from '../src/notifications.ts';
@@ -233,18 +235,69 @@ test('sendWebhookAlert supports ntfy/generic, Slack, Discord, auth header, and H
   );
 });
 
+test('formatDesktopNotification collapses newlines, truncates long bodies, and sets sound for urgent alerts', () => {
+  const urgent = formatDesktopNotification(SAMPLE_ALERT);
+  assert.equal(urgent.title, '[Crosslister] URGENT: eBay needs sign-in — sales watch paused');
+  assert.equal(urgent.body, 'Line 1 .dotted line Line 3');
+  assert.equal(urgent.sound, 'default');
+
+  const warning = formatDesktopNotification({
+    severity: 'warning',
+    title: 'eBay comp lookup needs sign-in',
+    body: 'x'.repeat(300),
+  });
+  assert.equal(warning.sound, '');
+  assert.ok(warning.body.endsWith('…'));
+  assert.equal(warning.body.length, 240);
+});
+
+test('sendMacNotification passes text via osascript argv and rejects on non-darwin', async () => {
+  const calls: { file: string; args: readonly string[] }[] = [];
+  await sendMacNotification(
+    {
+      severity: 'urgent',
+      title: 'Mercari needs sign-in',
+      body: 'Quote "test" and \\ backslash\nnext line',
+    },
+    (file, args, _opts, cb) => {
+      calls.push({ file, args });
+      cb(null);
+    },
+    'darwin',
+  );
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.file, 'osascript');
+  assert.equal(calls[0]!.args[0], '-e');
+  assert.equal(calls[0]!.args[2], '--');
+  assert.equal(calls[0]!.args[3], 'Quote "test" and \\ backslash next line');
+  assert.equal(calls[0]!.args[4], '[Crosslister] URGENT: Mercari needs sign-in');
+  assert.equal(calls[0]!.args[5], 'default');
+
+  await assert.rejects(
+    sendMacNotification(SAMPLE_ALERT, () => {
+      throw new Error('should not be called');
+    }, 'linux'),
+    /only supported on macOS/,
+  );
+});
+
 test('createAlertNotifier returns undefined when unconfigured and isolates per-channel failures', async () => {
   assert.equal(createAlertNotifier({}, () => {}), undefined);
 
   const logs: string[] = [];
+  let desktopCalled = 0;
   let webhookCalled = 0;
   const notifier = createAlertNotifier(
     {
+      desktop: true,
       email: { user: 'a@b.com', appPassword: 'pw', to: 'a@b.com', host: 'smtp.gmail.com', port: 465 },
       webhook: { url: 'https://ntfy.sh/topic' },
     },
     (msg) => logs.push(msg),
     {
+      sendDesktop: async () => {
+        desktopCalled += 1;
+      },
       sendEmail: async () => {
         throw new Error('smtp down');
       },
@@ -255,6 +308,7 @@ test('createAlertNotifier returns undefined when unconfigured and isolates per-c
   );
   assert.ok(notifier);
   await notifier(SAMPLE_ALERT);
+  assert.equal(desktopCalled, 1);
   assert.equal(webhookCalled, 1);
   assert.equal(logs.length, 1);
   assert.match(logs[0]!, /email.*smtp down/);

@@ -715,3 +715,38 @@ test('createListingFromTemplate creates a fresh review listing from an open or s
   const badDraft = await h.app.createListingFromTemplate(source.id, { draft: { price: -5 } });
   assert.equal(badDraft.statusCode, 400);
 });
+
+test('sign-in gates during publish and update trigger alert notifications; form issues do not', async (t) => {
+  const h = await harness(t, {}, [unlisted()]);
+
+  h.browser.onPublish = (_l, on): PublishResult =>
+    on === 'ebay'
+      ? { status: 'needs_human', detail: 'eBay sign-in required (Sign in or Register)', preFormGate: true }
+      : { status: 'needs_human', detail: 'Could not select category in form' };
+
+  await h.command('go');
+  await h.app.idle();
+
+  assert.equal(h.notifications.length, 1);
+  assert.equal(h.notifications[0]!.severity, 'urgent');
+  assert.equal(h.notifications[0]!.platform, 'ebay');
+  assert.match(h.notifications[0]!.title, /eBay publish needs sign-in/);
+
+  h.browser.onPublish = () => ({ status: 'published', url: 'https://www.ebay.com/itm/123' });
+  await h.command('retry');
+  await h.app.idle();
+
+  h.browser.onUpdate = (_l, on) =>
+    on === 'ebay'
+      ? { status: 'needs_human', detail: 'Please verify your identity / sign in' }
+      : { status: 'updated' };
+  await h.command('price 42');
+  await h.app.idle();
+  await h.command('update ebay');
+  await h.app.idle();
+
+  assert.equal(h.notifications.length, 2);
+  assert.equal(h.notifications[1]!.severity, 'urgent');
+  assert.equal(h.notifications[1]!.platform, 'ebay');
+  assert.match(h.notifications[1]!.title, /eBay update needs sign-in/);
+});

@@ -55,6 +55,7 @@ export interface SendSmtpEmailOptions extends EmailAlertConfig {
 
 export interface AlertNotifierDeps {
   sendDesktop?: (alert: AlertNotification) => Promise<void>;
+  sendWebPush?: (alert: AlertNotification) => Promise<void>;
   sendEmail?: (options: SendSmtpEmailOptions) => Promise<void>;
   sendWebhook?: (config: WebhookAlertConfig, alert: AlertNotification) => Promise<void>;
 }
@@ -391,8 +392,9 @@ export function createAlertNotifier(
   log: Logger,
   deps: AlertNotifierDeps = {},
 ): AlertNotifier | undefined {
-  if (!config.desktop && !config.email && !config.webhook) return undefined;
+  if (!config.desktop && !config.email && !config.webhook && !deps.sendWebPush) return undefined;
   const sendDesktop = deps.sendDesktop ?? ((alert: AlertNotification) => sendMacNotification(alert));
+  const sendWebPush = deps.sendWebPush;
   const sendEmail = deps.sendEmail ?? sendSmtpEmail;
   const sendWebhook = deps.sendWebhook ?? sendWebhookAlert;
 
@@ -400,6 +402,9 @@ export function createAlertNotifier(
     const tasks: { channel: string; promise: Promise<void> }[] = [];
     if (config.desktop) {
       tasks.push({ channel: 'desktop', promise: sendDesktop(alert) });
+    }
+    if (sendWebPush) {
+      tasks.push({ channel: 'web-push', promise: sendWebPush(alert) });
     }
     if (config.email) {
       tasks.push({ channel: 'email', promise: sendEmail({ ...config.email, alert }) });

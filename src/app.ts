@@ -10,6 +10,7 @@ import {
 } from './commands.ts';
 import type { PriceChange, ThreadCommand } from './commands.ts';
 import { cleanTitle, normalizeDescriptionText, parseCondition, parsePrice, parseQuantity, parseShipping } from './draft.ts';
+import { isSignInGateDetail } from './decision-publisher.ts';
 import { channelHelp, draftMessage, isOpen, listingStage, photoList, platformLines } from './messages.ts';
 import type { AlertNotifier } from './notifications.ts';
 import { OpencodeShutdownError } from './opencode.ts';
@@ -249,7 +250,7 @@ export class App {
       watchUntrackedSales: options.watchUntrackedSales,
       notify: deps.notify,
     });
-    this.#publisher = new Publisher({ ...shared, delistOwed: (id) => this.#sales.delistOwed(id) });
+    this.#publisher = new Publisher({ ...shared, notify: deps.notify, delistOwed: (id) => this.#sales.delistOwed(id) });
   }
 
   /** Call after `recover()`. Starts the timers and finishes any delist a restart cut short. */
@@ -1770,6 +1771,20 @@ export class App {
       } else if (compResult.status === 'needs_human') {
         const detail = compResult.detail ?? 'verification required';
         compNote = `eBay comp lookup needs you in Chrome (the tab is still open): ${detail}. Drafted from your photos and note instead.`;
+        if (this.#deps.notify && isSignInGateDetail(detail)) {
+          await this.#deps
+            .notify({
+              key: `comp:${listing.id}:ebay`,
+              severity: 'warning',
+              title: 'eBay comp lookup needs sign-in',
+              body: `eBay needs you to sign in in Chrome: ${detail}`,
+              platform: 'ebay',
+              listingId: listing.id,
+            })
+            .catch((error: unknown) => {
+              log(`Alert notify failed: ${error instanceof Error ? error.message : String(error)}`);
+            });
+        }
       } else if (compResult.status === 'not_found') {
         compNote = 'No close recently sold eBay comp was found; drafted from your photos and note.';
       } else if (compResult.status === 'error') {
@@ -2121,6 +2136,20 @@ export class App {
         : `Could not read the ${name} listing: ${detail}\nReply "retry" to try again, or "cancel". Nothing was cross-listed.`,
       updated.id,
     );
+    if (result.status === 'needs_human' && isSignInGateDetail(detail) && this.#deps.notify) {
+      await this.#deps
+        .notify({
+          key: `import:${updated.id}:${updated.importFrom.platform}`,
+          severity: 'urgent',
+          title: `${name} import needs sign-in`,
+          body: `${name} needs you to sign in in Chrome: ${detail}`,
+          platform: updated.importFrom.platform,
+          listingId: updated.id,
+        })
+        .catch((error: unknown) => {
+          this.#deps.log(`Alert notify failed: ${error instanceof Error ? error.message : String(error)}`);
+        });
+    }
   }
 
   // ---- Commands --------------------------------------------------------------------------------

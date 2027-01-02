@@ -24,6 +24,7 @@ import { ListingStore } from './store.ts';
 import { SelectorHealer, SelectorStore } from './selector-healer.ts';
 import type { Logger, Poster } from './types.ts';
 import { ActivityLog } from './web/activity.ts';
+import { WebPushManager } from './web/push.ts';
 import { WebServer } from './web/server.ts';
 
 const log = (message: string) => console.log(`${new Date().toISOString()} ${message}`);
@@ -129,7 +130,13 @@ async function main(): Promise<void> {
   const ebayApi = config.ebayApi
     ? new EbayApiClient({ ...config.ebayApi, timeoutMs: config.compTimeoutMs, log })
     : undefined;
-  const notify = createAlertNotifier(config.alerts, log);
+  const webPush = await WebPushManager.load(path.join(config.dataDir, 'web-push.json'), {
+    subject: config.gmail?.user ? `mailto:${config.gmail.user}` : 'mailto:crosslister@localhost',
+    log,
+  });
+  const notify = createAlertNotifier(config.alerts, log, {
+    sendWebPush: (alert) => webPush.sendAlert(alert),
+  });
   const post: Poster = async (text, listingId) => {
     activity.record({ role: 'bot', text, ...(listingId ? { listingId } : {}) });
   };
@@ -227,6 +234,7 @@ async function main(): Promise<void> {
     tls: config.web.tls,
     dataDir: config.dataDir,
     gmailEnabled: Boolean(config.gmail),
+    webPush,
     app,
     store,
     queue,

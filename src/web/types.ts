@@ -109,6 +109,7 @@ export interface WebStateSnapshot {
     maxVideosPerListing: number;
     gmailEnabled: boolean;
     authEnabled: boolean;
+    webPushPublicKey?: string;
     conditions: readonly string[];
     shippingTiers: readonly string[];
   };
