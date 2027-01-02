@@ -71,8 +71,6 @@
 </script>
 
 <div class="summary-bar">
-  <span class="pill pill-accent">{openListings.length} Open</span>
-  <span class="pill pill-ok">{soldListings.length} Sold</span>
   <span
     id="queue-pill"
     class={['pill pill-warn pulsing', appState.queueSize === 0 && 'hidden']}

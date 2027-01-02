@@ -263,7 +263,13 @@ export function loadConfig(env: Env = process.env): Config {
   if (alertWebhookToken && /[\r\n]/.test(alertWebhookToken)) {
     problems.push('ALERT_WEBHOOK_TOKEN must be a single line');
   }
+  const rawAlertDesktopEnabled = get('ALERT_DESKTOP_ENABLED');
+  const alertDesktopEnabled = rawAlertDesktopEnabled
+    ? choice('ALERT_DESKTOP_ENABLED', ['true', 'false'], 'false') === 'true'
+    : process.platform === 'darwin';
+
   const alerts: AlertsConfig = {
+    ...(alertDesktopEnabled ? { desktop: true } : {}),
     ...(alertEmail ? { email: alertEmail } : {}),
     ...(alertWebhook ? { webhook: alertWebhook } : {}),
   };

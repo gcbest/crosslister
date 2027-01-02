@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import tls from 'node:tls';
 import type { Logger, Platform } from './types.ts';
@@ -29,6 +30,7 @@ export interface WebhookAlertConfig {
 }
 
 export interface AlertsConfig {
+  desktop?: boolean;
   email?: EmailAlertConfig;
   webhook?: WebhookAlertConfig;
 }
@@ -52,10 +54,13 @@ export interface SendSmtpEmailOptions extends EmailAlertConfig {
 }
 
 export interface AlertNotifierDeps {
+  sendDesktop?: (alert: AlertNotification) => Promise<void>;
   sendEmail?: (options: SendSmtpEmailOptions) => Promise<void>;
   sendWebhook?: (config: WebhookAlertConfig, alert: AlertNotification) => Promise<void>;
 }
 
+const DEFAULT_DESKTOP_TIMEOUT_MS = 10_000;
+const DEFAULT_DESKTOP_BODY_LIMIT = 240;
 const DEFAULT_SMTP_TIMEOUT_MS = 15_000;
 const DEFAULT_WEBHOOK_TIMEOUT_MS = 10_000;
 
@@ -326,17 +331,76 @@ export async function sendWebhookAlert(
   }
 }
 
+export interface ExecFileLike {
+  (
+    file: string,
+    args: readonly string[],
+    options: { timeout: number },
+    callback: (error: Error | null) => void,
+  ): unknown;
+}
+
+const MAC_NOTIFICATION_SCRIPT = [
+  'on run argv',
+  '  set bodyText to item 1 of argv',
+  '  set titleText to item 2 of argv',
+  '  set soundText to item 3 of argv',
+  '  if soundText is "" then',
+  '    display notification bodyText with title titleText',
+  '  else',
+  '    display notification bodyText with title titleText sound name soundText',
+  '  end if',
+  'end run',
+].join('\n');
+
+export function formatDesktopNotification(alert: AlertNotification): { title: string; body: string; sound: string } {
+  const title = formatAlertSubject(alert);
+  const compact = singleLine(alert.body);
+  const body =
+    compact.length > DEFAULT_DESKTOP_BODY_LIMIT
+      ? `${compact.slice(0, DEFAULT_DESKTOP_BODY_LIMIT - 1).trimEnd()}…`
+      : compact;
+  const sound = alert.severity === 'urgent' ? 'default' : '';
+  return { title, body: body || title, sound };
+}
+
+export function sendMacNotification(
+  alert: AlertNotification,
+  execFileImpl: ExecFileLike = execFile,
+  platform: NodeJS.Platform = process.platform,
+): Promise<void> {
+  if (platform !== 'darwin') {
+    return Promise.reject(new Error('Desktop notifications are only supported on macOS'));
+  }
+  const { title, body, sound } = formatDesktopNotification(alert);
+  return new Promise<void>((resolve, reject) => {
+    execFileImpl(
+      'osascript',
+      ['-e', MAC_NOTIFICATION_SCRIPT, '--', body, title, sound],
+      { timeout: DEFAULT_DESKTOP_TIMEOUT_MS },
+      (error) => {
+        if (error) reject(error);
+        else resolve();
+      },
+    );
+  });
+}
+
 export function createAlertNotifier(
   config: AlertsConfig,
   log: Logger,
   deps: AlertNotifierDeps = {},
 ): AlertNotifier | undefined {
-  if (!config.email && !config.webhook) return undefined;
+  if (!config.desktop && !config.email && !config.webhook) return undefined;
+  const sendDesktop = deps.sendDesktop ?? ((alert: AlertNotification) => sendMacNotification(alert));
   const sendEmail = deps.sendEmail ?? sendSmtpEmail;
   const sendWebhook = deps.sendWebhook ?? sendWebhookAlert;
 
   return async (alert: AlertNotification): Promise<void> => {
     const tasks: { channel: string; promise: Promise<void> }[] = [];
+    if (config.desktop) {
+      tasks.push({ channel: 'desktop', promise: sendDesktop(alert) });
+    }
     if (config.email) {
       tasks.push({ channel: 'email', promise: sendEmail({ ...config.email, alert }) });
     }
